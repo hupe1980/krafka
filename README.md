@@ -87,7 +87,7 @@ in-process fake Kafka cluster with fault injection; see
 |---|---|---|
 | `ring` | **yes** | rustls crypto backend on `ring` (compiles C with `cc`). |
 | `rustls-aws-lc-rs` | no | rustls crypto backend on `aws-lc-rs`; offers post-quantum `X25519MLKEM768` first. Needs CMake. |
-| `zstd` | no | Zstd *encoding* (`zstd-sys`, compiles C). Zstd decoding is always available. |
+| `zstd` | no | Zstd *encoding* (`zrip`, pure Rust). Zstd decoding is always available. |
 | `aws-msk` | no | MSK IAM with the AWS SDK credential chain (pulls `aws-lc-sys`, needs CMake). |
 | `oauth-oidc` | no | Built-in OIDC token provider for OAUTHBEARER. No cryptography dependency. |
 | `native-tls-roots` | no | The platform's root certificates. |
