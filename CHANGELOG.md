@@ -13,6 +13,21 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-03
+
+### Added
+
+- `AdminClient::describe_share_groups` (#89): a share group's state, epochs,
+  assignor and members, with each member's subscription and assignment
+  (`ShareGroupDescribe` v1, Kafka 4.1+). Returns `ShareGroupDescription`,
+  `ShareGroupMember` and `ShareTopicAssignment`.
+- `GroupType::Share`.
+
+### Changed
+
+- `list_consumer_groups` reports share groups as `GroupType::Share` (was
+  `GroupType::Unknown("share")`).
+
 ## [0.32.1] — 2026-11-25
 
 ### Security
@@ -1831,7 +1846,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.32.1...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/hupe1980/krafka/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/hupe1980/krafka/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/hupe1980/krafka/compare/v0.31.1...v0.32.0
 [0.31.1]: https://github.com/hupe1980/krafka/compare/v0.31.0...v0.31.1
