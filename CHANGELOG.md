@@ -27,6 +27,7 @@ not a complete record.
 
 - `list_consumer_groups` reports share groups as `GroupType::Share` (was
   `GroupType::Unknown("share")`).
+- Updated `pin-project-lite` to 0.2.19 in the lockfile; 0.2.17 was yanked.
 
 ## [0.32.1] — 2026-11-25
 
