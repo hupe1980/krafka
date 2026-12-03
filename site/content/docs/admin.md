@@ -93,7 +93,7 @@ Each request goes to the node that can answer it:
 | Target | Operations |
 |---|---|
 | Controller | create/delete topics, create partitions, ACL create/delete, incremental alter configs (non-broker resources), client quota alter, SCRAM alter, delegation token create, elect leaders, alter and list reassignments, update features |
-| Group coordinator | describe/delete consumer groups, list/alter/delete group offsets, share-group offsets, Streams groups |
+| Group coordinator | describe/delete consumer groups, list/alter/delete group offsets, describe share groups and their offsets, Streams groups |
 | Transaction coordinator | describe transactions |
 | Partition leader | list offsets, delete records, offset for leader epoch, describe producers, the markers of `abort_transaction` |
 | A named broker | broker and broker-logger configs, log directories, `list_consumer_groups` and `list_transactions` (every broker), replica log-dir moves |
@@ -448,6 +448,28 @@ retract (KIP-447). A partition whose end offset could not be fetched has an
 group's committed offsets.
 
 ## Share groups (KIP-932)
+
+`describe_share_groups` returns each group's state, epochs, assignor and
+members, with every member's subscription and assigned partitions (Kafka
+4.1+). Members of a share group may be assigned the same partition. A group
+that is not a share group is `GROUP_ID_NOT_FOUND`.
+
+```rust,compile
+use krafka::admin::DescribeShareGroupsOptions;
+
+let groups = admin
+    .describe_share_groups(["orders-share"], DescribeShareGroupsOptions::default())
+    .await?;
+for (id, result) in &groups {
+    let Ok(group) = result else { continue };
+    println!("{id}: {} (epoch {})", group.group_state, group.group_epoch);
+    for member in &group.members {
+        for topic in &member.assignment {
+            println!("  {} {}: {:?}", member.member_id, topic.topic_name, topic.partitions);
+        }
+    }
+}
+```
 
 `describe_share_group_offsets`, `alter_share_group_offsets` and
 `delete_share_group_offsets` read and reset a share group's share-partition

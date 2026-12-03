@@ -84,6 +84,7 @@ pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
         // KIP-932 share groups. ShareFetch and ShareAcknowledge v2 add
         // ShareAcquireMode (KIP-1206) and IsRenewAck (KIP-1222).
         (ApiKey::ShareGroupHeartbeat, 1, 1),
+        (ApiKey::ShareGroupDescribe, 1, 1),
         (ApiKey::ShareFetch, 1, 2),
         (ApiKey::ShareAcknowledge, 1, 2),
         // KIP-584. v2 is the Kafka 4.0 version that dropped the per-feature
@@ -162,6 +163,7 @@ pub(crate) fn dispatch(
         ApiKey::CreateTopics => create_topics(body, node_id, state, out),
         ApiKey::DeleteTopics => delete_topics(body, node_id, state, out),
         ApiKey::ShareGroupHeartbeat => share_group_heartbeat(body, node_id, state, out),
+        ApiKey::ShareGroupDescribe => share_group_describe(body, node_id, state, out),
         ApiKey::ShareAcknowledge => share_acknowledge(body, api_version, node_id, state, out),
         ApiKey::UpdateFeatures => update_features(body, api_version, node_id, state, out),
         ApiKey::StreamsGroupDescribe => streams_group_describe(body, node_id, state, out),
@@ -524,8 +526,17 @@ pub(crate) fn dispatch_error(
             }
             write_empty_tagged_fields(out)
         }
+        ApiKey::ShareGroupDescribe => {
+            let req = GroupDescribeReq::read(body)?;
+            out.put_i32(0);
+            write_compact_array_len(out, req.group_ids.len())?;
+            for group_id in &req.group_ids {
+                write_share_group_error(out, code, None, group_id)?;
+            }
+            write_empty_tagged_fields(out)
+        }
         ApiKey::StreamsGroupDescribe => {
-            let req = StreamsGroupDescribeReq::read(body)?;
+            let req = GroupDescribeReq::read(body)?;
             out.put_i32(0);
             write_compact_array_len(out, req.group_ids.len())?;
             for group_id in &req.group_ids {
@@ -4078,6 +4089,114 @@ fn update_features(
     write_response(out, ErrorCode::None, &results)
 }
 
+// ── ShareGroupDescribe (KIP-932) ─────────────────────────────────────────
+
+/// Serve a `ShareGroupDescribe` (API key 77, v1) from the share groups that
+/// [`share_group_heartbeat`] maintains.
+fn share_group_describe(
+    body: &mut Bytes,
+    node_id: i32,
+    state: &mut ClusterState,
+    out: &mut BytesMut,
+) -> Result<()> {
+    let req = GroupDescribeReq::read(body)?;
+
+    out.put_i32(0); // throttle_time_ms
+    write_compact_array_len(out, req.group_ids.len())?;
+
+    for group_id in &req.group_ids {
+        if state.group_coordinator(group_id) != node_id {
+            write_share_group_error(out, ErrorCode::NotCoordinator, None, group_id)?;
+            continue;
+        }
+        let Some(group) = state.share_groups.get(group_id) else {
+            write_share_group_error(
+                out,
+                ErrorCode::GroupIdNotFound,
+                Some("group not found"),
+                group_id,
+            )?;
+            continue;
+        };
+
+        write_error(out, ErrorCode::None);
+        write_compact_nullable_string(out, None)?; // error_message
+        write_compact_string(out, group_id)?;
+        write_compact_string(
+            out,
+            if group.members.is_empty() {
+                "Empty"
+            } else {
+                "Stable"
+            },
+        )?;
+        out.put_i32(group.group_epoch);
+        out.put_i32(group.group_epoch); // assignment_epoch
+        write_compact_string(out, "simple")?; // assignor_name
+
+        let mut member_ids: Vec<&String> = group.members.keys().collect();
+        member_ids.sort();
+        write_compact_array_len(out, member_ids.len())?;
+        for member_id in member_ids {
+            let member = &group.members[member_id];
+            write_compact_string(out, member_id)?;
+            write_compact_nullable_string(out, None)?; // rack_id
+            out.put_i32(member.member_epoch);
+            write_compact_string(out, "krafka-test")?; // client_id
+            write_compact_string(out, "127.0.0.1")?; // client_host
+            write_compact_array_len(out, member.subscribed_topics.len())?;
+            for topic in &member.subscribed_topics {
+                write_compact_string(out, topic)?;
+            }
+            // Assignment struct: topic_partitions, then its tagged fields.
+            let mut topics: Vec<&String> = member.assignment.keys().collect();
+            topics.sort();
+            write_compact_array_len(out, topics.len())?;
+            for topic in topics {
+                let topic_id = state.topics.get(topic).map_or([0; 16], |t| t.topic_id);
+                out.put_slice(&topic_id);
+                write_compact_string(out, topic)?;
+                let partitions = &member.assignment[topic];
+                write_compact_array_len(out, partitions.len())?;
+                for p in partitions {
+                    out.put_i32(*p);
+                }
+                write_empty_tagged_fields(out)?;
+            }
+            write_empty_tagged_fields(out)?; // assignment
+            write_empty_tagged_fields(out)?; // member
+        }
+
+        out.put_i32(if req.include_authorized_operations {
+            0
+        } else {
+            i32::MIN
+        });
+        write_empty_tagged_fields(out)?;
+    }
+
+    write_empty_tagged_fields(out)
+}
+
+/// Write one failed `DescribedGroup` of a `ShareGroupDescribe` response.
+fn write_share_group_error(
+    out: &mut BytesMut,
+    code: ErrorCode,
+    message: Option<&str>,
+    group_id: &str,
+) -> Result<()> {
+    write_error(out, code);
+    write_compact_nullable_string(out, message)?;
+    write_compact_string(out, group_id)?;
+    write_compact_string(out, "")?; // group_state
+    out.put_i32(0); // group_epoch
+    out.put_i32(0); // assignment_epoch
+    write_compact_string(out, "")?; // assignor_name
+    write_compact_array_len(out, 0)?; // members
+    out.put_i32(i32::MIN); // authorized_operations
+    write_empty_tagged_fields(out)
+}
+
 // ── StreamsGroupDescribe (KIP-1071) ──────────────────────────────────────
 
 /// Serve a `StreamsGroupDescribe` (API key 89, v0).
@@ -4096,7 +4215,7 @@ fn streams_group_describe(
     state: &mut ClusterState,
     out: &mut BytesMut,
 ) -> Result<()> {
-    let req = StreamsGroupDescribeReq::read(body)?;
+    let req = GroupDescribeReq::read(body)?;
 
     out.put_i32(0); // throttle_time_ms
     write_compact_array_len(out, req.group_ids.len())?;

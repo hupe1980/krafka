@@ -17,7 +17,7 @@ use crate::protocol::{
 use super::AdminClient;
 use super::driver::{Mode, Target, answer, exchange, negotiate};
 
-/// Consumer group type (classic vs. the KIP-848 consumer protocol).
+/// Group type, as ListGroups v5+ and the describe calls report it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupType {
@@ -25,7 +25,9 @@ pub enum GroupType {
     Classic,
     /// Consumer group protocol (KIP-848, ConsumerGroupHeartbeat).
     Consumer,
-    /// Another group type, by its name (`share`, `streams`, …).
+    /// Share group (KIP-932).
+    Share,
+    /// Another group type, by its name (`streams`, …).
     Unknown(String),
 }
 
@@ -34,6 +36,7 @@ impl GroupType {
         match name {
             "classic" => Self::Classic,
             "consumer" => Self::Consumer,
+            "share" => Self::Share,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -44,6 +47,7 @@ impl std::fmt::Display for GroupType {
         match self {
             Self::Classic => f.write_str("classic"),
             Self::Consumer => f.write_str("consumer"),
+            Self::Share => f.write_str("share"),
             Self::Unknown(s) => f.write_str(s),
         }
     }
@@ -629,10 +633,12 @@ mod tests {
     fn test_group_type_parsing() {
         assert_eq!(GroupType::parse("classic"), GroupType::Classic);
         assert_eq!(GroupType::parse("consumer"), GroupType::Consumer);
+        assert_eq!(GroupType::parse("share"), GroupType::Share);
+        assert_eq!(GroupType::Share.to_string(), "share");
         assert_eq!(
-            GroupType::parse("share"),
-            GroupType::Unknown("share".to_string())
+            GroupType::parse("streams"),
+            GroupType::Unknown("streams".to_string())
         );
-        assert_eq!(GroupType::Unknown("share".into()).to_string(), "share");
+        assert_eq!(GroupType::Unknown("streams".into()).to_string(), "streams");
     }
 }

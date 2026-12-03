@@ -99,6 +99,10 @@ fn evidence() {
     // KIP-932
     { use krafka::share_consumer::ShareConsumer as _; }
     // KIP-932
+    { use krafka::admin::ShareGroupDescription as _; }
+    // KIP-932
+    { use krafka::admin::DescribeShareGroupsOptions as _; }
+    // KIP-932
     { use krafka::admin::SharePartitionOffset as _; }
     // KIP-939
     #[cfg(feature = "unstable-protocol")]

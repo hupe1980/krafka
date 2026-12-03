@@ -79,8 +79,9 @@ pub use crate::protocol::{
     AclBinding, AclBindingFilter, AclOperation, AclPatternType, AclPermissionType, AclResourceType,
     ConfigResourceType, DescribedStreamsGroup, ElectionType, FeatureUpdateKey, FeatureUpgradeType,
     FinalizedFeature, ListedConfigResource, ScramCredentialDeletion, ScramCredentialUpsertion,
-    StreamsAssignment, StreamsEndpoint, StreamsGroupMember, StreamsKeyValue, StreamsSubtopology,
-    StreamsTaskIds, StreamsTaskOffset, StreamsTopicInfo, StreamsTopology, SupportedFeature,
+    ShareGroupDescription, ShareGroupMember, ShareTopicAssignment, StreamsAssignment,
+    StreamsEndpoint, StreamsGroupMember, StreamsKeyValue, StreamsSubtopology, StreamsTaskIds,
+    StreamsTaskOffset, StreamsTopicInfo, StreamsTopology, SupportedFeature,
 };
 
 /// Declare an operation's options struct: a `timeout` plus the listed
@@ -144,6 +145,7 @@ mod partitions;
 mod quotas;
 mod scram;
 mod share_group_offsets;
+mod share_groups;
 mod streams_groups;
 mod tokens;
 mod topics;
@@ -187,6 +189,7 @@ pub use share_group_offsets::{
     AlterShareGroupOffsetsOptions, DeleteShareGroupOffsetsOptions,
     DescribeShareGroupOffsetsOptions, SharePartitionOffset,
 };
+pub use share_groups::DescribeShareGroupsOptions;
 pub use streams_groups::DescribeStreamsGroupsOptions;
 pub use tokens::{
     CreateDelegationTokenOptions, DelegationToken, DelegationTokenPrincipal,

@@ -256,9 +256,8 @@ reason = "Broker-side change; the client only negotiates Fetch v15, which moves 
 [[kip]]
 id = "KIP-932"
 title = "Queues for Kafka"
-status = "partial"
-evidence = ["api:ShareGroupHeartbeat@1", "api:ShareFetch@1", "api:ShareAcknowledge@1", "api:FindCoordinator@6", "api:DescribeShareGroupOffsets@0", "api:AlterShareGroupOffsets@0", "api:DeleteShareGroupOffsets@0", "symbol:krafka::share_consumer::ShareConsumer", "symbol:krafka::admin::SharePartitionOffset"]
-reason = "The share consumer and share-group offset administration are implemented, but ShareGroupDescribe is never sent, so no admin call describes or lists share groups' members."
+status = "implemented"
+evidence = ["api:ShareGroupHeartbeat@1", "api:ShareGroupDescribe@1", "api:ShareFetch@1", "api:ShareAcknowledge@1", "api:FindCoordinator@6", "api:DescribeShareGroupOffsets@0", "api:AlterShareGroupOffsets@0", "api:DeleteShareGroupOffsets@0", "symbol:krafka::share_consumer::ShareConsumer", "symbol:krafka::admin::ShareGroupDescription", "symbol:krafka::admin::DescribeShareGroupsOptions", "symbol:krafka::admin::SharePartitionOffset"]
 
 [[kip]]
 id = "KIP-939"

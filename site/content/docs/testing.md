@@ -497,7 +497,8 @@ controller routing, KIP-714 telemetry, the full transaction protocol, and
   archive the record, `Release` returns it with a higher delivery count,
   `Renew` keeps it, and records a member holds come back when it leaves or
   closes its session. v2's record-limit acquire mode (KIP-1206) acquires
-  exactly `max_records`.
+  exactly `max_records`. `ShareGroupDescribe` v1 reports the members, their
+  subscriptions and assignments.
 
 `StreamsGroupDescribe` (KIP-1071, key 89) is served from a fixture a test
 populates directly via `with_state`. krafka cannot *join* a Streams group — that

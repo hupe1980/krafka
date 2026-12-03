@@ -84,6 +84,7 @@ PASSTHROUGH = {
     # came off the wire — topology, tasks, offsets and all. Nothing is mapped,
     # so nothing can be dropped.
     "DescribedStreamsGroup": "returned verbatim by AdminClient::describe_streams_groups",
+    "ShareGroupDescription": "returned verbatim by AdminClient::describe_share_groups",
 }
 
 MESSAGES = "src/protocol/messages"

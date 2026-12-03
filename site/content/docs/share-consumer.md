@@ -325,10 +325,18 @@ consumer, and the share consumer pushes KIP-714 telemetry by default — see
 
 ## Operating a Share Group
 
-Reading, resetting and deleting a share group's start offsets are
-`AdminClient` operations (Kafka 4.2+):
+Describing a share group's members and assignments, and reading, resetting
+and deleting its start offsets are `AdminClient` operations (Kafka 4.2+):
 
 ```rust,compile
+// Members and the partitions assigned to each.
+let groups = admin.describe_share_groups(["my-share-group"], Default::default()).await?;
+if let Some(Ok(group)) = groups.get("my-share-group") {
+    for member in &group.members {
+        println!("{} {:?}", member.member_id, member.assignment);
+    }
+}
+
 // Lag monitoring — `lag` requires Kafka 4.3 (KIP-1226); older brokers report None.
 use krafka::admin::TopicPartition;
 

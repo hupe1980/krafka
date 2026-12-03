@@ -1962,18 +1962,19 @@ impl UpdateFeaturesReq {
     }
 }
 
-// ── StreamsGroupDescribe (KIP-1071) ──────────────────────────────────────
+// ── StreamsGroupDescribe (KIP-1071), ShareGroupDescribe (KIP-932) ────────
 
-/// A `StreamsGroupDescribe` v0 request.
+/// A `StreamsGroupDescribe` v0 or `ShareGroupDescribe` v1 request; both have
+/// this shape.
 #[derive(Debug)]
-pub(crate) struct StreamsGroupDescribeReq {
+pub(crate) struct GroupDescribeReq {
     /// Groups to describe.
     pub group_ids: Vec<String>,
     /// Whether the caller asked for the authorized-operations bitfield.
     pub include_authorized_operations: bool,
 }
 
-impl StreamsGroupDescribeReq {
+impl GroupDescribeReq {
     pub(crate) fn read(buf: &mut impl Buf) -> Result<Self> {
         let count = read_compact_array_len(buf)?;
         let mut group_ids = Vec::with_capacity(count);

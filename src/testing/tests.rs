@@ -2363,6 +2363,86 @@ async fn describe_streams_groups_reports_unknown_groups_individually() {
     ));
 }
 
+/// `describe_share_groups` reports the members that joined with
+/// `ShareGroupHeartbeat`, their subscriptions and their assignments by topic
+/// ID and name; an unknown group fails on its own.
+#[tokio::test]
+async fn describe_share_groups_reports_members_and_assignments() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 2);
+    let topic_id = broker.with_state(|s| s.topics["events"].topic_id);
+
+    let a = share_consumer_for(&broker, "described-share").await;
+    let b = share_consumer_for(&broker, "described-share").await;
+    a.subscribe(&["events"]).await.unwrap();
+    b.subscribe(&["events"]).await.unwrap();
+
+    let admin = admin_for(&broker).await;
+    let groups = admin
+        .describe_share_groups(["described-share", "missing"], Default::default())
+        .await
+        .expect("ShareGroupDescribe should succeed");
+
+    assert!(matches!(
+        groups["missing"],
+        Err(crate::error::KrafkaError::Broker {
+            code: ErrorCode::GroupIdNotFound,
+            ..
+        })
+    ));
+
+    let group = groups["described-share"].as_ref().expect("group described");
+    assert_eq!(group.group_id, "described-share");
+    assert_eq!(group.group_state, "Stable");
+    assert_eq!(group.assignor_name, "simple");
+    assert_eq!(group.authorized_operations, i32::MIN);
+    assert_eq!(group.members.len(), 2);
+
+    let mut assigned: Vec<i32> = Vec::new();
+    for member in &group.members {
+        assert!(member.member_epoch > 0);
+        assert_eq!(member.subscribed_topic_names, ["events"]);
+        for topic in &member.assignment {
+            assert_eq!(topic.topic_name, "events");
+            assert_eq!(topic.topic_id, topic_id);
+            assigned.extend(&topic.partitions);
+        }
+    }
+    assigned.sort_unstable();
+    assigned.dedup();
+    assert_eq!(assigned, [0, 1]);
+
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}
+
+/// A per-group error from the coordinator is that group's `Err`, not the
+/// call's.
+#[tokio::test]
+async fn describe_share_groups_reports_a_group_error_per_group() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.on(ApiKey::ShareGroupDescribe, |_| {
+        Control::Error(ErrorCode::GroupAuthorizationFailed)
+    });
+
+    let admin = admin_for(&broker).await;
+    let groups = admin
+        .describe_share_groups(
+            ["denied"],
+            crate::admin::DescribeShareGroupsOptions::default().include_authorized_operations(true),
+        )
+        .await
+        .expect("a group error must not fail the call");
+
+    assert!(matches!(
+        groups["denied"],
+        Err(crate::error::KrafkaError::Broker {
+            code: ErrorCode::GroupAuthorizationFailed,
+            ..
+        })
+    ));
+}
+
 // ── Consumer wakeup and committed-offset lookup ──────────────────────────
 
 /// `wakeup()` must interrupt a `poll()` that is already parked on the broker,

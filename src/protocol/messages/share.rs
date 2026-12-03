@@ -75,7 +75,7 @@ pub struct ShareGroupHeartbeatResponse {
     pub assignment: Option<Vec<ShareGroupTopicPartitions>>,
 }
 
-/// Topic-partition assignment in share group responses.
+/// Topic-partition assignment in a `ShareGroupHeartbeat` response.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ShareGroupTopicPartitions {
@@ -204,27 +204,30 @@ pub struct ShareGroupDescribeResponse {
     pub groups: Vec<ShareGroupDescription>,
 }
 
-/// A single described share group (KIP-932).
+/// One described share group (KIP-932).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ShareGroupDescription {
-    /// Error code for this group.
+    /// Per-group error, or `None` on success.
     pub error_code: ErrorCode,
-    /// Error message, or None.
+    /// Per-group error message, if the broker supplied one.
     pub error_message: Option<String>,
     /// Group ID.
     pub group_id: String,
-    /// Current group state.
+    /// Group state (`Empty`, `Stable`, `Dead`), or the empty string.
     pub group_state: String,
     /// Group epoch.
     pub group_epoch: i32,
     /// Assignment epoch.
     pub assignment_epoch: i32,
-    /// Selected assignor.
+    /// The server-side assignor.
     pub assignor_name: String,
     /// Members of the group.
     pub members: Vec<ShareGroupMember>,
-    /// Authorized operations bitfield.
+    /// Authorized-operations bitfield.
+    ///
+    /// `i32::MIN` is the broker's "not requested" sentinel, which is what you
+    /// get unless the request set `include_authorized_operations`.
     pub authorized_operations: i32,
 }
 
@@ -234,7 +237,7 @@ pub struct ShareGroupDescription {
 pub struct ShareGroupMember {
     /// Member ID.
     pub member_id: String,
-    /// Rack ID, or None.
+    /// Rack the member runs in, when it reports one.
     pub rack_id: Option<String>,
     /// Current member epoch.
     pub member_epoch: i32,
@@ -244,14 +247,14 @@ pub struct ShareGroupMember {
     pub client_host: String,
     /// Subscribed topic names.
     pub subscribed_topic_names: Vec<String>,
-    /// Current assignment (topic partitions).
-    pub assignment: Vec<ShareGroupDescribeTopicPartitions>,
+    /// Current assignment. Members of a share group may share partitions.
+    pub assignment: Vec<ShareTopicAssignment>,
 }
 
-/// Topic partition info in a share group describe response, with topic name (KIP-932).
+/// Partitions of one topic in a share group member's assignment (KIP-932).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct ShareGroupDescribeTopicPartitions {
+pub struct ShareTopicAssignment {
     /// Topic ID.
     pub topic_id: [u8; 16],
     /// Topic name.
@@ -327,7 +330,7 @@ impl ShareGroupDescribeResponse {
                         partitions.push(i32::decode(buf)?);
                     }
                     let _ = TaggedFields::decode(buf)?;
-                    assignment.push(ShareGroupDescribeTopicPartitions {
+                    assignment.push(ShareTopicAssignment {
                         topic_id,
                         topic_name,
                         partitions,
