@@ -7,10 +7,14 @@
 //!
 //! The process's user + system CPU time divided by records, for a streaming
 //! caller: records go through `enqueue` with at most [`WINDOW`] handles
-//! outstanding, awaited in order. Three configurations run in one process:
+//! outstanding, awaited in order. Four configurations run in one process:
 //!
 //! - `floor`: build the same records and drop them; no Kafka work.
 //! - `no-subscriber`: the send path with no `tracing` subscriber.
+//! - `flush-batch`: the same records with each handle dropped at once and a
+//!   `flush` every [`WINDOW`] records: one wake-up per window instead of one
+//!   per record. Its gap to `no-subscriber` is what per-record completion
+//!   costs a streaming caller.
 //! - `fmt-info`: the same with a `tracing_subscriber::fmt` subscriber at
 //!   `info`, writing to a sink — the logging setup most applications have.
 //!
@@ -106,6 +110,17 @@ async fn stream(producer: &Producer, n: usize) {
     producer.flush().await.expect("flushed");
 }
 
+/// Dropped handles, a `flush` per window: no per-record wake-up.
+async fn stream_flushed(producer: &Producer, n: usize) {
+    for i in 0..n {
+        drop(producer.enqueue(record(i)).await.expect("enqueued"));
+        if (i + 1) % WINDOW == 0 {
+            producer.flush().await.expect("flushed");
+        }
+    }
+    producer.flush().await.expect("flushed");
+}
+
 fn main() {
     if process_cpu().is_none() {
         println!("send_cpu: CPU time unsupported on this platform");
@@ -142,6 +157,9 @@ fn main() {
     }));
     figures.extend(measure("no-subscriber", n, || {
         rt.block_on(stream(&producer, n));
+    }));
+    figures.extend(measure("flush-batch", n, || {
+        rt.block_on(stream_flushed(&producer, n));
     }));
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)

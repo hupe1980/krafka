@@ -2156,6 +2156,11 @@ impl TransactionalProducer {
     /// itself. Does not make the records visible to `read_committed`
     /// consumers — only the commit does.
     ///
+    /// Returns `Ok` once every covered send has an outcome, delivered or
+    /// failed. A failed send is reported on its handle, and
+    /// [`commit`](Self::commit) then refuses with
+    /// [`TransactionAbortable`](KrafkaError::TransactionAbortable).
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. Dropping it stops the wait, not the sends:

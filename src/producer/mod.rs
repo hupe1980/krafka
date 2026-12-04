@@ -712,6 +712,12 @@ impl Producer {
     /// send queued afterwards neither holds it up nor, by completing, ends it
     /// early. Buffered batches go out at once instead of waiting for `linger`.
     ///
+    /// Returns `Ok` once every covered send has an outcome, whether it was
+    /// delivered or failed: `flush` reports no record's failure. A failure
+    /// reaches the record's [`DeliveryHandle`] and the interceptors'
+    /// `on_acknowledgement`; a caller that drops its handles and relies on
+    /// `flush` sees no delivery error.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. Dropping it stops the wait, not the sends:
