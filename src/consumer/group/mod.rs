@@ -645,10 +645,8 @@ impl GroupCoordinator {
 
         // A new classic coordinator does not know the previous generation;
         // rejoin rather than commit or heartbeat with a stale one. A KIP-848
-        // group's members and epochs live in `__consumer_offsets` and move
-        // with the group, so the member keeps its id and epoch: resetting
-        // them under a running heartbeat task sent an epoch-0 heartbeat with
-        // owned partitions, which Kafka rejects as `INVALID_REQUEST`.
+        // group's members and epochs move with the group, so the member keeps
+        // its id and epoch.
         if let Some(old_id) = old_coordinator_id
             && old_id != find_response.node_id
             && !self.is_consumer_protocol()

@@ -146,6 +146,13 @@ impl GroupCoordinator {
         // null) owned-partition list. The caller built its fields for the
         // epoch it saw; enforce the rule for the epoch actually sent.
         let (subscribed_topic_names, topic_partitions) = if member_epoch == 0 {
+            if topic_partitions.as_ref().is_none_or(|tp| !tp.is_empty()) {
+                warn!(
+                    "Group '{}' is at member epoch 0 under a running heartbeat; rejoining \
+                     with no owned partitions",
+                    self.group_id
+                );
+            }
             (
                 Some(subscribed_topic_names.unwrap_or_else(|| self.topics_for_join())),
                 Some(Vec::new()),

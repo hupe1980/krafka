@@ -86,7 +86,7 @@ tokio-socks = "0.5"
 
 # JSON serialisation for the OIDC token provider (optional)
 serde = { version = "1.0.210", features = ["derive"], optional = true }
-serde_json = { version = "1.0.45", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 [features]
 default = ["ring"]

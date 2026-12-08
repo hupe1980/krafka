@@ -1,12 +1,7 @@
 //! A KIP-848 member survives its group coordinator moving to another broker,
-//! as happens on every rolling restart of a managed cluster (#90).
-//!
-//! The group's members and epochs move with the group, so the member keeps
-//! its id and epoch and goes on heartbeating to the new coordinator. It used
-//! to reset its identity under a running heartbeat task, whose next heartbeat
-//! carried `MemberEpoch = 0` with the partitions it still owned; Kafka
-//! rejects that as `INVALID_REQUEST` ("TopicPartitions must be empty when
-//! (re-)joining.") and `poll()` failed.
+//! as on a rolling restart (#90): the group's members and epochs move with
+//! the group, so the member keeps its id and epoch and goes on heartbeating
+//! to the new coordinator.
 //!
 //! Run: `cargo test --features test-broker --test kip848_coordinator_move`
 #![cfg(feature = "test-broker")]

@@ -15,14 +15,14 @@ not a complete record.
 
 ### Fixed
 
-- A KIP-848 member survives its group coordinator moving to another broker,
-  as on a rolling restart (#90). It used to reset its member id and epoch
-  under the running heartbeat task, whose next heartbeat went out at epoch 0
-  with the partitions it still owned (or a null list); Kafka rejected it with
-  `INVALID_REQUEST` ("TopicPartitions must be empty when (re-)joining.") and
-  `poll()` returned that error. The member now keeps its id and epoch, and a
-  heartbeat at epoch 0 always carries the subscription and an empty
-  owned-partition list.
+- A KIP-848 member keeps its member id and epoch when its group coordinator
+  moves to another broker, as on a rolling restart, instead of failing `poll()`
+  with `INVALID_REQUEST` (#90).
+
+### Security
+
+- The `oauth-oidc` feature requires `serde_json` 1.0.157, which fixes
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 
 ## [0.33.0] — 2026-12-03
 

@@ -1530,6 +1530,7 @@ fn consumer_group_heartbeat(
                 ErrorCode::InvalidRequest,
                 message,
                 Some(&req.member_id),
+                0,
             );
         }
     }
@@ -1908,12 +1909,13 @@ fn write_heartbeat_error_message(
     code: ErrorCode,
     message: &str,
     member_id: Option<&str>,
+    member_epoch: i32,
 ) -> Result<()> {
     out.put_i32(0); // throttle_time_ms
     write_error(out, code);
     write_compact_nullable_string(out, Some(message))?;
     write_compact_nullable_string(out, member_id)?;
-    out.put_i32(0); // member_epoch
+    out.put_i32(member_epoch);
     out.put_i32(HEARTBEAT_INTERVAL_MS);
     write_heartbeat_assignment(out, None)?;
     write_empty_tagged_fields(out)
@@ -1926,14 +1928,7 @@ fn write_heartbeat_error(
     member_id: Option<&str>,
     member_epoch: i32,
 ) -> Result<()> {
-    out.put_i32(0); // throttle_time_ms
-    write_error(out, code);
-    write_compact_nullable_string(out, Some(&format!("{code:?}")))?;
-    write_compact_nullable_string(out, member_id)?;
-    out.put_i32(member_epoch);
-    out.put_i32(HEARTBEAT_INTERVAL_MS);
-    write_heartbeat_assignment(out, None)?;
-    write_empty_tagged_fields(out)
+    write_heartbeat_error_message(out, code, &format!("{code:?}"), member_id, member_epoch)
 }
 
 // ---------------------------------------------------------------------------
