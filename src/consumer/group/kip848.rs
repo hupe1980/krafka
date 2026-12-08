@@ -117,6 +117,10 @@ impl GroupCoordinator {
 
     /// Send one `ConsumerGroupHeartbeat` (API key 68) and apply its answer.
     ///
+    /// At member epoch 0 the request always carries the subscription and an
+    /// empty owned-partition list, whatever `subscribed_topic_names` and
+    /// `topic_partitions` say.
+    ///
     /// An error answer never changes the member epoch. `FENCED_MEMBER_EPOCH`,
     /// `UNKNOWN_MEMBER_ID` and `STALE_MEMBER_EPOCH` mean the coordinator no
     /// longer counts this member at the epoch it sent: its partitions are lost
@@ -137,6 +141,18 @@ impl GroupCoordinator {
             inner.member_id.clone()
         };
         let member_epoch = self.member_epoch.load(Ordering::Acquire);
+        // At epoch 0 the member is (re-)joining, and Kafka rejects the
+        // heartbeat unless it carries the subscription and an empty (not
+        // null) owned-partition list. The caller built its fields for the
+        // epoch it saw; enforce the rule for the epoch actually sent.
+        let (subscribed_topic_names, topic_partitions) = if member_epoch == 0 {
+            (
+                Some(subscribed_topic_names.unwrap_or_else(|| self.topics_for_join())),
+                Some(Vec::new()),
+            )
+        } else {
+            (subscribed_topic_names, topic_partitions)
+        };
         // The assignor travels with the subscription: on a join and on every
         // full heartbeat.
         let server_assignor = subscribed_topic_names
