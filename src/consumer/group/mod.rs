@@ -643,10 +643,15 @@ impl GroupCoordinator {
         let old_coordinator_id = self.coordinator_id.lock().replace(find_response.node_id);
         *self.coordinator_addr.write() = Some(coordinator_addr.clone());
 
-        // A new coordinator does not know the previous generation or member
-        // epoch; rejoin rather than commit or heartbeat with a stale one.
+        // A new classic coordinator does not know the previous generation;
+        // rejoin rather than commit or heartbeat with a stale one. A KIP-848
+        // group's members and epochs live in `__consumer_offsets` and move
+        // with the group, so the member keeps its id and epoch: resetting
+        // them under a running heartbeat task sent an epoch-0 heartbeat with
+        // owned partitions, which Kafka rejects as `INVALID_REQUEST`.
         if let Some(old_id) = old_coordinator_id
             && old_id != find_response.node_id
+            && !self.is_consumer_protocol()
         {
             info!(
                 "Group coordinator for '{}' changed from node {} to node {}; rejoining",
@@ -685,8 +690,8 @@ impl GroupCoordinator {
     }
 
     /// Forget the coordinator so the next request re-discovers it. The node
-    /// id is kept: a rediscovery that lands on another node rejoins, since
-    /// the new coordinator does not know this generation.
+    /// id is kept: a classic member whose rediscovery lands on another node
+    /// rejoins, since the new coordinator does not know this generation.
     fn drop_coordinator(&self) {
         *self.coordinator_addr.write() = None;
     }

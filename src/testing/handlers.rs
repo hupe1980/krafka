@@ -1505,6 +1505,35 @@ fn consumer_group_heartbeat(
             subscribed_topic_regex: req.subscribed_topic_regex.clone(),
         });
 
+    // Apache Kafka validates a (re-)join before it looks at the group
+    // (`GroupCoordinatorService#throwIfConsumerGroupHeartbeatRequestIsInvalid`).
+    if req.member_epoch == 0 {
+        let invalid = if req.rebalance_timeout_ms == -1 {
+            Some("RebalanceTimeoutMs must be provided in first request.")
+        } else if req
+            .topic_partitions
+            .as_ref()
+            .is_none_or(|tp| !tp.is_empty())
+        {
+            Some("TopicPartitions must be empty when (re-)joining.")
+        } else if req.subscribed_topic_names.is_none() && req.subscribed_topic_regex.is_none() {
+            Some(
+                "Either SubscribedTopicNames or SubscribedTopicRegex must be non-null when \
+                 (re-)joining.",
+            )
+        } else {
+            None
+        };
+        if let Some(message) = invalid {
+            return write_heartbeat_error_message(
+                out,
+                ErrorCode::InvalidRequest,
+                message,
+                Some(&req.member_id),
+            );
+        }
+    }
+
     // Members whose session expired leave the group, and their partitions
     // become assignable. Expiry is applied when a heartbeat reaches the group.
     let now = tokio::time::Instant::now();
@@ -1871,6 +1900,23 @@ fn compute_target_assignment(
     }
 
     targets
+}
+
+/// Write a `ConsumerGroupHeartbeat` error response with the broker's message.
+fn write_heartbeat_error_message(
+    out: &mut BytesMut,
+    code: ErrorCode,
+    message: &str,
+    member_id: Option<&str>,
+) -> Result<()> {
+    out.put_i32(0); // throttle_time_ms
+    write_error(out, code);
+    write_compact_nullable_string(out, Some(message))?;
+    write_compact_nullable_string(out, member_id)?;
+    out.put_i32(0); // member_epoch
+    out.put_i32(HEARTBEAT_INTERVAL_MS);
+    write_heartbeat_assignment(out, None)?;
+    write_empty_tagged_fields(out)
 }
 
 /// Write a `ConsumerGroupHeartbeat` error response.

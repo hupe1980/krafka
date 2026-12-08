@@ -516,7 +516,6 @@ pub(crate) struct ConsumerGroupHeartbeatReq {
     #[allow(dead_code)]
     pub rack_id: Option<String>,
     /// Rebalance timeout, or `-1` when unchanged.
-    #[allow(dead_code)]
     pub rebalance_timeout_ms: i32,
     /// Subscribed topics, or `None` when unchanged since the last heartbeat.
     pub subscribed_topic_names: Option<Vec<String>>,
@@ -525,7 +524,6 @@ pub(crate) struct ConsumerGroupHeartbeatReq {
     /// Requested server-side assignor, or `None`.
     pub server_assignor: Option<String>,
     /// Partitions the member currently owns, or `None` when unchanged.
-    #[allow(dead_code)]
     pub topic_partitions: Option<Vec<HeartbeatTopicPartitions>>,
 }
 
