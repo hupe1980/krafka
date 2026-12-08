@@ -58,8 +58,8 @@ async fn producer_for(linger: Duration, batch_size: usize) -> (FakeBroker, Produ
 /// The single-record send path, at the two `linger` settings that exercise
 /// different accumulator behaviour.
 ///
-/// `linger = 0` is the configuration that used to take the deleted unbatched
-/// path, so it is the one most worth watching for a regression.
+/// `linger = 0` sends each record in its own batch, so it shows the per-record
+/// overhead most directly.
 fn bench_send_single(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("send_single");

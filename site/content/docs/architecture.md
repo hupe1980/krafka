@@ -199,8 +199,9 @@ different groups on the same handle, would hold up each other's heartbeats and
 commits for that long. A member's coordination connection closes once the
 member is dropped. The consumer and the share consumer take it from the pool for every request, so a
 dead or session-expired one is replaced like any other. A transport error on it
-makes the member find the coordinator again; it keeps its assignment and
-rejoins only if the coordinator has moved to another broker. `FindCoordinator` and the transactional producer's
+makes the member find the coordinator again; it keeps its assignment. A classic
+member rejoins if the coordinator has moved to another broker; a KIP-848 member
+keeps its ID and epoch. `FindCoordinator` and the transactional producer's
 coordinator requests use data connections. At the `max_connections` cap a
 coordination request falls back to the broker's data connection, counted in
 `Metrics::connections.coordination_fallbacks`.

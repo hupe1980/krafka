@@ -2047,9 +2047,7 @@ async fn a_throttle_the_producer_waits_out_is_counted() {
     assert_eq!(
         snapshot.throttle_delays, 1,
         "the producer waits out the throttle before dispatching, and that wait \
-         has to be counted — it used to sleep on `throttle_remaining()` directly, \
-         which consumed the window before the request path could record it, so \
-         this metric read zero on the path most likely to be throttled"
+         is counted"
     );
     assert!(
         snapshot.throttle_delay_ms > 0,

@@ -851,6 +851,9 @@ Behaviour to know:
 - **Fencing revokes everything.** `FENCED_MEMBER_EPOCH`, `UNKNOWN_MEMBER_ID`
   or `STALE_MEMBER_EPOCH` drops all partitions, reports them to
   `on_partitions_lost` (do not commit there) and rejoins at epoch 0.
+- **A coordinator move keeps the membership.** When the group coordinator
+  moves to another broker, as on a rolling restart, the member keeps its ID,
+  epoch and partitions and heartbeats to the new coordinator.
 - **Revocation is acknowledged.** The coordinator does not hand a partition to
   a new owner until the old one reports it released, so a slow
   `on_partitions_revoked` delays the rebalance instead of causing overlap.
@@ -879,7 +882,7 @@ let consumer = krafka::Kafka::builder("localhost:9092")
 | Error | Handling |
 |---|---|
 | `FENCED_MEMBER_EPOCH`, `UNKNOWN_MEMBER_ID`, `STALE_MEMBER_EPOCH` | Partitions lost; the next `poll()` reports them to `on_partitions_lost` once and rejoins at epoch 0 with the same member ID |
-| `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE`, `COORDINATOR_LOAD_IN_PROGRESS`, `REBALANCE_IN_PROGRESS` | Coordinator rediscovered; the next heartbeat carries every field |
+| `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE`, `COORDINATOR_LOAD_IN_PROGRESS`, `REBALANCE_IN_PROGRESS` | Coordinator rediscovered; the member keeps its ID, epoch and partitions, and the next heartbeat carries every field |
 | `UNRELEASED_INSTANCE_ID` | Another live process uses the same `group_instance_id`; `poll()` fails with `KrafkaError::Fenced` |
 | `UNSUPPORTED_ASSIGNOR` | `poll()` fails with a non-retriable error naming the `group_remote_assignor` |
 | `GROUP_AUTHORIZATION_FAILED`, `INVALID_GROUP_ID`, `GROUP_MAX_SIZE_REACHED`, `UNSUPPORTED_VERSION`, `INVALID_REQUEST` | `poll()` fails with a non-retriable error |

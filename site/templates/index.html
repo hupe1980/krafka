@@ -54,6 +54,33 @@
     </div>
   </section>
 
+  {%- if section.extra.faq %}
+  <section class="prose-section" aria-labelledby="faq">
+    <div class="wrap prose">
+      <h2 id="faq">FAQ</h2>
+      {%- for f in section.extra.faq %}
+      <h3>{{ f.q }}</h3>
+      <p>{{ f.a | markdown(inline=true) | safe }}</p>
+      {%- endfor %}
+    </div>
+  </section>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {%- for f in section.extra.faq %}
+      {
+        "@type": "Question",
+        "name": {{ f.q | json_encode | safe }},
+        "acceptedAnswer": { "@type": "Answer", "text": {{ f.a | markdown(inline=true) | striptags | json_encode | safe }} }
+      }{% if not loop.last %},{% endif %}
+      {%- endfor %}
+    ]
+  }
+  </script>
+  {%- endif %}
+
   <section class="cta">
     <div class="wrap">
       <h2>Connect to your first broker</h2>

@@ -900,9 +900,8 @@ async fn test_topic_survives_a_partial_metadata_refresh_for_another_topic() {
         .await
         .expect("a stale topic refreshes itself");
 
-    // Topic B still exists in the cluster. It used to be evicted by the
-    // refresh above and then reported as `unknown topic` for the rest of the
-    // producer's life, because nothing on the send path re-fetched it.
+    // Topic B still exists in the cluster: a refresh for topic A must not
+    // leave it unknown to the send path.
     let _ = producer
         .send(krafka::Record::new(topic_b, "after-refresh"))
         .await

@@ -13,6 +13,8 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.33.1] — 2026-12-08
+
 ### Fixed
 
 - A KIP-848 member keeps its member id and epoch when its group coordinator
@@ -22,7 +24,8 @@ not a complete record.
 ### Security
 
 - The `oauth-oidc` feature requires `serde_json` 1.0.157, which fixes
-  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and `serde`
+  1.0.220.
 
 ## [0.33.0] — 2026-12-03
 
@@ -1858,7 +1861,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.33.1...HEAD
+[0.33.1]: https://github.com/hupe1980/krafka/compare/v0.33.0...v0.33.1
 [0.33.0]: https://github.com/hupe1980/krafka/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/hupe1980/krafka/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/hupe1980/krafka/compare/v0.31.1...v0.32.0

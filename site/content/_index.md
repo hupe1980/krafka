@@ -23,6 +23,22 @@ body = "Choose classic or KIP-848 consumer groups for partition assignment, or u
 title = "Delivery guarantees"
 body = "Producers are idempotent by default. A delivery timeout tells you whether the record may have been written."
 
+[[extra.faq]]
+q = "Does krafka need librdkafka?"
+a = "No. krafka implements the Kafka protocol in Rust. The default build needs Rust and a C compiler for `ring`, and links neither librdkafka nor OpenSSL."
+
+[[extra.faq]]
+q = "Which Kafka versions does krafka support?"
+a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2. Redpanda works too."
+
+[[extra.faq]]
+q = "Does krafka support exactly-once processing?"
+a = "Yes. The producer is idempotent by default, and `TransactionalProducer` commits consumer offsets inside a transaction (KIP-447)."
+
+[[extra.faq]]
+q = "Can I test krafka code without a Kafka cluster?"
+a = "Yes. The `test-broker` feature adds an in-process fake Kafka cluster with fault injection, so tests need no Docker."
+
 [[extra.highlights]]
 label = "Protocol"
 value = "Kafka 4.3"

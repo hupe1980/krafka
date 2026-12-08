@@ -1,0 +1,28 @@
+# krafka
+
+> An async Apache Kafka client in pure Rust for Tokio: producer, transactions, consumer groups (classic and KIP-848), share groups (KIP-932) and admin. No librdkafka, no OpenSSL. Supports Apache Kafka 3.9+ and Redpanda.
+
+- Crate: https://crates.io/crates/krafka
+- API reference: https://docs.rs/krafka
+- Source: https://github.com/hupe1980/krafka
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/krafka/docs/getting-started/): install, connect, produce and consume
+- [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/): short recipes for common tasks
+- [Configuration](https://hupe1980.github.io/krafka/docs/configuration/): every option and its default
+- [Producer](https://hupe1980.github.io/krafka/docs/producer/): delivery, batching, idempotence and transactions
+- [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): groups, offsets, rebalances and KIP-848
+- [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
+- [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, groups, ACLs and configs
+- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, SASL, OAUTHBEARER and AWS MSK IAM
+- [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Azure Event Hubs, Google Managed Kafka, Amazon MSK and Confluent Cloud
+- [Errors](https://hupe1980.github.io/krafka/docs/errors/): error types and what to retry
+- [Testing](https://hupe1980.github.io/krafka/docs/testing/): the in-process fake broker
+- [Protocol support](https://hupe1980.github.io/krafka/docs/protocol/): APIs, versions and KIPs
+- [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): configuration and API mapping
+
+## Optional
+
+- [Upgrading](https://hupe1980.github.io/krafka/docs/upgrading/): breaking changes per release
+- [Metrics](https://hupe1980.github.io/krafka/docs/metrics/), [Performance](https://hupe1980.github.io/krafka/docs/performance/), [Architecture](https://hupe1980.github.io/krafka/docs/architecture/)

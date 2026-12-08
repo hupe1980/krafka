@@ -1,6 +1,6 @@
 [package]
 name = "krafka"
-version = "0.33.0"
+version = "0.33.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/krafka"
 documentation = "https://docs.rs/krafka"
 readme = "README.md"
-keywords = ["kafka", "async", "streaming", "messaging"]
+keywords = ["kafka", "async", "tokio", "streaming", "messaging"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
@@ -85,7 +85,7 @@ arc-swap = "1.9.0"
 tokio-socks = "0.5"
 
 # JSON serialisation for the OIDC token provider (optional)
-serde = { version = "1.0.210", features = ["derive"], optional = true }
+serde = { version = "1.0.220", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 
 [features]

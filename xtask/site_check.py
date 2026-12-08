@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
 """Structural invariants for the documentation site.
 
-# Why this exists
-
-The Jekyll site this replaced had three faults that no build step could see,
-because Jekyll happily serves a broken site:
-
-  - `performance.md` had **no front matter at all**, so Jekyll treated it as a
-    static file and shipped raw Markdown. It was linked from the README and the
-    home page.
-  - Four pairs of pages shared a `nav_order`: 5, 6, 8 and 9 each appeared
-    twice, leaving the order of half the navigation up to the sort's tie-break.
-  - `schema-registry.md` — 711 lines — was reachable from no index at all.
-
-Zola catches the first (a page it cannot parse fails the build) and, with
-`internal_level = "error"`, catches broken cross-links. It cannot catch the
-other two, because a duplicate weight and an unlisted page are both valid
-sites. Hence this.
+Zola fails the build on a page it cannot parse and, with
+`internal_level = "error"`, on a broken cross-link. A duplicate weight or an
+unlisted page is still a valid site, so this checks what Zola cannot.
 
 # What it checks
 
@@ -26,11 +13,9 @@ sites. Hence this.
      names a page that exists — no orphans in either direction.
   4. `slug_id` matches the filename, since the nav joins on it.
   5. Descriptions fit a search result: 50–160 characters.
-  6. (Version consistency moved to `xtask/version_check.py`, which covers the
-     lockfiles and dependency snippets too.)
-  7. The protocol guide's API table matches `src/protocol/mod.rs` exactly — no
+  6. The protocol guide's API table matches `src/protocol/mod.rs` exactly — no
      missing API, no stale version range.
-  8. Every guide is linked from the README, at the path the site serves.
+  7. Every guide is linked from the README, at the path the site serves.
 """
 
 from __future__ import annotations
