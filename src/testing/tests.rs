@@ -829,9 +829,7 @@ async fn the_handshake_negotiates_a_flexible_api_versions_version() {
 
     // One attempt when the broker covers the client's ceiling; two when the
     // client's ceiling is higher and it has to fall back. Deriving the
-    // expectation keeps this test honest under `unstable-protocol`, which
-    // raises the ceiling past what the fake broker (like any released Kafka)
-    // supports.
+    // expectation exercises downgrade against the v4-only fake broker.
     let client_ceiling = crate::protocol::versions::API_VERSIONS_MAX;
     let broker_ceiling = super::handlers::API_VERSIONS_RANGE.1;
     let expected_attempts = if client_ceiling > broker_ceiling {
@@ -2832,8 +2830,7 @@ async fn describe_features_reports_what_update_features_applied() {
 // `ShareAcknowledge` at v1, including the share-partition state machine that
 // replaces committed offsets: a start offset, an acquisition cursor, and a
 // per-record delivery count. See `ShareGroupState` for what is and is not
-// modelled — in particular, acquisition locks never expire here, so a record
-// is redelivered only when it is explicitly released.
+// modelled. Expiry is checked when the next partition request arrives.
 
 async fn share_consumer_for(
     broker: &FakeBroker,

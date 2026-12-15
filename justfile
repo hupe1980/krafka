@@ -35,8 +35,8 @@ cross_platform_features := "oauth-oidc,tls-encrypted-keys,unstable-protocol,test
 msrv := "1.95"
 
 # Broker versions the SASL suite runs at: the supported floor and the newest
-# 4.3 patch. CI's `integration-sasl` matrix reads this list (`just sasl-matrix`).
-sasl_versions := "3.9.0 4.3.1"
+# compatibility target. CI's `integration-sasl` matrix reads this list (`just sasl-matrix`).
+sasl_versions := "3.9.0 4.4.0"
 
 # Targets the default feature set must build for with nothing but the C
 # compiler `ring` needs.
@@ -62,12 +62,12 @@ default:
 # Ordered cheapest-first so a formatting slip fails in seconds rather than
 # after a full test run.
 [doc("Everything CI runs (no Docker suites)")]
-ci: fmt-check clippy check protocol-parity claims-check fuzz-coverage protocol-reachability secret-debug advisory-floors test-reachability config-reachability version-check ci-job-parity workflow-lint no-c no-otel cancel-safety site-check docs-test test-ring test-aws-lc test sim minimal-features doc
+ci: fmt-check clippy check benchmark-controls protocol-parity claims-check fuzz-coverage protocol-reachability secret-debug advisory-floors test-reachability config-reachability version-check ci-job-parity workflow-lint no-c no-otel cancel-safety site-check docs-test test-ring test-aws-lc test sim minimal-features doc
     @echo ""
     @echo "✓ ci passed — Docker suites not included, run 'just integration' for those"
 
 # Everything, including the Docker-backed integration suites: the plain suite
-# (CI runs it across Kafka 3.9 → 4.3; `just integration-matrix` locally), the
+# (CI runs it across Kafka 3.9 → 4.4; `just integration-matrix` locally), the
 # SASL suite at every version in `sasl_versions`, and the pinned Redpanda suite.
 [doc("ci + supply chain + Docker integration suites")]
 ci-full: ci deny integration integration-sasl-matrix integration-redpanda
@@ -213,12 +213,18 @@ protocol-parity:
 claims-check:
     python3 xtask/claims.py
     python3 xtask/claims.py --self-test >/dev/null
+    python3 xtask/brokers.py
 
 # Rewrite the generated regions and `tests/kip_evidence.rs` from
 # `xtask/kips.toml`, `Cargo.toml`, `api_versions!` and the protocol snapshot.
 [doc("Regenerate the capability claims")]
 gen-claims:
     python3 xtask/claims.py --write
+    python3 xtask/brokers.py --write
+
+[doc("Measure the broker contract on each pinned Docker listener and regenerate the matrix")]
+broker-record:
+    python3 xtask/brokers.py --record
 
 # Every (API, version) pair in `api_versions!` has a fuzz path and a committed
 # seed, and every fuzz target has seeds. `--write-seeds` regenerates the
@@ -252,6 +258,7 @@ advisory-floors:
 # it covers is deleted.
 [doc("No test may assert over its own literals")]
 test-reachability:
+    @for file in {{mutants_files}}; do [ "$file" = "--file" ] || test -s "$file" || { echo "Missing mutation target $file" >&2; exit 1; }; done
     python3 xtask/test_reachability.py
 
 # Every configuration field is settable from its builder and readable back.
@@ -313,7 +320,7 @@ sim:
 sim-replay test seed:
     KRAFKA_SIM_SEED={{seed}} KRAFKA_SIM_TRACE=1 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/sim" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" \
-        cargo test --features test-broker --test simulation -- --exact {{test}} --nocapture
+        cargo test --features {{if test == "atomic_transform" { "test-broker,unstable-protocol" } else { "test-broker" }}} --test simulation -- --exact {{test}} --nocapture
 
 # The long budget: 5000 seeds per workload, disjoint from the per-PR ones,
 # then every planted defect in tests/plants/ must be caught again.
@@ -348,7 +355,7 @@ site-check:
 # count. Not part of `ci`: the full set takes hours. `mutants-diff` is for
 # local runs on a branch.
 [doc("Mutation-test the invariant-dense modules")]
-mutants *ARGS:
+mutants *ARGS: test-reachability
     #!/usr/bin/env bash
     set -uo pipefail
     {{require}} cargo-mutants "cargo install --locked cargo-mutants" || exit 0
@@ -363,7 +370,7 @@ mutants *ARGS:
 #
 #   just mutants-diff origin/main
 [doc("Mutation-test the mutants a diff touches (report only)")]
-mutants-diff base="origin/main":
+mutants-diff base="origin/main": test-reachability
     #!/usr/bin/env bash
     set -uo pipefail
     {{require}} cargo-mutants "cargo install --locked cargo-mutants" || exit 0
@@ -383,6 +390,10 @@ mutants-diff base="origin/main":
 [doc("Documentation snippets compile")]
 docs-test:
     python3 xtask/docs_test.py
+    cargo run --locked --example fake_broker --features test-broker
+    cargo run --locked --example recovery --features test-broker
+    cargo run --locked --example producer_page --features test-broker
+    cargo run --locked --manifest-path examples/schemreg/Cargo.toml --target-dir target
 
 # Build the documentation site into site/public. Zola fails on a broken
 # internal link (`internal_level = "error"`); the output must hold its index
@@ -411,9 +422,9 @@ site-serve:
 # Re-fetch the vendored Kafka schema snapshot. Run deliberately, review the
 # diff, then run `just protocol-parity` to see what krafka must do about it.
 #
-#   just refresh-protocol-snapshot 4.3
+#   just refresh-protocol-snapshot 4.4.0
 [doc("Refresh the vendored Kafka protocol snapshot (needs network)")]
-refresh-protocol-snapshot ref="4.3":
+refresh-protocol-snapshot ref="4.4.0":
     python3 xtask/protocol_parity.py --refresh --ref {{ref}}
 
 # Build the docs with warnings denied, matching CI.
@@ -496,17 +507,19 @@ redpanda-image:
 
 # Run the Docker integration suite against every supported Kafka minor.
 #
-# 3.9 is the supported floor; 4.3 is the protocol-parity target.
+# 3.9 is the supported floor; 4.4 is the protocol-parity target.
 #
 #   just integration-matrix                    # the default matrix
 #   just integration-matrix "4.2.0 4.3.0"      # a subset
-[doc("Integration tests across Kafka 3.9 → 4.3")]
-integration-matrix versions="3.9.0 4.0.0 4.1.0 4.2.0 4.3.0":
+[doc("Integration tests across Kafka 3.9 → 4.4")]
+integration-matrix versions="3.9.0 4.0.0 4.1.0 4.2.0 4.3.0 4.4.0":
     #!/usr/bin/env bash
     set -euo pipefail
     for v in {{versions}}; do
         echo "▶ Kafka $v"
-        KAFKA_VERSION="$v" just integration
+        image=apache/kafka
+        if [[ "$v" == 3.9.* ]]; then image=apache/kafka-native; fi
+        KAFKA_IMAGE="${KAFKA_IMAGE:-$image}" KAFKA_VERSION="$v" just integration
     done
     echo "✓ integration-matrix passed for: {{versions}}"
 
@@ -570,6 +583,15 @@ watch:
     fi
     cargo watch -x "check --all-features" -x "test --all-features --lib"
 
+[doc("Check benchmark failure controls without timing the machine")]
+benchmark-controls:
+    python3 xtask/bench_check.py --self-test
+    python3 xtask/client_cost.py self-test
+
+[doc("Measure scheduled arrival latency and client CPU (smoke, matrix, noise)")]
+client-cost suite="smoke":
+    python3 xtask/client_cost.py {{quote(suite)}}
+
 # Run the criterion benchmarks.
 bench:
     cargo bench --all-features
@@ -584,13 +606,9 @@ bench-baseline:
 
 # Fail if a benchmark regressed against the saved baseline.
 #
-# krafka-vs-krafka against the fake broker: no figure here is quotable as
-# absolute performance, but a constant harness overhead cancels between runs,
-# so a real regression still shows. The baseline is not overwritten, so a
-# regression fails every check until fixed or re-baselined, and only the
-# measurements this run produced are judged. Not in `just ci` — slow and noisy
-# on a shared runner. Run it when touching the send path, the accumulator, the
-# codec, or the consume path (fetch, decode, buffering, delivery).
+# The in-process broker and changes in host load affect both timings.
+# Run on a quiet machine when touching send, codecs, buffering or delivery.
+# A changed case list requires a fresh reference on a known-good commit.
 [doc("Fail if a benchmark regressed against the saved baseline")]
 bench-check:
     python3 xtask/bench_check.py check

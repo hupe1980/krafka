@@ -210,6 +210,10 @@ impl Accumulator {
         }
     }
 
+    pub(super) fn admission(&self) -> &crate::metrics::ActivityRecorder {
+        &self.release.metrics.admission
+    }
+
     /// The interned topic handles.
     pub(crate) fn topics(&self) -> &TopicInterner {
         &self.topics
@@ -266,7 +270,7 @@ impl Accumulator {
             Err(TryAcquireError::NoPermits) => {
                 let remaining = obligation.remaining(self.max_block);
                 obligation
-                    .suspend(self.wait_for_memory(permits, remaining))
+                    .suspend(self.admission(), self.wait_for_memory(permits, remaining))
                     .await
             }
         };

@@ -83,6 +83,9 @@ impl Committer {
             self.metrics_source.client_id(),
         );
         if !span.is_disabled() {
+            if let Some(id) = self.metrics_source.cluster_id() {
+                span.record("kafka.cluster.id", id);
+            }
             let mut topics: Vec<&str> = offsets.keys().map(|(topic, _)| topic.as_str()).collect();
             topics.sort_unstable();
             topics.dedup();

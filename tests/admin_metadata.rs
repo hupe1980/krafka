@@ -200,6 +200,36 @@ async fn e1_tcp_reset_during_tls_handshake_is_retriable() {
     );
 }
 
+/// More stalled TLS peers than fit in one connection wave, plus a TCP reset.
+/// Listening without accepting completes TCP but never answers the ClientHello.
+#[tokio::test]
+async fn mixed_bootstrap_failures_share_one_request_deadline() {
+    let mut listeners = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..8 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.push(listener.local_addr().unwrap().to_string());
+        listeners.push(listener);
+    }
+    let reset = listeners.pop().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = reset.accept().await {
+            drop(socket);
+        }
+    });
+    let connect = Kafka::builder(addresses.join(","))
+        .security(AuthConfig::ssl(TlsConfig::insecure()))
+        .connect_timeout(Duration::from_millis(500))
+        .request_timeout(Duration::from_millis(750))
+        .connect();
+    let error = tokio::time::timeout(Duration::from_millis(1250), connect)
+        .await
+        .expect("discovery multiplied the deadline by the number of waves")
+        .expect_err("no seed speaks TLS");
+    task.abort();
+    assert!(matches!(error, KrafkaError::Timeout { .. }), "{error:?}");
+}
+
 /// A bootstrap failure names the address it tried and keeps the cause.
 #[tokio::test]
 async fn e2_bootstrap_failure_keeps_the_underlying_cause() {
@@ -828,4 +858,109 @@ async fn an_unresolvable_bootstrap_host_is_named() {
         err.to_string().contains("no-such-broker.invalid"),
         "the error does not name the host: {err}"
     );
+}
+
+#[tokio::test]
+async fn controller_removal_requires_negotiation_and_never_replays_a_lost_reply() {
+    use krafka::admin::UnregisterControllerOptions;
+    for supported in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        if supported {
+            broker.set_api_versions(ApiKey::UnregisterController, 0, 0);
+        }
+        let (_client, admin) = shared(&broker).await;
+        broker.on(ApiKey::UnregisterController, |_| Control::Disconnect);
+        let options = UnregisterControllerOptions::default().timeout(Duration::from_secs(2));
+        assert!(
+            admin
+                .unregister_controller(-1, options.clone())
+                .await
+                .is_err()
+        );
+        let reply = admin.unregister_controller(2, options).await;
+        assert!(reply.is_err());
+        assert_eq!(
+            broker.request_count(ApiKey::UnregisterController),
+            usize::from(supported)
+        );
+    }
+}
+
+#[tokio::test]
+async fn coordinator_pages_route_by_key_and_fall_back_on_v3() {
+    for version in [3, 4, 6] {
+        let broker = FakeBroker::start_cluster(2).await.unwrap();
+        broker.set_api_versions(ApiKey::FindCoordinator, version, version);
+        for (group, node) in [("a", 0), ("b", 0), ("c", 1)] {
+            broker.set_group_coordinator(group, node);
+        }
+        let (_client, admin) = shared(&broker).await;
+        let results = admin
+            .describe_consumer_groups(
+                ["a", "b", "a", "c"],
+                DescribeConsumerGroupsOptions::default().timeout(Duration::from_secs(3)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.values().all(Result::is_ok), "{results:?}");
+        assert_eq!(
+            broker.request_count(ApiKey::FindCoordinator),
+            if version >= 4 { 1 } else { 3 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn metadata_v13_rebootstrap_discovers_the_new_cluster_view() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.set_api_versions(ApiKey::Metadata, 12, 13);
+    let (client, _) = shared(&broker).await;
+    let metadata = krafka::__private::kafka_metadata(&client);
+    broker.create_topic("after-reset", 1);
+    broker.clear_requests();
+    broker.on_once(ApiKey::Metadata, |_| {
+        Control::Error(ErrorCode::RebootstrapRequired)
+    });
+    tokio::time::timeout(Duration::from_secs(3), metadata.force_refresh(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(metadata.topic("after-reset").is_some());
+    let versions: Vec<_> = broker
+        .requests()
+        .into_iter()
+        .filter(|r| r.api_key == ApiKey::Metadata)
+        .map(|r| r.api_version)
+        .collect();
+    assert_eq!(versions, [13, 13]);
+}
+
+#[tokio::test]
+async fn coordinator_move_does_not_repeat_the_other_batch() {
+    let broker = Arc::new(FakeBroker::start_cluster(2).await.unwrap());
+    broker.set_api_versions(ApiKey::FindCoordinator, 4, 6);
+    broker.set_group_coordinator("moves", 0);
+    broker.set_group_coordinator("stays", 1);
+    let (_client, admin) = shared(&broker).await;
+    let cluster = Arc::downgrade(&broker);
+    broker.on(ApiKey::DescribeGroups, move |request| {
+        if request.node_id == 0 {
+            cluster.upgrade().unwrap().set_group_coordinator("moves", 1);
+            Control::Error(ErrorCode::NotCoordinator)
+        } else {
+            Control::Pass
+        }
+    });
+    let results = admin
+        .describe_consumer_groups(
+            ["moves", "stays"],
+            DescribeConsumerGroupsOptions::default().timeout(Duration::from_secs(3)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    assert_eq!(broker.request_count(ApiKey::FindCoordinator), 2);
+    assert_eq!(broker.request_count(ApiKey::DescribeGroups), 3);
 }

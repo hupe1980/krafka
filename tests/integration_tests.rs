@@ -79,6 +79,18 @@ impl ApacheKafka {
         );
         env_vars.insert("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".into(), "1".into());
         env_vars.insert("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS".into(), "0".into());
+        env_vars.insert(
+            "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR".into(),
+            "1".into(),
+        );
+        env_vars.insert(
+            "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR".into(),
+            "1".into(),
+        );
+        env_vars.insert(
+            "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_NUM_PARTITIONS".into(),
+            "1".into(),
+        );
         // The ACL tests need an authorizer so CreateAcls and DescribeAcls are
         // served. Every client is the PLAINTEXT principal `User:ANONYMOUS`;
         // making it a super user means ACLs are stored and listed but never
@@ -4248,4 +4260,220 @@ async fn test_broker_pattern_subscription_picks_up_a_new_topic() {
     .await;
     assert!(consumer.subscription().await.contains(&topic));
     consumer.close().await.expect("closes");
+}
+
+/// The disposable single-node image configures node 1 as the active controller.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_controller_registration_guard() {
+    use krafka::admin::UnregisterControllerOptions;
+    use krafka::error::{ErrorCode, KrafkaError};
+    if std::env::var("KAFKA_VERSION").as_deref() != Ok("4.4.0") {
+        return;
+    }
+    let client = krafka::Kafka::builder(kafka()).connect().await.unwrap();
+    let admin = client.admin();
+    for (id, expected) in [
+        (1, ErrorCode::InvalidRequest),
+        (9999, ErrorCode::ControllerIdNotRegistered),
+    ] {
+        let result = admin
+            .unregister_controller(id, UnregisterControllerOptions::default())
+            .await;
+        assert!(
+            matches!(result,Err(KrafkaError::Broker{code,..}) if code==expected),
+            "{result:?}"
+        );
+    }
+}
+
+/// The group leader must use each member's subscription, including topics
+/// that the leader itself never requested.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_disjoint_member_subscriptions() {
+    use krafka::consumer::{AutoOffsetReset, PartitionAssignmentStrategy};
+    let servers = kafka();
+    let client = krafka::Kafka::builder(&servers).connect().await.unwrap();
+    let producer = client.producer().build().await.unwrap();
+    let topics = ["disjoint-left", "disjoint-right"];
+    for topic in topics {
+        create_topic(&servers, topic, 1).await;
+        let _ = producer
+            .send(krafka::Record::new(topic, "one"))
+            .await
+            .unwrap();
+    }
+    producer.close().await.unwrap();
+    for (group, strategy) in [
+        ("disjoint-eager", PartitionAssignmentStrategy::Range),
+        (
+            "disjoint-cooperative",
+            PartitionAssignmentStrategy::CooperativeSticky,
+        ),
+    ] {
+        let build = || {
+            client
+                .consumer(group)
+                .partition_assignment_strategy(strategy)
+                .auto_offset_reset(AutoOffsetReset::Earliest)
+                .heartbeat_interval(Duration::from_millis(300))
+        };
+        let left = build().build().await.unwrap();
+        let right = build().build().await.unwrap();
+        left.subscribe([topics[0]]).await.unwrap();
+        right.subscribe([topics[1]]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut seen = [false; 2];
+            while !seen.iter().all(|v| *v) {
+                let (a, b) = tokio::join!(
+                    left.poll(Duration::from_millis(500)),
+                    right.poll(Duration::from_millis(500))
+                );
+                for (i, records) in [a, b].into_iter().enumerate() {
+                    for record in records.unwrap() {
+                        assert_eq!(&*record.topic, topics[i]);
+                        seen[i] = true;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing disjoint assignment for {group}"));
+        left.close().await.unwrap();
+        right.close().await.unwrap();
+    }
+}
+
+/// Hold a decoder while a second member joins. A real coordinator must be
+/// able to finish the handoff without the registry lookup completing.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_typed_rebalance_handoff() {
+    use krafka::consumer::{AutoOffsetReset, GroupProtocol, PartitionAssignmentStrategy};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    struct Suspended(Arc<Notify>);
+    impl krafka::serdes::TypedDeserializer for Suspended {
+        type Output = bytes::Bytes;
+        async fn deserialize(
+            &self,
+            _: &str,
+            _: &krafka::Headers,
+            _: bytes::Bytes,
+            _: bool,
+        ) -> krafka::Result<bytes::Bytes> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let servers = kafka();
+    let topic = "typed-handoff";
+    create_topic(&servers, topic, 2).await;
+    let client = krafka::Kafka::builder(&servers).connect().await.unwrap();
+    let producer = client.producer().build().await.unwrap();
+    for partition in 0..2 {
+        let _ = producer
+            .send(krafka::Record::new(topic, "one").partition(partition))
+            .await
+            .unwrap();
+    }
+    producer.close().await.unwrap();
+    for (group, protocol, strategy) in [
+        (
+            "typed-eager",
+            GroupProtocol::Classic,
+            PartitionAssignmentStrategy::Range,
+        ),
+        (
+            "typed-cooperative",
+            GroupProtocol::Classic,
+            PartitionAssignmentStrategy::CooperativeSticky,
+        ),
+        (
+            "typed-server",
+            GroupProtocol::Consumer,
+            PartitionAssignmentStrategy::Range,
+        ),
+    ] {
+        if protocol == GroupProtocol::Consumer
+            && !std::env::var("KAFKA_VERSION").is_ok_and(|v| v.starts_with("4."))
+        {
+            continue;
+        }
+        let build = || {
+            let builder = client
+                .consumer(group)
+                .enable_auto_commit(false)
+                .auto_offset_reset(AutoOffsetReset::Earliest)
+                .group_protocol(protocol);
+            if protocol == GroupProtocol::Classic {
+                builder
+                    .partition_assignment_strategy(strategy)
+                    .heartbeat_interval(Duration::from_millis(300))
+            } else {
+                builder
+            }
+        };
+        let first = build().build().await.unwrap();
+        let second = build().build().await.unwrap();
+        first.subscribe([topic]).await.unwrap();
+        let entered = Arc::new(Notify::new());
+        let typed = first.typed(Ok, Suspended(entered.clone()));
+        timeout(Duration::from_secs(60), async {
+            let waiting = async {
+                loop {
+                    assert!(typed.poll(Duration::from_secs(2)).await.unwrap().is_empty());
+                }
+            };
+            let joining = async {
+                entered.notified().await;
+                second.subscribe([topic]).await.unwrap();
+                loop {
+                    let records = second.poll(Duration::from_millis(500)).await.unwrap();
+                    if let Some(record) = records.first() {
+                        assert_eq!(record.offset, 0);
+                        return record.partition;
+                    }
+                }
+            };
+            tokio::pin!(waiting);
+            let moved = tokio::select! {
+                partition=joining=>partition,
+                ()=&mut waiting=>panic!("poll stopped before the new member read the record"),
+            };
+            assert!(!typed.consumer().assignment().await[topic].contains(&moved));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("handoff timed out for {group}"));
+        let first = typed.into_inner();
+        let retained = timeout(Duration::from_secs(10), first.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.offset, 0);
+        assert!(!second.assignment().await[topic].contains(&retained.partition));
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    }
+}
+
+#[path = "support/broker_contract.rs"]
+mod broker_contract;
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn broker_contract_plaintext() {
+    let image = std::env::var("KAFKA_IMAGE").unwrap_or_else(|_| "apache/kafka-native".into());
+    let tag = std::env::var("KAFKA_VERSION").unwrap_or_else(|_| "3.9.0".into());
+    broker_contract::check(
+        krafka::Kafka::builder(kafka()),
+        &format!("{image}:{tag}"),
+        "plaintext",
+    )
+    .await;
 }

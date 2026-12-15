@@ -100,11 +100,18 @@ def seed_name(api: str, version: int) -> str:
     return f"{api}-v{version}"
 
 
-def seed_bytes(index: int, row_count: int, min_v: int, max_v: int, version: int) -> bytes:
+def response_body(api: str, version: int) -> bytes:
+    if api != "ApiVersions":
+        return SEED_BODY
+    layout = 0 if version == 0 else 1 if version <= 2 else 3
+    return (ROOT / f"src/protocol/testdata/versions-v{layout}.bin").read_bytes()
+
+
+def seed_bytes(api: str, index: int, row_count: int, min_v: int, max_v: int, version: int) -> bytes:
     # The target selects row `selector % (rows + 4)` and version
     # `min + ver_byte % span`.
     assert index < row_count <= 252
-    return bytes([index, version - min_v]) + SEED_BODY
+    return bytes([index, version - min_v]) + response_body(api, version)
 
 
 def check(root: Path) -> list[str]:
@@ -151,11 +158,13 @@ def check(root: Path) -> list[str]:
     for index, (api, lo, hi) in enumerate(rows):
         for version in range(lo, hi + 1):
             path = seeds / seed_name(api, version)
-            want = seed_bytes(index, len(rows), lo, hi, version)[:2]
+            want = seed_bytes(api, index, len(rows), lo, hi, version)
             if not path.is_file():
                 errors.append(f"{api} v{version}: no seed {path.relative_to(root)} (run --write-seeds)")
-            elif path.read_bytes()[:2] != want:
+            elif path.read_bytes()[:2] != want[:2]:
                 errors.append(f"{path.relative_to(root)}: selects another pair (run --write-seeds)")
+            elif api == "ApiVersions" and path.read_bytes() != want:
+                errors.append(f"{path.relative_to(root)}: stale negotiation body (run --write-seeds)")
     return errors
 
 
@@ -168,7 +177,7 @@ def write_seeds(root: Path) -> int:
             name = seed_name(api, version)
             keep.add(name)
             (seeds / name).parent.mkdir(parents=True, exist_ok=True)
-            (seeds / name).write_bytes(seed_bytes(index, len(rows), lo, hi, version))
+            (seeds / name).write_bytes(seed_bytes(api, index, len(rows), lo, hi, version))
     for stale in seeds.glob("*-v*"):
         if stale.name not in keep:
             stale.unlink()

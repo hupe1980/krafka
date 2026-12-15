@@ -421,6 +421,26 @@ impl GroupCoordinator {
         self.inner.write().state = GroupState::Unjoined;
     }
 
+    /// Read without consuming the flags needed for revocation and loss callbacks.
+    pub(crate) fn delivery_interrupted(&self) -> bool {
+        self.heartbeat.rebalance_pending()
+            || self.poll_interval_exceeded()
+            || self.membership_lost.load(Ordering::Acquire)
+            || self.assignment_changed.load(Ordering::Acquire)
+            // Only cooperative classic members start a join outside poll.
+            // Avoid touching either join lock on the default protocol.
+            || (!self.is_consumer_protocol()
+                && self.assignment_strategies.iter().any(|s|s.is_cooperative())
+                && (self.rejoin_in_flight() || self.pending_rebalance.lock().is_some()))
+    }
+
+    pub(crate) async fn ownership_changed(&self) {
+        let changed = self.heartbeat.changed.notified();
+        if !self.delivery_interrupted() {
+            changed.await;
+        }
+    }
+
     /// Take a non-retriable error recorded by the heartbeat task, once.
     pub(crate) fn take_fatal_error(&self) -> Option<KrafkaError> {
         self.fatal_error.lock().take()

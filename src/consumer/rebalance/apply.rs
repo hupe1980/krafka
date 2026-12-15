@@ -122,7 +122,15 @@ impl Consumer {
         if coordinator.rejoin_in_flight() {
             coordinator.await_rejoin(budget).await;
             match coordinator.take_pending_rebalance() {
-                Some(outcome) => self.apply_join(&coordinator, outcome).await?,
+                Some(outcome) => {
+                    self.apply_join(&coordinator, outcome).await?;
+                    // A cooperative revoke schedules a second join. Do not start
+                    // a potentially unbounded user decode between these rounds.
+                    if coordinator.state() == crate::consumer::group::GroupState::PreparingRebalance
+                    {
+                        return Ok(true);
+                    }
+                }
                 None => return Ok(true),
             }
         }

@@ -225,6 +225,7 @@ jobs:
         with:
           just-version: "1.58.0"
       - run: just claims-check
+      - run: just benchmark-controls
 
   fuzz-coverage:
     name: Fuzz coverage of the version table
@@ -587,6 +588,8 @@ jobs:
           - kafka-version: "4.2.0"
             kafka-image: "apache/kafka"
           - kafka-version: "4.3.0"
+            kafka-image: "apache/kafka"
+          - kafka-version: "4.4.0"
             kafka-image: "apache/kafka"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

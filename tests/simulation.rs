@@ -1,6 +1,6 @@
 //! Deterministic simulation: client workloads against an in-memory fake
 //! cluster under a paused clock, with faults chosen from a seed, judged by
-//! seven invariants over the history.
+//! eight invariants over the history.
 //!
 //! Every test runs a seed budget: `KRAFKA_SIM_SEEDS=<a>..<b>` widens it (`just
 //! sim-long`), `KRAFKA_SIM_SEED=<n>` replays one seed. A failure prints its
@@ -1012,4 +1012,145 @@ fn each_invariant_fails_on_a_planted_history() {
     );
     assert!(at_least_once(&consumed(&["a", "b"]), &committed).is_empty());
     assert!(at_least_once(&consumed(&["b", "a", "b"]), &uncommitted).is_empty());
+}
+
+/// A committed input position and read-committed output must advance together.
+/// Force both faults in every run. Vary their input IDs independently.
+async fn transform(sim: &mut Sim, tv: i16) -> krafka::Result<()> {
+    use krafka::producer::TopicPartitionOffset;
+    sim.broker.set_transaction_version(tv);
+    if tv == 3 {
+        sim.broker.set_api_versions(ApiKey::InitProducerId, 0, 6);
+    }
+    let kafka = sim.broker.kafka().connect().await?;
+    let writer = kafka.producer().build().await?;
+    let ids = ["a", "b", "c", "d"];
+    for id in ids {
+        let _ = writer.send(Record::new("input", id)).await?;
+    }
+    writer.close().await?;
+    let abort_at = sim.pick(0..4) as i64;
+    let lose_at = sim.pick(0..4) as i64;
+    let mut producer = txn_producer(sim).await;
+    if producer.transaction_version() as i16 != tv {
+        return Err(krafka::KrafkaError::config(
+            "unexpected transaction protocol",
+        ));
+    }
+    let mut restarted = false;
+    let mut next = 0;
+    while next < 4 {
+        let reader = kafka
+            .consumer("worker")
+            .enable_auto_commit(false)
+            .auto_offset_reset(AutoOffsetReset::Earliest)
+            .build()
+            .await?;
+        reader.subscribe(["input"]).await?;
+        let record = reader.recv().await?.expect("input available");
+        let group = reader.group_metadata().await.expect("joined reader");
+        if record.offset != next {
+            return Err(krafka::KrafkaError::config("restart skipped input"));
+        }
+        producer.begin()?;
+        // Preserve the ID, but give each physical append its own value so the
+        // raw-log duplicate checker can also judge the aborted attempt.
+        let id = String::from_utf8_lossy(record.value.as_deref().expect("input ID"));
+        let abort = !restarted && next == abort_at;
+        let prefix = if abort { "discard" } else { "out" };
+        let _ = producer
+            .send(Record::new("output", format!("{prefix}-{id}")))
+            .await?;
+        producer
+            .send_offsets(&[TopicPartitionOffset::new("input", 0, next + 1)], &group)
+            .await?;
+        if abort {
+            let previous = (producer.producer_id(), producer.producer_epoch());
+            producer.abort().await?;
+            producer.close().await?;
+            producer = txn_producer(sim).await;
+            if (producer.producer_id(), producer.producer_epoch()) == previous {
+                return Err(krafka::KrafkaError::config(
+                    "restart reused producer identity",
+                ));
+            }
+            restarted = true;
+        } else {
+            let count = sim.broker.request_count(ApiKey::EndTxn);
+            if next == lose_at {
+                sim.broker.on_once(ApiKey::EndTxn, |_| {
+                    Control::ApplyThen(Box::new(Control::Disconnect))
+                });
+            }
+            if let Err(e) = producer.commit().await {
+                if producer.state() != TransactionState::CommitUnknown {
+                    return Err(e);
+                }
+                producer.commit().await?;
+            }
+            if next == lose_at && sim.broker.request_count(ApiKey::EndTxn) < count + 2 {
+                return Err(krafka::KrafkaError::config("lost reply was not retried"));
+            }
+            next += 1;
+        }
+        reader.close().await?;
+        if sim
+            .broker
+            .committed_offset("worker", "input", 0)
+            .unwrap_or(0)
+            != next
+        {
+            return Err(krafka::KrafkaError::config("input position diverged"));
+        }
+    }
+    producer.close().await?;
+    let output = kafka
+        .consumer_without_group()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .build()
+        .await?;
+    output.assign("output", vec![0]).await?;
+    output.seek("output", 0, 0).await?;
+    let mut actual = Vec::new();
+    loop {
+        let records = output.poll(Duration::from_secs(1)).await?;
+        if records.is_empty() {
+            break;
+        }
+        actual.extend(records.into_iter().map(|r| r.value.expect("output ID")));
+    }
+    output.close().await?;
+    if actual != ids.map(|id| bytes::Bytes::from(format!("out-{id}")))
+        || sim.broker.committed_records("output")?.len() != ids.len()
+    {
+        return Err(krafka::KrafkaError::config(format!(
+            "unexpected output {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn atomic_transform() {
+    for tv in 1..=if cfg!(feature = "unstable-protocol") {
+        3
+    } else {
+        2
+    } {
+        assert_seeds("atomic_transform", &seeds(PR_SEEDS), |seed| {
+            simulate(
+                seed,
+                1,
+                &[("input", 1), ("output", 1)],
+                async move |sim: &mut Sim| {
+                    if let Err(error) = transform(sim, tv).await {
+                        sim.violations.push(Violation {
+                            invariant: Invariant::AtomicTransform,
+                            detail: format!("TV{tv}: {error}"),
+                        });
+                    }
+                },
+            )
+        });
+    }
 }

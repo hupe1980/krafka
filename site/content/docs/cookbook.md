@@ -7,11 +7,8 @@ weight = 15
 slug_id = "cookbook"
 +++
 
-The rest of the documentation is organised by module — [Producer](@/docs/producer.md),
-[Consumer](@/docs/consumer.md), [Admin](@/docs/admin.md). The recipes below are
-organised by outcome. Each sample compiles against the current API; `kafka`,
-`producer` and `consumer` stand for a connected handle and clients built from
-it.
+The recipes use a connected `Kafka` handle and the clients built from it.
+See [Getting Started](@/docs/getting-started.md) for setup.
 
 ## Recipes
 
@@ -309,108 +306,169 @@ the read side is [Build an in-memory table from a compacted topic](#build-an-in-
 
 ## Use a schema registry
 
-krafka has no schema-registry client and no Avro, Protobuf or JSON codec. It
-provides the hooks: [`Serializer<T>`] for [`TypedProducer`] and
-[`Deserializer`] for the consumer. Pair them with a registry crate, such as
-[`schemreg`](https://crates.io/crates/schemreg), through a small adapter.
+Use [schemreg](https://crates.io/crates/schemreg/0.9.0) 0.9.0 with its `avro`
+feature, `serde` with `derive`, and `bytes` 1. The
+[runnable example](https://github.com/hupe1980/krafka/tree/main/examples/schemreg)
+uses an in-memory registry and krafka’s fake broker. It adapts the
+[schemreg 0.9.0 example](https://github.com/hupe1980/schemreg/blob/v0.9.0/examples/krafka/src/main.rs)
+and sends real records through `TypedProducer` in both framing modes.
 
-`Serializer<T>` is synchronous, so register the schema before sending (the
-registry client caches it) and encode per record. The serializer may write the
-schema id into a header. The adapter below compiles as shown; `Encode` and
-`Decode` stand for whatever your registry crate provides:
+```sh
+cargo run --locked --manifest-path examples/schemreg/Cargo.toml
+```
 
-```rust,compile
+### Prepare the producer
+
+Build an `AvroSchemaEncoder` with your registry and writer schema. Call
+`encoder.prepare("orders", EncodeTarget::Value).await?` on that same
+encoder before moving it into `AvroValue`. Prepare each subject you send to.
+Resolution follows your registration policy. A cache miss in the synchronous
+hook returns `SchemaRegError::NotCached` before the adapter maps it to
+`Serialization`. Repeating a send alone cannot populate that cache.
+
+Set `header: true` to put the ID in `__value_schema_id`, or `false` to
+prefix the payload. This adapter is for **values**. For keys use
+`EncodeTarget::Key` throughout.
+
+```rust
 use bytes::Bytes;
-use krafka::Headers;
-use krafka::producer::TypedProducer;
-use krafka::serdes::{Deserializer, Serializer, StringSerializer};
+use krafka::{Headers, KrafkaError};
+use krafka::serdes::Serializer;
+use schemreg::{AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, Result,
+    SchemaRegError, SchemaRegistryClient, WireRecord};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Order { quantity: i32 }
 
-/// Stand-in for your registry crate's encoder: frames `value` with its schema id.
-pub trait Encode<T: ?Sized>: Send + Sync {
-    fn encode(&self, topic: &str, value: &T) -> Result<Vec<u8>, BoxError>;
+struct AvroValue<C> {
+    encoder: AvroSchemaEncoder<C>,
+    header: bool,
 }
 
-/// Stand-in for your registry crate's decoder.
-pub trait Decode: Send + Sync {
-    fn decode(&self, topic: &str, payload: &[u8]) -> Result<Vec<u8>, BoxError>;
-}
-
-/// Bridges a registry encoder into krafka's typed producer.
-pub struct SchemaSerializer<E>(pub E);
-
-impl<T: ?Sized, E: Encode<T>> Serializer<T> for SchemaSerializer<E> {
-    fn serialize(&self, topic: &str, _headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
-        self.0
-            .encode(topic, value)
-            .map(Bytes::from)
-            .map_err(|e| krafka::KrafkaError::serialization(e.to_string()))
+impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C> {
+    fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
+        let target = EncodeTarget::Value;
+        if self.header {
+            let frame = self
+                .encoder
+                .try_encode_ser_with_header(value, topic, target)
+                .map_err(registry_error)?;
+            headers.push((frame.header_name.into(), Some(frame.header_value)));
+            Ok(frame.payload)
+        } else {
+            self.encoder
+                .try_encode_ser(value, topic, target)
+                .map_err(registry_error)
+        }
     }
 }
 
-/// Bridges a registry decoder into the consumer.
-pub struct SchemaDeserializer<D>(pub D);
-
-impl<D: Decode> Deserializer for SchemaDeserializer<D> {
-    fn deserialize(
-        &self,
-        topic: &str,
-        _headers: &Headers,
-        payload: Bytes,
-        _is_key: bool,
-    ) -> krafka::Result<Bytes> {
-        self.0
-            .decode(topic, &payload)
-            .map(Bytes::from)
-            .map_err(|e| krafka::KrafkaError::serialization(e.to_string()))
+fn registry_error(error: SchemaRegError) -> KrafkaError {
+    if error.is_retryable() {
+        KrafkaError::network(std::io::Error::other(error))
+    } else {
+        KrafkaError::serialization(error.to_string())
     }
 }
 
-pub struct Order {
-    pub id: u64,
-}
-
-async fn wire<E, D>(kafka: &Kafka, encoder: E, decoder: D) -> krafka::Result<()>
-where
-    E: Encode<Order> + 'static,
-    D: Decode + 'static,
-{
-    let producer: TypedProducer<str, Order> = TypedProducer::new(
-        kafka.producer().build().await?,
-        StringSerializer,
-        SchemaSerializer(encoder),
+async fn decode_order<C: SchemaRegistryClient>(
+    decoder: &AvroSchemaDecoder<C>,
+    headers: &Headers,
+    payload: Bytes,
+) -> Result<Order> {
+    let wire = WireRecord::from_headers(
+        EncodeTarget::Value,
+        payload,
+        headers
+            .iter()
+            .filter_map(|(name, value)| Some((name, value.as_ref()?))),
     );
-    producer.send("orders", Some("order-1"), Some(&Order { id: 1 })).await?;
-
-    let consumer = kafka
-        .consumer("orders")
-        .value_deserializer(SchemaDeserializer(decoder))
-        .build()
-        .await?;
-    Ok(())
+    decoder.decode_de(wire).await
 }
 ```
 
-A deserializer error reaches the application as
-`KrafkaError::RecordDeserialization`, carrying the record's topic, partition
-and offset so it can [skip past it](@/docs/errors.md#handling-poll-errors).
+For a connected `kafka` handle, a shared registry client and the Avro
+schema string `SCHEMA`, prepare the subject before the first send.
 
-> **Map the error type.** The adapter above maps every registry
-> failure to `KrafkaError::serialization`, and `is_retriable()` is false for
-> it. A registry that is *unreachable* is worth retrying and a schema that is
-> *incompatible* is not: match on your registry crate's error and map transport
-> failures to `KrafkaError::network` so the caller can tell them apart.
+```rust
+use krafka::producer::TypedProducer;
+use krafka::serdes::StringSerializer;
+
+let encoder = AvroSchemaEncoder::builder()
+    .registry(registry.clone())
+    .schema(SCHEMA)
+    .build()?;
+encoder.prepare("orders", EncodeTarget::Value).await?;
+let producer = TypedProducer::new(
+    kafka.producer().build().await?,
+    StringSerializer,
+    AvroValue { encoder, header: true },
+);
+let order = Order { quantity: 3 };
+let _ = producer.send("orders", Some("id"), Some(&order)).await?;
+producer.close().await?;
+```
+
+### Decode a cold writer ID
+
+With a byte consumer, decode after polling. Reuse the decoder so each
+writer ID is fetched once while cached. Handle tombstones separately.
+
+```rust
+let decoder = AvroSchemaDecoder::new(registry.clone());
+for record in consumer.poll(std::time::Duration::from_secs(1)).await? {
+    let Some(payload) = record.value else { continue };
+    let order = decode_order(&decoder, &record.headers, payload).await?;
+    println!("quantity = {}", order.quantity);
+}
+```
+
+Polling advances the byte consumer’s position before decoding. If you need
+a decode failure to hold the position, use the async typed hook instead.
+Keep `poll` if you prefer to decode after fetching a batch.
+
+```rust
+use krafka::serdes::TypedDeserializer;
+
+struct Orders<C>(AvroSchemaDecoder<C>);
+
+impl<C: SchemaRegistryClient> TypedDeserializer for Orders<C> {
+    type Output = Order;
+
+    async fn deserialize(
+        &self,
+        _: &str,
+        headers: &Headers,
+        payload: Bytes,
+        _: bool,
+    ) -> krafka::Result<Order> {
+        decode_order(&self.0, headers, payload)
+            .await
+            .map_err(registry_error)
+    }
+}
+```
+
+Use `consumer.typed(Ok, Orders(AvroSchemaDecoder::new(registry)))` after
+subscribing. The resulting [typed consumer](@/docs/consumer.md#typed-keys-and-values)
+keeps byte keys. `WireRecord::from_headers` selects the last matching
+non-null header from this iterator. Without one the decoder reads the
+payload prefix. `decode_de` resolves unseen writer IDs asynchronously and
+reuses cached schemas. Use `try_decode_de` only for cache-only decoding.
+On `NotCached`, populate the cache before retrying.
+
+If the registry is temporarily unavailable, the adapter preserves retry
+classification. Check `is_retriable()` before deciding to
+[skip a record](@/docs/errors.md#handling-poll-errors). Set a deadline
+on registry requests and use bounded backoff. Stop on authorization or
+configuration failures. This adapter can wrap several failures as
+`Serialization`, so that variant alone cannot identify malformed input.
 
 ### Beyond schemas
 
 A serializer is any `T -> Bytes` encoding, so the same hook covers envelope
 encryption, an application-level compression scheme, or a bare `serde_json`
 encoding.
-
-[`Serializer<T>`]: https://docs.rs/krafka/latest/krafka/serdes/trait.Serializer.html
-[`TypedProducer`]: https://docs.rs/krafka/latest/krafka/producer/struct.TypedProducer.html
-[`Deserializer`]: https://docs.rs/krafka/latest/krafka/serdes/trait.Deserializer.html
 
 ---
 

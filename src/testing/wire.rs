@@ -782,17 +782,32 @@ pub(crate) fn write_list_offsets_response(
 /// Mirrors `FindCoordinatorRequest::encode_v1` (which covers v1–v2).
 #[derive(Debug, Clone)]
 pub(crate) struct FindCoordinatorReq {
-    /// Group ID or transactional ID being resolved.
-    pub key: String,
-    /// `0` for a consumer group, `1` for a transaction coordinator.
+    pub keys: Vec<String>,
     pub key_type: i8,
 }
 
 impl FindCoordinatorReq {
-    pub(crate) fn read(buf: &mut impl Buf) -> Result<Self> {
-        let key = read_string(buf)?;
-        let key_type = i8::decode(buf)?;
-        Ok(Self { key, key_type })
+    pub(crate) fn read(buf: &mut impl Buf, version: i16) -> Result<Self> {
+        let (key_type, keys) = if version >= 4 {
+            let kind = i8::decode(buf)?;
+            let n = read_compact_array_len(buf)?;
+            let mut keys = Vec::new();
+            for _ in 0..n {
+                keys.push(read_compact_string(buf)?);
+            }
+            (kind, keys)
+        } else {
+            let key = if version == 3 {
+                read_compact_string(buf)?
+            } else {
+                read_string(buf)?
+            };
+            (i8::decode(buf)?, vec![key])
+        };
+        if version >= 3 {
+            skip_tagged_fields(buf)?;
+        }
+        Ok(Self { keys, key_type })
     }
 }
 
@@ -1322,6 +1337,8 @@ impl EndTxnReq {
 pub(crate) struct TxnOffsetCommitReqPartition {
     /// Topic name.
     pub topic: String,
+    /// Original v6 UUID, echoed even on a lookup error.
+    pub topic_id: Option<[u8; 16]>,
     /// Partition index.
     pub partition: i32,
     /// Offset the group will resume from.
@@ -1332,9 +1349,7 @@ pub(crate) struct TxnOffsetCommitReqPartition {
     pub metadata: Option<String>,
 }
 
-/// `TxnOffsetCommit` request, v3–v5 wire format (flexible).
-///
-/// Mirrors `TxnOffsetCommitRequest::encode_v3`, which covers v3–v5.
+/// `TxnOffsetCommit` request, v3–v6 wire format (flexible).
 #[derive(Debug, Clone)]
 pub(crate) struct TxnOffsetCommitReq {
     /// Transactional ID.
@@ -1356,7 +1371,7 @@ pub(crate) struct TxnOffsetCommitReq {
 }
 
 impl TxnOffsetCommitReq {
-    pub(crate) fn read(buf: &mut impl Buf) -> Result<Self> {
+    pub(crate) fn read(buf: &mut impl Buf, version: i16) -> Result<Self> {
         let transactional_id = read_compact_string(buf)?;
         let group_id = read_compact_string(buf)?;
         let producer_id = i64::decode(buf)?;
@@ -1367,7 +1382,19 @@ impl TxnOffsetCommitReq {
         let topic_count = read_compact_array_len(buf)?;
         let mut offsets = Vec::with_capacity(topic_count);
         for _ in 0..topic_count {
-            let topic = read_compact_string(buf)?;
+            let (topic, topic_id) = if version >= 6 {
+                if buf.remaining() < 16 {
+                    return Err(crate::error::KrafkaError::protocol_kind(
+                        crate::error::ProtocolErrorKind::TruncatedFrame,
+                        "truncated transactional topic ID",
+                    ));
+                }
+                let mut id = [0; 16];
+                buf.copy_to_slice(&mut id);
+                (String::new(), Some(id))
+            } else {
+                (read_compact_string(buf)?, None)
+            };
             let partition_count = read_compact_array_len(buf)?;
             for _ in 0..partition_count {
                 let partition = i32::decode(buf)?;
@@ -1377,6 +1404,7 @@ impl TxnOffsetCommitReq {
                 skip_tagged_fields(buf)?;
                 offsets.push(TxnOffsetCommitReqPartition {
                     topic: topic.clone(),
+                    topic_id,
                     partition,
                     committed_offset,
                     committed_leader_epoch,

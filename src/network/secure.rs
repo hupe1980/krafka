@@ -321,8 +321,20 @@ impl SaslAuthenticator {
                 }
             }
             SaslMechanism::AwsMskIam => {
-                // MSK IAM authentication is complete after the server accepts the signed payload
-                // The server sends back a success response (which may be empty)
+                // Match aws-msk-iam-auth's AuthenticationResponse contract.
+                // Never include the untrusted response in diagnostics.
+                #[derive(serde::Deserialize)]
+                struct Response {
+                    version: String,
+                    #[serde(rename = "request-id")]
+                    request_id: String,
+                }
+                let invalid = || KrafkaError::auth("Invalid AWS_MSK_IAM broker response");
+                let response: Response =
+                    serde_json::from_slice(challenge).map_err(|_| invalid())?;
+                if response.version != "2020_10_22" || response.request_id.is_empty() {
+                    return Err(invalid());
+                }
                 self.msk_iam_complete = true;
                 Ok(ChallengeResponse::Done)
             }
@@ -422,8 +434,22 @@ mod tests {
         // Not complete until server responds
         assert!(!authenticator.is_complete());
 
-        // Process empty challenge (server acceptance)
-        authenticator.process_challenge(&[]).await.unwrap();
+        for bad in [
+            b"".as_slice(),
+            b"reflected-token",
+            br#"{"version":"2020_10_22"}"#,
+            br#"{"version":"wrong","request-id":"reflected-token"}"#,
+        ] {
+            let Err(error) = authenticator.process_challenge(bad).await else {
+                panic!("accepted invalid MSK response")
+            };
+            assert!(!error.to_string().contains("reflected-token"));
+            assert!(!authenticator.is_complete());
+        }
+        authenticator
+            .process_challenge(br#"{"version":"2020_10_22","request-id":"test-id"}"#)
+            .await
+            .unwrap();
         assert!(authenticator.is_complete());
     }
 
@@ -472,7 +498,7 @@ mod tests {
         match result {
             ChallengeResponse::AckThenFail { ack, error } => {
                 assert_eq!(ack, vec![0x01]);
-                assert!(error.to_string().contains("invalid_token"));
+                assert!(!error.to_string().contains("invalid_token"));
             }
             other => panic!("expected AckThenFail, got {other:?}"),
         }

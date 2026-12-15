@@ -48,6 +48,58 @@ background and `poll()` / `recv()` applies the assignment it produces.
 Security (TLS, SASL, AWS MSK IAM) is set on the `Kafka` builder — see the
 [Authentication Guide](@/docs/authentication.md).
 
+## Typed keys and values
+
+Call `typed` on a built consumer. Pass `Ok` to keep a field as `Bytes` or
+a function from `Bytes` to `krafka::Result<T>` for a synchronous conversion.
+Here a value must contain one big-endian counter.
+
+```rust,compile
+use bytes::Bytes;
+use krafka::{ConsumerRecord, KrafkaError};
+
+fn counter(bytes: Bytes) -> krafka::Result<u64> {
+    let raw = bytes.as_ref().try_into()
+        .map_err(|_| KrafkaError::serialization("expected an eight-byte counter"))?;
+    Ok(u64::from_be_bytes(raw))
+}
+
+let reader = kafka.consumer("counters").enable_auto_commit(false).build().await?;
+reader.subscribe(["counts"]).await?;
+let counters = reader.typed(Ok, counter);
+let next: Option<ConsumerRecord<Bytes, u64>> = counters.recv().await?;
+if let Some(record) = next {
+    println!("{:?} = {:?}", record.key_str(), record.value);
+    counters.consumer().commit().await?;
+}
+```
+
+For headers or async lookups implement `serdes::TypedDeserializer`.
+The [schema registry example](@/docs/cookbook.md#use-a-schema-registry)
+shows both. Builder byte transforms run first. Typed decoding runs in order,
+key then value, skipping absent fields. A keyed tombstone keeps its key
+and has `value == None`. Interceptors see the transformed bytes of delivered
+records. Use `consumer()` for control operations or `into_inner()` to resume
+byte delivery.
+
+`poll` returns the successfully decoded prefix of a batch. If the first
+record fails, you get a [record error](@/docs/errors.md#handling-poll-errors).
+The next call retries from the original bytes. Dropping `recv` or `poll`
+during a lookup leaves positions unchanged. Decoders can run again, so
+keep side effects safe to repeat. A concurrent seek or revocation invalidates
+the pending batch.
+
+The poll timeout controls fetching. Bound lookups separately and keep the
+whole batch within `max_poll_interval`. Lower `max_poll_records` for slow
+decoders. Use `tokio::time::timeout` for an end-to-end deadline or
+`consumer().wakeup()` to interrupt a pending lookup.
+
+A heartbeat can report fencing or reassignment while a typed decoder waits
+for a registry. krafka cancels that lookup and returns an empty poll.
+Poll again to process group changes. `recv()` continues automatically.
+No record in the interrupted batch advances its position. A still-owned
+partition can replay, so keep external decoder side effects idempotent.
+
 ## Consumer Configuration
 
 ### Auto Offset Reset
@@ -131,7 +183,7 @@ let consumer = krafka::Kafka::builder("localhost:9092")
 
 **The default is `Classic`**, because KIP-848 needs Kafka 4.0 (or 3.7–3.9
 with `group.coordinator.new.enable=true`) and krafka supports 3.9 brokers.
-Prefer `Consumer` where the brokers support it: as of 2026-10-09,
+Prefer `Consumer` where the brokers support it.
 [KIP-1274](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1274%3A+Deprecate+and+remove+support+for+the+classic+rebalance+protocol+in+KafkaConsumer)
 deprecates the classic protocol in the Java consumer. krafka logs a
 deprecation warning once per process when a group starts on `Classic`.

@@ -234,6 +234,7 @@ impl GroupCoordinator {
                     );
                     self.reset_for_kip848_fencing();
                     self.membership_lost.store(true, Ordering::Release);
+                    self.heartbeat.changed.notify_waiters();
                 }
                 code => {
                     self.invalidate_coordinator_on_error(code);
@@ -300,6 +301,7 @@ impl GroupCoordinator {
                 if inner.state != GroupState::Stable {
                     inner.state = GroupState::Stable;
                     self.assignment_changed.store(true, Ordering::Release);
+                    self.heartbeat.changed.notify_waiters();
                 }
             }
             return Ok(());
@@ -353,6 +355,7 @@ impl GroupCoordinator {
             inner.assignment = assignment;
             inner.state = GroupState::Stable;
             self.assignment_changed.store(true, Ordering::Release);
+            self.heartbeat.changed.notify_waiters();
         }
         unresolved
     }
@@ -402,6 +405,7 @@ impl GroupCoordinator {
 
                         if poll_tracker.is_expired() {
                             if poll_tracker.mark_exceeded() {
+                                heartbeat.changed.notify_waiters();
                                 warn!(
                                     "Application has not called poll() for {:?}, exceeding \
                                      max_poll_interval ({:?}); leaving group '{}' so its \

@@ -77,6 +77,7 @@ krafka/src/
 │   └── retry.rs       # The retry backoff (capped at 1 s)
 ├── consumer/          # Consumer
 │   ├── mod.rs         # Consumer API
+│   ├── typed.rs       # TypedConsumer and guarded async decoding
 │   ├── builder.rs     # ConsumerBuilder
 │   ├── fetcher/       # Fetch planning, per-broker Fetch requests, decoding
 │   ├── fetch_session.rs # KIP-227 fetch sessions

@@ -11,6 +11,7 @@
 //! | `poll` | `krafka::consumer` | `INFO` | once per `poll`/`recv` |
 //! | `commit` | `krafka::consumer` | `INFO` | once per commit |
 //! | `rebalance` | `krafka::consumer` | `INFO` | once per assignment change |
+//! | `Kafka {api}` | `krafka::network` | `DEBUG` | once per request awaiting a reply |
 //!
 //! A span no subscriber enables costs a callsite check and evaluates none of
 //! its fields. A subscriber that enables it pays for building it, a log layer
@@ -29,7 +30,37 @@ use crate::error::KrafkaError;
 /// attributes follow. The messaging conventions are still marked
 /// *Development*; krafka moves to a newer version deliberately, as a
 /// breaking change.
-pub const OTEL_SEMCONV_VERSION: &str = "1.44.0";
+pub const OTEL_SEMCONV_VERSION: &str = "1.45.0";
+
+/// A request with one known target. High-level operations can fan out or
+/// retry elsewhere, so they never inherit this endpoint as an attribute.
+pub(crate) fn request_span(
+    api: crate::protocol::ApiKey,
+    address: &str,
+    cluster: Option<&str>,
+) -> Span {
+    let span = tracing::debug_span!(
+        target: "krafka::network", "request",
+        otel.kind = "client",
+        otel.name = %format_args!("Kafka {api:?}"),
+        krafka.api = ?api,
+        kafka.cluster.id = cluster,
+        server.address = tracing::field::Empty,
+        server.port = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    if !span.is_disabled()
+        && let Some((_, port)) = address.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+        && let Ok(host) = crate::util::extract_sni_hostname(address)
+        && !host.contains(['@', '/', '?', '#'])
+    {
+        span.record("server.address", host);
+        span.record("server.port", port);
+    }
+    span
+}
 
 /// One `send` span per record, from `send`/`enqueue` to the record's outcome,
 /// at `DEBUG`. The partition and offset are recorded as they become known.
@@ -41,13 +72,14 @@ pub(crate) fn send_span(topic: &str, client_id: &str, key: Option<&[u8]>, tombst
         otel.name = %format_args!("send {topic}"),
         otel.kind = "producer",
         otel.status_code = tracing::field::Empty,
-        messaging.system = "kafka",
+        messaging.system.name = "kafka",
+        kafka.cluster.id = tracing::field::Empty,
         messaging.operation.name = "send",
         messaging.operation.type = "send",
         messaging.destination.name = topic,
         messaging.destination.partition.id = tracing::field::Empty,
-        messaging.kafka.offset = tracing::field::Empty,
-        messaging.kafka.message.tombstone = tombstone.then_some(true),
+        kafka.offset = tracing::field::Empty,
+        kafka.message.tombstone = tombstone.then_some(true),
         messaging.client.id = client_id,
         krafka.message.key.size = key.map(|k| k.len() as u64),
         error.type = tracing::field::Empty,
@@ -64,7 +96,8 @@ pub(crate) fn poll_span(group: Option<&str>, client_id: &str) -> Span {
         otel.name = "poll",
         otel.kind = "client",
         otel.status_code = tracing::field::Empty,
-        messaging.system = "kafka",
+        messaging.system.name = "kafka",
+        kafka.cluster.id = tracing::field::Empty,
         messaging.operation.name = "poll",
         messaging.operation.type = "receive",
         messaging.destination.name = tracing::field::Empty,
@@ -85,7 +118,8 @@ pub(crate) fn commit_span(group: Option<&str>, client_id: &str) -> Span {
         otel.name = "commit",
         otel.kind = "client",
         otel.status_code = tracing::field::Empty,
-        messaging.system = "kafka",
+        messaging.system.name = "kafka",
+        kafka.cluster.id = tracing::field::Empty,
         messaging.operation.name = "commit",
         messaging.operation.type = "settle",
         messaging.destination.name = tracing::field::Empty,
@@ -104,7 +138,8 @@ pub(crate) fn rebalance_span(group: &str, protocol: &str, generation: Option<i32
         "rebalance",
         otel.name = %format_args!("rebalance {group}"),
         otel.kind = "internal",
-        messaging.system = "kafka",
+        messaging.system.name = "kafka",
+        kafka.cluster.id = tracing::field::Empty,
         messaging.consumer.group.name = group,
         krafka.rebalance.protocol = protocol,
         krafka.rebalance.generation = generation,

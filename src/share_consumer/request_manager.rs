@@ -353,6 +353,9 @@ impl Manager {
             topics,
             forgotten_topics,
         };
+        let _fetching = inner.metrics.fetching.enter();
+        inner.metrics.record_fetch();
+        let _timer = inner.metrics.fetch_latency.start();
         let buf = conn
             .send_request(ApiKey::ShareFetch, version, |buf| {
                 if version >= 2 {

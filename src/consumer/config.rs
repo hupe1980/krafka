@@ -62,14 +62,8 @@ impl IsolationLevel {
 ///
 /// # Which one to choose
 ///
-/// **Prefer [`Consumer`](Self::Consumer).** KIP-848 was declared production
-/// ready in Apache Kafka 4.0 and is the default server-side protocol from 4.0
-/// onwards. Apache Kafka 4.3 deprecates the classic protocol in the Java
-/// consumer and logs a warning when it runs (KIP-1274; as of 2026-10-09 the
-/// KIP proposes flipping the default in a later major release and removing
-/// classic support after that). krafka's floor is Kafka 3.9, so `Classic`
-/// remains the default here, and selecting it emits a one-time deprecation
-/// warning to match the Java client.
+/// Prefer [`Consumer`](Self::Consumer) on Kafka 4.0 and later. The default
+/// remains [`Classic`](Self::Classic) for Kafka 3.9 clusters.
 ///
 /// | | `Classic` | `Consumer` (KIP-848) |
 /// |---|---|---|
@@ -97,8 +91,6 @@ pub enum GroupProtocol {
     ///
     /// **Deprecated upstream.** Apache Kafka 4.3 (KIP-1274) logs a warning
     /// whenever the Java consumer runs this protocol, and krafka mirrors it.
-    /// As of 2026-10-09 the KIP proposes making [`Consumer`](Self::Consumer)
-    /// the default and later removing classic support.
     #[default]
     Classic,
     /// KIP-848 consumer group protocol (ConsumerGroupHeartbeat).

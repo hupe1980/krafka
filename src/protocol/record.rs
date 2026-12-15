@@ -1165,16 +1165,40 @@ fn decompress_records(
 /// concatenated frames; all are decoded, bounded by `max` in total.
 fn decompress_zstd(data: &[u8], max: usize) -> Result<Vec<u8>> {
     use std::io::Read;
+    if data.is_empty() {
+        return Err(KrafkaError::compression("zstd: missing frame"));
+    }
     let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(max));
     let mut input = data;
     while !input.is_empty() && out.len() <= max {
-        let decoder = ruzstd::decoding::StreamingDecoder::new(&mut input)
+        let start = out.len();
+        // RFC 8878 §3.1.1.1. ruzstd reports zero for both an omitted size
+        // and a declared zero. Either size bits or Single_Segment imply a size.
+        let has_size = input
+            .get(4)
+            .is_some_and(|descriptor| descriptor & 0xe0 != 0);
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut input)
             .map_err(|e| KrafkaError::compression(format!("zstd: {e}")))?;
-        let budget = (max as u64 + 1) - out.len() as u64;
+        let budget = ((max - start) as u64).saturating_add(1);
         decoder
+            .by_ref()
             .take(budget)
             .read_to_end(&mut out)
             .map_err(|e| KrafkaError::compression(format!("zstd: {e}")))?;
+        if out.len() > max {
+            break; // The caller reports the aggregate limit before frame validation.
+        }
+        let frame = decoder.into_frame_decoder();
+        if has_size && frame.content_size() != (out.len() - start) as u64 {
+            return Err(KrafkaError::compression(
+                "zstd: frame content size mismatch",
+            ));
+        }
+        if let Some(expected) = frame.get_checksum_from_data()
+            && frame.get_calculated_checksum() != Some(expected)
+        {
+            return Err(KrafkaError::compression("zstd: frame checksum mismatch"));
+        }
     }
     Ok(out)
 }
@@ -1185,7 +1209,7 @@ fn read_limited(decoder: impl std::io::Read, capacity_hint: usize, max: usize) -
     use std::io::Read;
     let mut out = Vec::with_capacity(capacity_hint.min(max));
     decoder
-        .take(max as u64 + 1)
+        .take((max as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| KrafkaError::compression(e.to_string()))?;
     Ok(out)
@@ -2141,6 +2165,68 @@ mod tests {
             decompress_snappy(&header, usize::MAX),
             Err(KrafkaError::Compression { .. })
         ));
+    }
+
+    // Kafka 4.4.0 ZstdCompression.wrapForOutput (magic 2, level 3) and
+    // zstd-jni 1.5.7-17 ZstdOutputStream with setChecksum(true). Both inputs
+    // contain 300,000 bytes, byte i = i % 31, spanning multiple blocks.
+    const JVM_ZSTD: &[u8] = &[
+        40, 181, 47, 253, 0, 88, 68, 1, 0, 248, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 1, 0, 123, 255, 139, 92,
+        57, 1, 76, 0, 0, 8, 4, 1, 0, 252, 255, 57, 16, 2, 76, 0, 0, 8, 8, 1, 0, 220, 19, 29, 8, 1,
+        1, 0, 0,
+    ];
+    const CHECKED_ZSTD: &[u8] = &[
+        40, 181, 47, 253, 4, 88, 68, 1, 0, 248, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 1, 0, 123, 255, 139, 92,
+        57, 1, 76, 0, 0, 8, 4, 1, 0, 252, 255, 57, 16, 2, 77, 0, 0, 8, 8, 1, 0, 220, 19, 29, 8, 1,
+        215, 34, 157, 161,
+    ];
+
+    #[test]
+    fn zstd_jvm_frames_and_shared_limit() {
+        let expected: Vec<u8> = (0..300_000).map(|i| (i % 31) as u8).collect();
+        for frame in [JVM_ZSTD, CHECKED_ZSTD] {
+            assert_eq!(decompress_zstd(frame, expected.len()).unwrap(), expected);
+            assert!(decompress_zstd(&frame[..frame.len() - 1], expected.len()).is_err());
+        }
+        let frames = Bytes::from([JVM_ZSTD, CHECKED_ZSTD].concat());
+        assert_eq!(
+            decompress_records(Compression::Zstd, &frames, 600_000)
+                .unwrap()
+                .as_ref(),
+            expected.repeat(2)
+        );
+        assert!(decompress_records(Compression::Zstd, &frames, 599_999).is_err());
+    }
+
+    #[test]
+    fn zstd_rejects_bad_checksum_in_any_frame() {
+        let mut bad = CHECKED_ZSTD.to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        for data in [[&bad[..], JVM_ZSTD].concat(), [JVM_ZSTD, &bad[..]].concat()] {
+            assert!(matches!(
+                decompress_zstd(&data, 600_000),
+                Err(KrafkaError::Compression { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn zstd_checks_declared_size_and_empty_frame() {
+        // Single segment with an explicit one-byte size and a final raw block.
+        let mut raw = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 9, 0, 0, b'x'];
+        assert_eq!(decompress_zstd(&raw, 1).unwrap(), b"x");
+        for wrong in [0, 2] {
+            raw[5] = wrong;
+            assert!(decompress_zstd(&raw, 2).is_err());
+        }
+        assert!(
+            decompress_zstd(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0], 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(decompress_zstd(&[], 1).is_err());
     }
 
     #[test]

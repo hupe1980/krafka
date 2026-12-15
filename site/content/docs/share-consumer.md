@@ -9,7 +9,9 @@ slug_id = "share-consumer"
 
 Share groups ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka)) give Kafka queue-like semantics: records are acknowledged individually and a partition is not owned by one member.
 
-Always compiled in. Needs a **Kafka 4.2+** broker (as of 2026-10-09, share groups are production ready from Apache Kafka 4.2). Against an older broker, or one without share groups such as Redpanda, calls fail with `UnknownApiVersion`.
+Share groups require **Kafka 4.2+** and are available in every krafka build.
+Check [broker support](@/docs/protocol.md#tested-broker-operations) before
+subscribing. Use `is_unsupported_version()` to detect an incompatible API.
 
 ## Overview
 
@@ -382,6 +384,9 @@ See the [Protocol Reference](@/docs/protocol.md) for wire format details.
 
 The `test-broker` feature's in-process broker serves the share-group APIs, so
 a share consumer can be tested without a cluster. It tracks acquired records,
-their holders and delivery counts, and validates share sessions. It does
-**not** model acquisition-lock expiry or `group.share.delivery.count.limit`;
-tests of those need a real broker.
+their holders and delivery counts, and validates share sessions. The broker
+checks its 30-second acquisition deadline on the next fetch or acknowledgement.
+Renewal starts a fresh interval for the specified offsets. An expired holder
+receives `INVALID_RECORD_STATE` and another member can acquire the record.
+For a deterministic test use the in-memory transport with Tokio time paused.
+Delivery-count limits and exact wakeup timing require a real broker.

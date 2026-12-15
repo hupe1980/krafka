@@ -1547,12 +1547,15 @@ impl TransactionalProducer {
             versions::TXN_OFFSET_COMMIT_MIN
         };
 
-        let commit_request = &commit_request;
+        // Retry futures run serially. Keep bindings and unresolved partitions
+        // across attempts without cloning the request.
+        let pending = &tokio::sync::Mutex::new(commit_request);
         let result = retry::until_deadline(
             &self.backoff,
             self.deadline(),
             "TxnOffsetCommit",
             |attempt| async move {
+                let mut pending = pending.lock().await;
                 let (group_node_id, group_host, group_port) =
                     self.find_group_coordinator(group_id, attempt).await?;
                 let group_conn = self
@@ -1576,32 +1579,24 @@ impl TransactionalProducer {
                             ),
                         )
                     })?;
+                if version >= 6 {
+                    let metadata=self.metadata();
+                    if attempt > 0 || pending.topics.iter().any(|t|metadata.topic_id_for_name(&t.name).is_none()) {
+                        let names: Vec<_>=pending.topics.iter().map(|t|t.name.as_str()).collect();
+                        // UNKNOWN_TOPIC_ID invalidates even a fresh cache entry.
+                        metadata.force_refresh(Some(&names)).await?;
+                    }
+                    bind_topic_ids(&mut pending,|name|metadata.topic_id_for_name(name))?;
+                } else if pending.topics.iter().any(|t|t.topic_id.is_some()) {
+                    return Err(KrafkaError::protocol_kind(ProtocolErrorKind::InvalidValue,"cannot downgrade a topic-ID-bound commit"));
+                }
                 let mut bytes = group_conn
                     .send_request(ApiKey::TxnOffsetCommit, version, |buf| {
-                        commit_request.encode_versioned(version, buf)
+                        pending.encode_versioned(version, buf)
                     })
                     .await?;
                 let response = TxnOffsetCommitResponse::decode_versioned(version, &mut bytes)?;
-                if !response.is_ok() {
-                    for topic_result in &response.topics {
-                        for part_result in &topic_result.partitions {
-                            if !part_result.error_code.is_ok() {
-                                return Err(KrafkaError::broker(
-                                    part_result.error_code,
-                                    format!(
-                                        "failed to commit offset for {}-{} in transaction",
-                                        topic_result.name, part_result.partition
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    return Err(KrafkaError::protocol_kind(
-                        ProtocolErrorKind::Malformed,
-                        "failed to commit offsets in transaction",
-                    ));
-                }
-                Ok(())
+                reconcile_offsets(&mut pending, response, self.transaction_version())
             },
         )
         .await;
@@ -2377,6 +2372,94 @@ impl Drop for Unanswered {
     }
 }
 
+fn bind_topic_ids(
+    request: &mut TxnOffsetCommitRequest,
+    lookup: impl Fn(&str) -> Option<[u8; 16]>,
+) -> Result<()> {
+    for topic in &mut request.topics {
+        let id = lookup(&topic.name)
+            .filter(|id| *id != [0; 16])
+            .ok_or_else(|| {
+                KrafkaError::broker(ErrorCode::UnknownTopicId, "missing transactional topic ID")
+            })?;
+        if topic.topic_id.is_some_and(|known| known != id) {
+            return Err(KrafkaError::protocol_kind(
+                ProtocolErrorKind::InvalidValue,
+                "transactional topic was recreated, abort the transaction",
+            ));
+        }
+        topic.topic_id = Some(id);
+    }
+    Ok(())
+}
+
+// Credit a partition exactly once and only after checking the whole reply.
+// A v6 reply carries no name. Never consult a newer metadata snapshot here.
+fn reconcile_offsets(
+    request: &mut TxnOffsetCommitRequest,
+    response: TxnOffsetCommitResponse,
+    version: TransactionVersion,
+) -> Result<()> {
+    let invalid = || {
+        KrafkaError::protocol_kind(
+            ProtocolErrorKind::Malformed,
+            "TxnOffsetCommit results do not match requested topics and partitions",
+        )
+    };
+    let mut results = std::collections::HashMap::new();
+    let mut failure = None;
+    for t in &response.topics {
+        if t.partitions.is_empty() {
+            return Err(invalid());
+        }
+        for p in &t.partitions {
+            let code = p.error_code;
+            if results
+                .insert((t.topic_id, t.name.as_str(), p.partition), code)
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            if !code.is_ok()
+                && failure.is_none_or(|old: ErrorCode| {
+                    is_fatal_transaction_error(code, version)
+                        || (old.is_retriable()
+                            && !code.is_retriable()
+                            && !is_fatal_transaction_error(old, version))
+                })
+            {
+                failure = Some(code);
+            }
+        }
+    }
+    let mut retry = std::collections::HashSet::new();
+    for (i, t) in request.topics.iter().enumerate() {
+        let name = if t.topic_id.is_some() { "" } else { &t.name };
+        for p in &t.partitions {
+            let code = results
+                .remove(&(t.topic_id, name, p.partition))
+                .ok_or_else(invalid)?;
+            if !code.is_ok() {
+                retry.insert((i, p.partition));
+            }
+        }
+    }
+    if !results.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(code) = failure {
+        for (i, t) in request.topics.iter_mut().enumerate() {
+            t.partitions.retain(|p| retry.contains(&(i, p.partition)));
+        }
+        request.topics.retain(|t| !t.partitions.is_empty());
+        return Err(KrafkaError::broker(
+            code,
+            "transactional offset commit failed",
+        ));
+    }
+    Ok(())
+}
+
 /// Build the `TxnOffsetCommit` request for a transactional offset commit.
 ///
 /// Carries the KIP-447 fencing triple (`generation_id`, `member_id`,
@@ -2718,6 +2801,53 @@ mod tests {
     /// The fencing triple must reach the wire struct; hardcoding
     /// `-1` / `""` / `None` (the previous behaviour) disables coordinator-side
     /// validation entirely.
+    #[test]
+    fn transactional_response_requires_exact_original_ids() {
+        use bytes::{BufMut, BytesMut};
+        let mut request = TxnOffsetCommitRequest::new("x", "g", 1, 0)
+            .add_offset("t", 0, 1, None)
+            .add_offset("t", 1, 1, None);
+        let mut wire = BytesMut::new();
+        assert!(request.encode_versioned(6, &mut wire).is_err());
+        assert!(wire.is_empty());
+        bind_topic_ids(&mut request, |_| Some([7; 16])).unwrap();
+        request.encode_versioned(6, &mut wire).unwrap();
+        assert!(wire.windows(16).any(|w| w == [7; 16]));
+        assert!(bind_topic_ids(&mut request, |_| Some([8; 16])).is_err());
+        let response = |id, parts: &[(i32, i16)]| {
+            let mut wire = BytesMut::new();
+            wire.put_i32(0);
+            wire.put_u8(2);
+            wire.put_slice(&[id; 16]);
+            wire.put_u8(parts.len() as u8 + 1);
+            for (p, code) in parts {
+                wire.put_i32(*p);
+                wire.put_i16(*code);
+                wire.put_u8(0);
+            }
+            wire.put_slice(&[0, 0]);
+            TxnOffsetCommitResponse::decode_versioned(6, &mut wire).unwrap()
+        };
+        for bad in [
+            response(8, &[(0, 0), (1, 0)]),
+            response(7, &[(0, 0)]),
+            response(7, &[(0, 0), (0, 0)]),
+            response(7, &[]),
+        ] {
+            assert!(reconcile_offsets(&mut request, bad, TransactionVersion::V2).is_err());
+            assert_eq!(request.topics[0].partitions.len(), 2);
+        }
+        let mixed = response(7, &[(1, ErrorCode::UnknownTopicId.to_i16()), (0, 0)]);
+        assert!(
+            reconcile_offsets(&mut request, mixed, TransactionVersion::V2)
+                .unwrap_err()
+                .is_retriable()
+        );
+        assert_eq!(request.topics[0].partitions.len(), 1);
+        assert_eq!(request.topics[0].partitions[0].partition, 1);
+        reconcile_offsets(&mut request, response(7, &[(1, 0)]), TransactionVersion::V2).unwrap();
+    }
+
     #[test]
     fn test_txn_offset_commit_carries_group_metadata() {
         let metadata =

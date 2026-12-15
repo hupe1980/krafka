@@ -68,6 +68,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics.consumer.records_received, metrics.consumer.polls, metrics.consumer.lag,
     );
 
+    let decoding = metrics.consumer.decoding;
+    println!(
+        "{} decoders active, busy for {:?}",
+        decoding.active, decoding.busy_for
+    );
+
     // Every client of the handle, connections counted once.
     println!("\n{}", kafka.metrics().prometheus_text());
 

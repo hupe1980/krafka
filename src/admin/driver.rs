@@ -471,40 +471,46 @@ impl Call<'_> {
                 .await;
         }
 
-        // Coordinators: one lookup per distinct key, concurrently.
-        let missing: HashSet<Target> = targets
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t,
-                    Target::GroupCoordinator(_) | Target::TransactionCoordinator(_)
-                ) && !routing.coordinators.contains_key(*t)
-            })
-            .cloned()
-            .collect();
-        let excluded = routing.failed_nodes.clone();
-        let found = futures::future::join_all(missing.into_iter().map(|t| {
-            let excluded = &excluded;
-            async move {
-                let lookup = self.find_coordinator(&t, excluded).await;
-                (t, lookup)
+        // A coordinator page contains a single key type. The original targets
+        // still drive the fan-out, including when several keys share a node.
+        let mut groups = Vec::new();
+        let mut transactions = Vec::new();
+        let mut seen = HashSet::new();
+        for t in targets {
+            let (page, key) = match t {
+                Target::GroupCoordinator(key) => (&mut groups, key),
+                Target::TransactionCoordinator(key) => (&mut transactions, key),
+                _ => continue,
+            };
+            if !routing.coordinators.contains_key(t) && seen.insert(t) {
+                page.push(key.as_str());
             }
-        }))
-        .await;
-        let mut lookups_by_target: HashMap<Target, Lookup> = HashMap::new();
-        for (t, lookup) in found {
-            match lookup {
-                Lookup::Found(node) => {
-                    routing.coordinators.insert(t, node);
-                }
-                Lookup::Retry(e) => {
-                    if let Some(id) = node_of_lookup_error(&e) {
-                        routing.failed_nodes.insert(id);
+        }
+        let mut lookups_by_target = HashMap::new();
+        for (kind, keys) in [(0, groups), (1, transactions)] {
+            for page in keys.chunks(256) {
+                let lookups = self
+                    .find_coordinators(kind, page, &routing.failed_nodes)
+                    .await;
+                for (&key, lookup) in page.iter().zip(lookups) {
+                    let target = if kind == 0 {
+                        Target::GroupCoordinator(key.to_owned())
+                    } else {
+                        Target::TransactionCoordinator(key.to_owned())
+                    };
+                    match lookup {
+                        Lookup::Found(node) => {
+                            routing.coordinators.insert(target, node);
+                        }
+                        other => {
+                            if let Lookup::Retry(ref error) = other
+                                && let Some(id) = node_of_lookup_error(error)
+                            {
+                                routing.failed_nodes.insert(id);
+                            }
+                            lookups_by_target.insert(target, other);
+                        }
                     }
-                    lookups_by_target.insert(t, Lookup::Retry(e));
-                }
-                other => {
-                    lookups_by_target.insert(t, other);
                 }
             }
         }
@@ -626,66 +632,87 @@ impl Call<'_> {
             .ok_or_else(|| KrafkaError::unavailable("the cluster metadata lists no brokers"))
     }
 
-    /// Look up the coordinator for a group or transactional ID on any broker.
-    async fn find_coordinator(&self, target: &Target, excluded: &HashSet<BrokerId>) -> Lookup {
-        let request = match target {
-            Target::GroupCoordinator(group) => FindCoordinatorRequest::for_group(group),
-            Target::TransactionCoordinator(id) => FindCoordinatorRequest::for_transaction(id),
-            _ => {
-                return Lookup::Fail(KrafkaError::illegal_state(
-                    "find_coordinator called for a non-coordinator target",
-                ));
-            }
-        };
-        let node = match self.any_broker(excluded).await {
-            Ok(node) => node,
-            Err(e) => return Lookup::Retry(e),
-        };
+    /// One v4+ request per page. Older brokers require one call per key.
+    async fn find_coordinators(
+        &self,
+        kind: i8,
+        keys: &[&str],
+        excluded: &HashSet<BrokerId>,
+    ) -> Vec<Lookup> {
+        let mut broker = None;
         let attempt = async {
+            let node = self.any_broker(excluded).await?;
+            broker = Some(node.id);
             let conn = self
                 .admin
                 .pool
                 .get_connection_by_id(node.id, &node.address)
                 .await?;
+            let api = ApiKey::FindCoordinator;
             let version = negotiate(
                 &conn,
-                ApiKey::FindCoordinator,
+                api,
                 versions::FIND_COORDINATOR_MIN,
                 versions::FIND_COORDINATOR_MAX,
             )?;
-            exchange::<_, FindCoordinatorResponse>(
-                &conn,
-                ApiKey::FindCoordinator,
-                version,
-                &request,
-            )
-            .await
-        };
-        let response = match tokio::time::timeout(self.remaining(), attempt).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) if e.is_retriable() => {
-                return Lookup::Retry(LookupFailure::wrap(node.id, e));
+            if version >= 4 {
+                let mut bytes = conn
+                    .send_request(api, version, |buf| {
+                        FindCoordinatorRequest::encode_keys(buf, kind, keys)
+                    })
+                    .await?;
+                let replies = FindCoordinatorResponse::decode_keys(&mut bytes, keys)?;
+                return Ok(replies.into_iter().map(Ok).collect::<Vec<_>>());
             }
-            Ok(Err(e)) => return Lookup::Fail(e),
-            Err(_) => return Lookup::Retry(KrafkaError::timeout("FindCoordinator")),
+            Ok(futures::future::join_all(keys.iter().map(|key| {
+                let conn = &conn;
+                async move {
+                    let request = FindCoordinatorRequest {
+                        key: (*key).to_owned(),
+                        key_type: kind,
+                    };
+                    exchange::<_, FindCoordinatorResponse>(conn, api, version, &request).await
+                }
+            }))
+            .await)
         };
-        if response.error_code.is_ok() {
-            return Lookup::Found(Node {
-                id: response.node_id,
-                address: crate::util::broker_address(&response.host, response.port),
-            });
-        }
-        let error = KrafkaError::broker(
-            response.error_code,
-            response
-                .error_message
-                .unwrap_or_else(|| format!("FindCoordinator for '{}' failed", request.key)),
-        );
-        if retriable_read(response.error_code) {
-            Lookup::Retry(error)
-        } else {
-            Lookup::Fail(error)
-        }
+        let results = match tokio::time::timeout(self.remaining(), attempt).await {
+            Ok(Ok(items)) => items,
+            Ok(Err(e)) => vec![Err(e); keys.len()],
+            Err(_) => vec![Err(KrafkaError::timeout("FindCoordinator")); keys.len()],
+        };
+        results
+            .into_iter()
+            .map(|result| {
+                let response = match result {
+                    Ok(response) => response,
+                    Err(e) if e.is_retriable() => {
+                        return Lookup::Retry(match broker {
+                            Some(id) => LookupFailure::wrap(id, e),
+                            None => e,
+                        });
+                    }
+                    Err(e) => return Lookup::Fail(e),
+                };
+                if response.error_code.is_ok() {
+                    return Lookup::Found(Node {
+                        id: response.node_id,
+                        address: crate::util::broker_address(&response.host, response.port),
+                    });
+                }
+                let error = KrafkaError::broker(
+                    response.error_code,
+                    response
+                        .error_message
+                        .unwrap_or_else(|| "FindCoordinator failed".to_owned()),
+                );
+                if retriable_read(response.error_code) {
+                    Lookup::Retry(error)
+                } else {
+                    Lookup::Fail(error)
+                }
+            })
+            .collect()
     }
 
     /// Run a metadata fetch, bounded by the deadline. Failures are left to

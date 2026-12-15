@@ -273,15 +273,21 @@ async fn a_refused_acknowledgement_is_reported_per_partition_and_dropped() {
     let recs = drain(&c, 2).await;
     assert_eq!(recs.len(), 2);
 
-    // The broker forgets partition 1's acquisition, as after lock expiry.
+    // Expire only partition 1. Its neighbour must still commit on the
+    // same request and the expired acknowledgement must reach the broker.
     broker.with_state(|s| {
-        if let Some(p) = s
+        let partition = s
             .share_groups
             .get_mut("g-irs")
-            .and_then(|g| g.partitions.get_mut(&("t".to_string(), 1)))
-        {
-            p.acquired.clear();
-        }
+            .unwrap()
+            .partitions
+            .get_mut(&("t".to_string(), 1))
+            .unwrap();
+        let (_, deadline) = partition
+            .acquired
+            .get_mut(&0)
+            .expect("partition 1 acquired");
+        *deadline = tokio::time::Instant::now();
     });
     broker.clear_requests();
     for r in &recs {

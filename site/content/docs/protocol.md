@@ -31,10 +31,12 @@ per request, the highest version both sides support.
 
 ### Bootstrapping `ApiVersions` itself
 
-krafka sends `ApiVersions` at its own ceiling (v4; v5 with the
-`unstable-protocol` feature). A broker that answers `UNSUPPORTED_VERSION`
+krafka starts with `ApiVersions` v5. On a new connection to an endpoint
+learned from metadata, it supplies the known cluster and node IDs. The first
+seed connection has no such information. These routing checks do not replace TLS.
+An identity rejection ends the handshake. A broker that answers `UNSUPPORTED_VERSION`
 encodes the rejection in the v0 layout with its own range, and krafka retries
-once at that ceiling.
+at that ceiling, with a final v0 fallback if needed.
 
 v3 and later carry:
 
@@ -68,9 +70,47 @@ offset reset, or an offset set through
 
 ### Minimum Broker Version
 
-krafka **requires Apache Kafka 3.9 or later**. Each API's minimum version is
-one a Kafka 3.9 broker accepts (for example Metadata v1, Produce v3, Fetch v4),
-so an older broker fails version negotiation for most APIs.
+The supported Apache Kafka floor is **3.9**. Each request negotiates its own
+version. Optional APIs can require newer brokers. For example, share groups
+require Kafka 4.2 or later. A protocol version range alone cannot establish
+that an operation works on a particular deployment.
+
+### Tested broker operations
+
+Each row records one local Docker listener. The test joins a classic group,
+sends with idempotence enabled, aborts one transaction and commits another.
+A read-committed consumer checks the resulting sequence and commits its
+position. The admin client reads back that offset and the exact client ID
+reported by the group coordinator. The share check requires delivery and a
+successful acknowledgement. **Unsupported** means an explicit version
+rejection during share join. **Untested** means there is no matching result.
+
+SASL rows use PLAIN. The plaintext listeners run in disposable test containers.
+The tested images below do not establish compatibility with hosted services.
+
+<!-- broker-evidence:begin -->
+| Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
+|---|---|---|---|---|---|---|---|---|
+| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
+| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
+| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
+| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-15 |
+| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
+| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+<!-- broker-evidence:end -->
+
+The [shared test](https://github.com/hupe1980/krafka/blob/main/tests/support/broker_contract.rs)
+runs in the `integration`, `integration-sasl` and `integration-redpanda` jobs.
+The plaintext suites run `broker_contract_plaintext`. The SASL suite runs
+`broker_contract_sasl` on both listeners. Run `just broker-record` to refresh
+local evidence with Docker. Use `just gen-claims` to regenerate offline and
+`just claims-check` to check the published results. Changing an image pin,
+listener or test source invalidates the affected evidence.
 
 ### Client Supported Versions
 
@@ -90,7 +130,7 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | Metadata | 1 | 13 | v1 controller + rack, v7 leader epoch, v8 authorized-ops, v9 flexible, v10 topic UUIDs, v12 topic-ID lookup, v13 top-level error_code |
 | OffsetCommit | 2 | 10 | v2 retention, v5 drops retention_time, v6 leader epoch, v8 flexible, v9 KIP-848 member_epoch, v10 topic UUIDs (KIP-848) |
 | OffsetFetch | 1 | 10 | v1 group coordinator, v2 top-level error, v6 flexible, v8 batched groups, v9 KIP-848 member_epoch, v10 topic UUIDs (KIP-848) |
-| FindCoordinator | 1 | 6 | v1 key_type, v3 flexible, v4 batched keys (KIP-699), v6 share groups (KIP-932) |
+| FindCoordinator | 1 | 6 | v1 key_type, v3 flexible, v4 batched coordinator lookups (KIP-699), v6 share groups (KIP-932) |
 | JoinGroup | 4 | 9 | v4 group_instance_id (KIP-345), v6 flexible, v8 reason (KIP-800) |
 | Heartbeat | 3 | 4 | v3 group_instance_id (KIP-345), v4 flexible |
 | SyncGroup | 3 | 5 | v3 group_instance_id, v4 flexible, v5 protocol_type/name (KIP-559) |
@@ -111,7 +151,7 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | AddPartitionsToTxn | 0 | 5 | v0 baseline, v3 flexible encoding, v4–v5 KIP-890 Transactions array format |
 | AddOffsetsToTxn | 0 | 4 | v0 baseline, v3 flexible encoding, v4 KIP-890 error codes |
 | EndTxn | 0 | 5 | v0 baseline, v3 flexible encoding, v4–v5 KIP-890 epoch bump + txn_state |
-| TxnOffsetCommit | 0 | 5 | v0 baseline, v2 leader epoch, v3 flexible + consumer fields, v4–v5 KIP-890 fields |
+| TxnOffsetCommit | 0 | 6 | v0 baseline, v2 leader epoch, v3 flexible + consumer fields, v4–v5 KIP-890 fields, v6 topic UUIDs |
 | WriteTxnMarkers | 1 | 2 | Broker-facing transaction marker write; v2 flexible |
 | DescribeProducers | 0 | 0 | Active producer state per partition (KIP-664), for diagnosing hung transactions |
 | DescribeTransactions | 0 | 0 | Transaction state by transactional ID (KIP-664) |
@@ -123,7 +163,7 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | AlterUserScramCredentials | 0 | 0 | Create, update or delete SCRAM credentials (KIP-554) |
 | DescribeClientQuotas | 0 | 1 | v1 flexible encoding |
 | AlterClientQuotas | 0 | 1 | v1 flexible encoding |
-| DeleteGroups | 0 | 2 | Consumer group deletion |
+| DeleteGroups | 0 | 3 | v3 per-group error messages |
 | OffsetDelete | 0 | 0 | Delete committed offsets for specific partitions without deleting the group |
 | DescribeCluster | 0 | 2 | Cluster metadata |
 | DescribeLogDirs | 1 | 5 | v2 flexible, v3 top-level error_code, v4 TotalBytes + UsableBytes, v5 IsCordoned (KIP-1066) |
@@ -134,7 +174,7 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | ElectLeaders | 0 | 2 | v0 preferred-only, v1 ElectionType (KIP-460), v2 flexible |
 | ListTransactions | 0 | 2 | v0 KIP-664, v1 DurationFilter (KIP-994), v2 TransactionalIdPattern (KIP-1152) |
 | ListConfigResources | 0 | 1 | v0 client metrics (KIP-714), v1 arbitrary resource types (KIP-1142) |
-| ApiVersions | 0 | 4 (5¹) | API version negotiation |
+| ApiVersions | 0 | 5 | API version negotiation |
 | ConsumerGroupHeartbeat | 0 | 1 | KIP-848 consumer group protocol, v1 KIP-1082 regex |
 | ConsumerGroupDescribe | 0 | 1 | KIP-848 group description |
 | DescribeTopicPartitions | 0 | 0 | Topic partition metadata (KIP-966) |
@@ -147,8 +187,9 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | ShareAcknowledge | 1 | 2 | KIP-932 share acknowledge, v2 renew ack (KIP-1222) |
 | DescribeShareGroupOffsets | 0 | 1 | KIP-932 share-partition start offsets, v1 Lag (KIP-1226) |
 | AlterShareGroupOffsets | 0 | 0 | KIP-932 share-group offset reset (group must be empty) |
-| StreamsGroupDescribe | 0 | 0 | KIP-1071 Streams group describe — topology, members, task assignments and changelog offsets |
+| StreamsGroupDescribe | 0 | 1 | v1 optional graph and assignor, KIP-1071 Streams group describe — topology, members, task assignments and changelog offsets |
 | DeleteShareGroupOffsets | 0 | 0 | KIP-932 share-group offset deletion (group must be empty) |
+| UnregisterController | 0 | 0 | Explicit controller removal |
 
 > ¹ Requires the `unstable-protocol` feature flag — the version Kafka marks
 > `latestVersionUnstable`. Where a max is shown in parentheses, that is the
@@ -193,7 +234,7 @@ The check reads a vendored snapshot (`xtask/kafka_protocol_snapshot.json`) and
 needs no network. To track a newer Kafka release:
 
 ```sh
-just refresh-protocol-snapshot 4.3   # rewrite the snapshot; review the diff
+just refresh-protocol-snapshot 4.4.0   # rewrite the snapshot; review the diff
 just protocol-parity                 # see what krafka must do about it
 ```
 
@@ -205,9 +246,8 @@ legacy `AlterConfigs` that `IncrementalAlterConfigs` supersedes.
 
 A released broker advertises a version marked `latestVersionUnstable` only with
 `unstable.api.versions.enable=true`. Such versions sit behind the
-`unstable-protocol` feature: in Kafka 4.3 that is `InitProducerId` v6 (KIP-939
-two-phase commit). `ApiVersions` v5 (KIP-1242), which no released Kafka
-has, is gated the same way.
+`unstable-protocol` feature: in Kafka 4.4 that is `InitProducerId` v6 (KIP-939
+two-phase commit). `ApiVersions` v5 is stable.
 
 ### KIP support
 
@@ -215,7 +255,7 @@ Every KIP this documentation names, generated from `xtask/kips.toml`. Each
 status cites the evidence that holds it — an `api_versions!` row, a Cargo
 feature or a public item — and `just claims-check` fails if the evidence does
 not resolve, or if this table is edited by hand. Tracked against
-<!-- generated:kips:kafka-ref -->Apache Kafka 4.3<!-- /generated -->.
+<!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:kip-table -->
 | KIP | Title | Status | Evidence | Note |
@@ -226,7 +266,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-320 | Allow fetchers to detect and handle log truncation | implemented | `Fetch` v9+, `OffsetForLeaderEpoch` v2+, `ListOffsets` v4+, `OffsetCommit` v6+, `consumer::OffsetAndMetadata`, `admin::EpochEndOffset` |  |
 | KIP-345 | Introduce static membership protocol to reduce consumer rebalances | implemented | `JoinGroup` v4+, `Heartbeat` v3+, `LeaveGroup` v3+ |  |
 | KIP-360 | Improve reliability of idempotent/transactional producer | implemented | `InitProducerId` v3+, `producer::TransactionalProducer` |  |
-| KIP-368 | Allow SASL connections to periodically re-authenticate | partial | `auth::AuthConfig` | The broker-reported session lifetime is honoured by replacing a pooled connection before it expires; in-band re-authentication of a live connection is not implemented. |
+| KIP-368 | Allow SASL connections to periodically re-authenticate | partial | `auth::AuthConfig` | The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented. |
 | KIP-373 | Allow users to create delegation tokens for other users | implemented | `CreateDelegationToken` v3+, `DescribeDelegationToken` v3+, `CreateDelegationTokenOptions::owner`, `admin::DelegationToken` |  |
 | KIP-392 | Allow consumers to fetch from closest replica | implemented | `Fetch` v11+, `OffsetForLeaderEpoch` v3+ |  |
 | KIP-405 | Kafka tiered storage | implemented | `ListOffsets` v8+, `OffsetSpec::EarliestLocal` | Tiered storage itself is broker-side; the client part is the local log-start offset spec and the OFFSET_MOVED_TO_TIERED_STORAGE error. |
@@ -247,7 +287,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-651 | Support PEM format for SSL certificates and private key | implemented | `auth::TlsIdentity` |  |
 | KIP-664 | Provide tooling to detect and abort hanging transactions | implemented | `DescribeProducers` v0+, `DescribeTransactions` v0+, `ListTransactions` v0+, `WriteTxnMarkers` v1+, `admin::ProducerState`, `admin::TransactionDescription`, `admin::TransactionListing`, `admin::AbortTransactionOptions` |  |
 | KIP-679 | Producer will enable the strongest delivery guarantee by default | implemented | `ProducerBuilder::idempotent` |  |
-| KIP-699 | Update FindCoordinator to resolve multiple coordinators at a time | implemented | `FindCoordinator` v4+ |  |
+| KIP-699 | Update FindCoordinator to resolve multiple coordinators at a time | implemented | `FindCoordinator` v4+, test `admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3` |  |
 | KIP-714 | Client metrics and observability | implemented | `GetTelemetrySubscriptions` v0+, `PushTelemetry` v0+, `ListConfigResources` v0+, `ProducerBuilder::metrics_push`, `Consumer::client_instance_id` |  |
 | KIP-734 | Improve AdminClient.listOffsets to return timestamp and offset for the record with the largest timestamp | implemented | `ListOffsets` v7+, `OffsetSpec::MaxTimestamp` |  |
 | KIP-768 | Extend SASL/OAUTHBEARER with support for OIDC | implemented | feature `oauth-oidc`, `auth::OidcTokenProvider`, `ClientCredentials::Secret` |  |
@@ -283,7 +323,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-1206 | Strict max fetch records in share fetch | implemented | `ShareFetch` v2+, `AcquireMode::RecordLimit`, `ShareConsumerBuilder::acquire_mode` |  |
 | KIP-1222 | Acquisition lock timeout renewal in share consumer explicit mode | implemented | `ShareFetch` v2+, `ShareAcknowledge` v2+, `ShareConsumer::renew`, `ShareConsumer::acquisition_lock_timeout` |  |
 | KIP-1226 | Share partition lag persistence and retrieval | implemented | `DescribeShareGroupOffsets` v1+, `admin::SharePartitionOffset` |  |
-| KIP-1242 | Detection and handling of misrouted connections | partial | `ApiVersions` v5+, feature `unstable-protocol` | ApiVersions v5 is encoded behind unstable-protocol, but the ClusterId and NodeId fields are never populated and REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap. |
+| KIP-1242 | Detection and handling of misrouted connections | partial | `ApiVersions` v5+ | New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap. |
 | KIP-1258 | Add support for OAuth client assertion to client_credentials grant type | implemented | feature `oauth-oidc`, `auth::AssertionSource`, `ClientCredentials::Assertion` |  |
 | KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process. |
 | KIP-1288 | SSL certificate hot reload | implemented | `Kafka::refresh_tls`, `KafkaBuilder::tls_reload_interval` |  |
@@ -293,21 +333,21 @@ not resolve, or if this table is edited by hand. Tracked against
 
 <!-- generated:kips:not-implemented -->
 - **SASL/GSSAPI (Kerberos) authentication** (GSSAPI) — No mature pure-Rust GSSAPI implementation exists, and linking system Kerberos libraries would add a C dependency for every user.
-- **Schema registry client** (schema-registry) — A schema registry is a separate service with its own protocol; krafka provides the serdes::Serializer and Deserializer hooks instead.
+- **Schema registry client** (schema-registry) — Use a registry client with the Serializer and TypedDeserializer hooks.
 - **Async runtimes other than Tokio** (runtime-agnostic) — krafka is built on Tokio and does not abstract over the async runtime.
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
-- **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The broker-reported session lifetime is honoured by replacing a pooled connection before it expires; in-band re-authentication of a live connection is not implemented.
+- **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
 - **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
-- **KIP-1242 Detection and handling of misrouted connections**, partly — ApiVersions v5 is encoded behind unstable-protocol, but the ClusterId and NodeId fields are never populated and REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
+- **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
 - `SaslAuthenticate` is implemented below Kafka's ceiling — pinned at v1: v2 only adds flexible encoding, and the pre-auth reader is deliberately version-pinned so an unauthenticated peer cannot steer it
-- Not spoken by a client (broker-, controller- and KRaft-internal): `LeaderAndIsr`, `StopReplica`, `UpdateMetadata`, `ControlledShutdown`, `Vote`, `BeginQuorumEpoch`, `EndQuorumEpoch`, `AlterPartition`, `Envelope`, `FetchSnapshot`, `BrokerRegistration`, `BrokerHeartbeat`, `UnregisterBroker`, `AllocateProducerIds`, `ControllerRegistration`, `AssignReplicasToDirs`, `UpdateRaftVoter`, `InitializeShareGroupState`, `ReadShareGroupState`, `WriteShareGroupState`, `DeleteShareGroupState`, `ReadShareGroupStateSummary`
+- Not spoken by a client (broker-, controller- and KRaft-internal): `LeaderAndIsr`, `StopReplica`, `UpdateMetadata`, `ControlledShutdown`, `Vote`, `BeginQuorumEpoch`, `EndQuorumEpoch`, `AlterPartition`, `Envelope`, `FetchSnapshot`, `BrokerRegistration`, `BrokerHeartbeat`, `UnregisterBroker`, `AllocateProducerIds`, `ControllerRegistration`, `AssignReplicasToDirs`, `UpdateRaftVoter`, `InitializeShareGroupState`, `ReadShareGroupState`, `WriteShareGroupState`, `DeleteShareGroupState`, `ReadShareGroupStateSummary`, `StreamsGroupTopologyDescriptionUpdate`
 <!-- /generated -->
 
 ## Record Batches
@@ -361,13 +401,19 @@ not covered by semver.
 
 ## Protocol Safety
 
-Limits on what a malicious or corrupted broker response can make the client do:
+Krafka checks lengths before allocating decoded arrays and record vectors.
 
-- **Decode array bounds**: Every array length decoded from the wire is checked against `MAX_DECODE_ARRAY_LEN` (100,000) before anything is allocated for it.
-- **Record batch bounds**: A record batch has no record-count limit; it is bounded by its bytes. A declared count larger than the record bytes can hold (7 bytes per record at least) is rejected before anything is allocated for it, and decompressed output is bounded by the size limit below.
-- **Decompression limits**: Decompressed record data is limited to 128 MiB (configurable) via streaming `.take()` limits and post-decompression size checks
-- **Encode validation**: The `TryEncode` trait provides fallible encoding for protocol primitives (`KafkaString`, `KafkaBytes`, `KafkaArray<T>` where `T: TryEncode`, `TaggedFields`), returning an error on oversized data. `Record::validate()` checks wire-format limits at the API boundary before encoding
-- **Fuzz testing**: The `fuzz/` directory provides [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) targets for the framing header and primitives, `KafkaArray` decode, `RecordBatch` decode, every response decoder at every version in the table above, request encode, the SCRAM exchange, the OIDC token client's HTTP response parser, and record-batch decompression under a small cap in every codec. `just fuzz-coverage` fails when a version in the table has no fuzz path. Every pull request runs each target for 60 seconds from committed seeds. See `fuzz/README.md` for usage.
+- Arrays are limited to 100,000 elements. A record count must fit the
+  available bytes at a minimum of seven bytes per record.
+- `max_decompressed_size` defaults to 128 MiB per batch. Concatenated Zstd
+  frames share the limit. Each frame must match its declared size and
+  checksum when present. A Zstd frame without a checksum has no independent
+  integrity check. Kafka also checks the batch CRC.
+- `Record::validate()` checks wire limits before sending. Protocol encoders
+  return errors for oversized strings, byte sequences and arrays.
+
+See the [fuzz targets and corpus](https://github.com/hupe1980/krafka/tree/main/fuzz)
+for decoder coverage.
 
 ## Wire Protocol
 
@@ -420,7 +466,7 @@ against any broker that speaks the Kafka wire protocol at the negotiated
 range — Apache Kafka 3.9+, and Kafka-compatible systems whose advertised
 versions overlap krafka's floors.
 
-### Apache Kafka 3.9 → 4.3
+### Apache Kafka 3.9 → 4.4
 
 Apache Kafka is the reference target: the version table above is diffed
 against Kafka's own message schemas in CI (`just protocol-parity`), and the
@@ -428,8 +474,8 @@ Docker integration suite can be run against every supported minor in one
 command:
 
 ```sh
-just integration-matrix                  # Kafka 3.9.0 → 4.3.0
-just integration-sasl-matrix             # SASL suite on Kafka 3.9.0 and 4.3.1
+just integration-matrix                  # Kafka 3.9.0 → 4.4.0
+just integration-sasl-matrix             # SASL suite on Kafka 3.9.0 and 4.4.0
 just integration-matrix "4.2.0 4.3.0"    # a subset
 KAFKA_VERSION=4.3.0 just integration     # a single version
 ```

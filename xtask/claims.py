@@ -119,6 +119,11 @@ def load(root: Path) -> dict:
         "kafka_ref": str(snapshot["kafka_ref"]),
         "rows": rows,
         "gaps": deliberate_gaps(root),
+        "tests": {
+            f"{path.stem}::{name}"
+            for path in (root / "tests").glob("*.rs")
+            for name in re.findall(r"^async fn (\w+)\(", path.read_text(), re.M)
+        },
         "src": "\n".join(p.read_text() for p in sorted((root / "src").rglob("*.rs"))),
     }
 
@@ -151,7 +156,7 @@ def parse_evidence(item: str) -> tuple[str, str, int | None]:
     if kind == "api":
         name, _, version = rest.partition("@")
         return kind, name, int(version) if version else 0
-    if kind in ("feature", "symbol"):
+    if kind in ("feature", "symbol","test"):
         return kind, rest, None
     raise Invalid(f"unknown evidence kind {item!r}")
 
@@ -195,6 +200,8 @@ def validate(d: dict) -> list[str]:
         if status != "implemented" and not entry.get("reason"):
             errors.append(f"{where}: status {status} needs a reason")
         evidence = entry.get("evidence", [])
+        if eid == "KIP-699" and status == "implemented" and not any(e.startswith("test:") for e in evidence):
+            errors.append(f"{where}: version alone cannot demonstrate multi-key lookup")
         if status in ("implemented", "partial") and not evidence:
             errors.append(f"{where}: status {status} needs evidence")
         features = {e.split(":", 1)[1] for e in evidence if e.startswith("feature:")}
@@ -220,6 +227,8 @@ def validate(d: dict) -> list[str]:
                         f"{where}: evidence {item} — only the `{reaching[0]['feature']}` row reaches "
                         f"v{version}; add feature:{reaching[0]['feature']}"
                     )
+            elif kind == "test" and name not in d["tests"]:
+                errors.append(f"{where}: missing integration test {name}")
             elif kind == "feature" and name not in declared:
                 errors.append(f"{where}: evidence {item} — no such Cargo feature")
             elif kind == "symbol" and not symbol_defined(name, names):
@@ -254,6 +263,8 @@ def render_evidence(item: str) -> str:
     kind, name, version = parse_evidence(item)
     if kind == "api":
         return f"`{name}` v{version}+"
+    if kind == "test":
+        return f"test `{name}`"
     if kind == "feature":
         return f"feature `{name}`"
     return f"`{'::'.join(name.split('::')[-2:])}`"
@@ -472,6 +483,7 @@ def _copy(tmp: Path) -> Path:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / rel, root / rel)
     shutil.copytree(ROOT / "src", root / "src")
+    shutil.copytree(ROOT / "tests", root / "tests", dirs_exist_ok=True)
     return root
 
 
@@ -503,6 +515,10 @@ def _region_body(root: Path, rel: str, name: str, suffix: str) -> None:
 
 def self_test() -> int:
     plants = [
+        ("promote the single-key coordinator lookup", "version alone cannot demonstrate multi-key",
+         lambda r: _kip(r, "KIP-699", ', "test:admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3"', '')),
+        ("missing behavioral evidence", "missing integration test",
+         lambda r: _kip(r, "KIP-699", 'test:admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3', 'test:admin_metadata::missing_lookup')),
         ("hand edit in the README KIP summary", "README.md", lambda r: _region_body(r, "README.md", "summary", "x")),
         ("hand edit in the README not-implemented list", "generated:kips:not-implemented",
          lambda r: _region_body(r, "README.md", "not-implemented", "\n- GSSAPI is supported\n")),
@@ -523,10 +539,10 @@ def self_test() -> int:
                          'api_versions! {\n    "StreamsGroupHeartbeat" [88] => SGH_MIN = 0 ..= SGH_MAX = 0, "x";\n')),
         ("a Cargo feature with no description", "feature `planted` has no description",
          lambda r: _edit(r / "Cargo.toml", "[features]\n", "[features]\nplanted = []\n")),
-        ("kafka_ref moved to 4.4.0 without regenerating", "generated:kips:kafka-ref differs",
-         lambda r: _edit(r / "xtask/kafka_protocol_snapshot.json", '"kafka_ref": "4.3"', '"kafka_ref": "4.4.0"')),
-        ("CI matrix left at 4.3 after regenerating for 4.4.0", ".github/workflows/ci.yml",
-         lambda r: (_edit(r / "xtask/kafka_protocol_snapshot.json", '"kafka_ref": "4.3"', '"kafka_ref": "4.4.0"'),
+        ("kafka_ref moved to 4.5.0 without regenerating", "generated:kips:kafka-ref differs",
+         lambda r: _edit(r / "xtask/kafka_protocol_snapshot.json", '"kafka_ref": "4.4.0"', '"kafka_ref": "4.5.0"')),
+        ("CI matrix left at 4.4.0 after regenerating for 4.5.0", ".github/workflows/ci.yml",
+         lambda r: (_edit(r / "xtask/kafka_protocol_snapshot.json", '"kafka_ref": "4.4.0"', '"kafka_ref": "4.5.0"'),
                     run(r, write=True))),
         ("a stale kip_evidence.rs", EVIDENCE_RS,
          lambda r: _edit(r / EVIDENCE_RS, "fn evidence() {", "fn evidence() {\n    // edited")),

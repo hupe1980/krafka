@@ -3,30 +3,15 @@
 
 # Why this exists
 
-A regression gate compares krafka against krafka. The fake broker these
-benchmarks run against is a poor harness for an absolute or comparative
-figure, but its overhead is a constant, and a constant cancels when two runs
-of it are subtracted. So nothing this produces is quotable, and none of it
-belongs in the documentation; what it does is fail a build that got slower.
+Run `just bench-baseline` on a known-good reference, then `just bench-check`
+on the candidate using the same Criterion output directory. Both passes
+must measure the same set of cases. The check compares fresh output against
+the saved baseline and leaves that baseline intact.
 
-# How it works
-
-    just bench-baseline     # save the reference as the named baseline
-    just bench-check        # re-run and compare against that baseline
-
-`baseline` runs the gated benchmarks with criterion's `--save-baseline`;
-`check` runs them with `--baseline`, which compares against the saved
-reference without replacing it, so a regression fails every check until it
-is fixed or deliberately re-baselined.
-
-Only measurements the current run produced are judged: a benchmark counts
-when its `new/benchmark.json` was written by this run, and its
-`change/estimates.json` must have been written by this run too. Output left
-by `just bench`, another baseline, or a benchmark that no longer exists can
-neither fail nor pass the check.
-
-A measurement fails when its mean slowed by more than THRESHOLD and the 95%
-confidence interval excludes zero, so noise alone cannot fail a build.
+The gate flags a mean slowdown above THRESHOLD when the 95% confidence
+interval excludes zero. Host contention and in-process broker work can
+shift an entire run. Reproduce a failure on a quiet machine before
+attributing it to a change in the client.
 
 Run: python3 xtask/bench_check.py baseline
      python3 xtask/bench_check.py check
@@ -36,6 +21,7 @@ Run: python3 xtask/bench_check.py baseline
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -79,6 +65,11 @@ def run_benches(mode_flag: str) -> float:
     return started
 
 
+def fresh_cases(root: Path, since: float) -> set[str]:
+    return {str(p.parent.parent.relative_to(root))
+            for p in root.glob("**/new/benchmark.json") if p.stat().st_mtime >= since}
+
+
 def judge(criterion: Path, since: float) -> int:
     """Judge the measurements written at or after `since`."""
     regressions: list[tuple[str, float, float, float]] = []
@@ -100,7 +91,11 @@ def judge(criterion: Path, since: float) -> int:
             point = mean["point_estimate"]
             lower = mean["confidence_interval"]["lower_bound"]
             upper = mean["confidence_interval"]["upper_bound"]
-        except (OSError, KeyError, TypeError, json.JSONDecodeError):
+            if not all(type(v) in (float, int) and math.isfinite(v)
+                       for v in (point, lower, upper)) or lower > upper:
+                missing.append(name)
+                continue
+        except (OSError, KeyError, TypeError, OverflowError, json.JSONDecodeError):
             missing.append(name)
             continue
 
@@ -114,7 +109,7 @@ def judge(criterion: Path, since: float) -> int:
 
     if missing:
         print(
-            f"✗ No comparison against baseline `{BASELINE}` for: "
+            f"✗ Missing or invalid comparison against baseline `{BASELINE}` for: "
             + ", ".join(missing)
             + "\n  Record one with `just bench-baseline` on a known-good commit.",
             file=sys.stderr,
@@ -140,9 +135,8 @@ def judge(criterion: Path, since: float) -> int:
                 file=sys.stderr,
             )
         print(
-            "\nThese are krafka-vs-krafka numbers from a fake broker: not quotable,\n"
-            "but a change this size is real. Investigate, or re-baseline\n"
-            "deliberately with `just bench-baseline` if the cost is intended.",
+            "\nInspect host load and reproduce with the same build settings.\n"
+            "Use `just client-cost noise` on Unix to estimate run-to-run variation.",
             file=sys.stderr,
         )
         return 1
@@ -177,6 +171,7 @@ def self_test() -> int:
     hour = 3600
     cases = [
         # (description, [(case, change, bench_age, change_age)], expected exit)
+        ("nonfinite estimates fail", [("a/x", math.nan, 0, 0)], 1),
         ("unchanged run passes", [("a/x", 0.01, 0, 0)], 0),
         ("2x regression fails", [("a/x", 1.0, 0, 0)], 1),
         ("stale regression of a case not in the run is ignored",
@@ -197,6 +192,9 @@ def self_test() -> int:
             sys.stdout = sys.stderr = devnull
             try:
                 got = judge(criterion, since)
+                expected_cases = {case for case, _, age, _ in plants if age == 0}
+                if fresh_cases(criterion, since) != expected_cases:
+                    got = -1
             finally:
                 sys.stdout, sys.stderr = out, err
                 devnull.close()
@@ -214,11 +212,25 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv == ["baseline"]:
-        run_benches("--save-baseline")
+        since = run_benches("--save-baseline")
+        saved = fresh_cases(criterion_dir(), since)
+        if not saved:
+            print("No cases saved", file=sys.stderr)
+            return 1
+        (criterion_dir() / "gate-cases.json").write_text(json.dumps(sorted(saved)))
         print(f"✓ Saved baseline `{BASELINE}` for {', '.join(BENCHES)}")
         return 0
     if argv == ["check"]:
+        inventory = criterion_dir() / "gate-cases.json"
+        if not inventory.is_file():
+            print("Missing case list. Run just bench-baseline first.", file=sys.stderr)
+            return 1
+        expected = set(json.loads(inventory.read_text()))
         since = run_benches("--baseline")
+        diff = expected ^ fresh_cases(criterion_dir(), since)
+        if diff:
+            print(f"Benchmark cases changed: {sorted(diff)}", file=sys.stderr)
+            return 1
         return judge(criterion_dir(), since)
     print(__doc__.split("Run:", 1)[1].rstrip(), file=sys.stderr)
     return 2

@@ -31,7 +31,7 @@ alone, because most guide snippets are deliberate fragments that name helpers
 the reader supplies (`transform`, `sink`, `write_to_database`).
 
 Marked snippets are assembled into one generated example and built with
-`cargo build --all-features --example`, so they see exactly the API a user
+`cargo test --all-features --example`, so they see exactly the API a user
 sees. Each snippet becomes its own module, so two snippets may define the same
 type without colliding.
 
@@ -175,6 +175,15 @@ def wrap(index: int, source: str, line: int, body: str) -> str:
 
 
 def main() -> int:
+    # The registry adapter needs a separate dependency graph. Its runnable
+    # example is built by the same recipe. Keep the published code identical.
+    example = (ROOT / "examples/schemreg/src/main.rs").read_text()
+    cookbook = (ROOT / "site/content/docs/cookbook.md").read_text()
+    boundaries = [example.index(marker) for marker in ("struct AvroValue", "struct Orders<C>", "// One writer")]
+    if any(example[start:end].strip() not in cookbook for start, end in zip(boundaries, boundaries[1:])):
+        print("The cookbook Avro adapter differs from examples/schemreg/src/main.rs")
+        return 1
+
     snippets = collect()
     total = total_rust_blocks()
 
@@ -202,14 +211,19 @@ def main() -> int:
     GENERATED.write_text(generated)
 
     result = subprocess.run(
-        ["cargo", "build", "--all-features", "--example", "__docs_test"],
+        ["cargo", "test", "--all-features", "--example", "__docs_test"],
         cwd=ROOT,
         capture_output=True,
         text=True,
     )
 
     if result.returncode != 0:
-        print("Documentation snippets failed to compile\n")
+        print("Documentation snippet build or test failed\n")
+        print(result.stdout.rstrip())
+        for match in re.finditer(r"__docs_test.rs:(\d+):", result.stderr):
+            prefix = generated.splitlines()[:int(match[1])]
+            origin = next((line for line in reversed(prefix) if line.startswith(("// site/", "// README"))), "")
+            print(origin)
         print(result.stderr.rstrip())
         print(
             f"\nThe generated crate is at {GENERATED.relative_to(ROOT)}; each module\n"

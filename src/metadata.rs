@@ -66,7 +66,7 @@ pub enum MetadataRecoveryStrategy {
 /// Information about a broker.
 #[non_exhaustive]
 #[must_use]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerInfo {
     /// Broker ID.
     id: BrokerId,
@@ -1014,6 +1014,16 @@ impl ClusterMetadata {
         self.wake_writer();
     }
 
+    /// Keep leader and rack lookups on one snapshot for a routing decision.
+    pub(crate) fn with_routing<T>(
+        &self,
+        topic: &str,
+        f: impl FnOnce(Option<&TopicInfo>, &AHashMap<BrokerId, BrokerInfo>) -> T,
+    ) -> T {
+        let cache = self.inner.cache.load();
+        f(cache.topics.get(topic).map(Arc::as_ref), &cache.brokers)
+    }
+
     /// Get broker info by ID.
     pub fn broker(&self, broker_id: BrokerId) -> Option<BrokerInfo> {
         self.inner.cache.load().brokers.get(&broker_id).cloned()
@@ -1496,21 +1506,36 @@ impl Inner {
 
     /// Apply a metadata response unless a rebootstrap happened since the fetch
     /// started (`reset_epoch` changed). Returns whether it was applied.
-    fn apply(&self, response: MetadataResponse, full_refresh: bool, reset_epoch: u64) -> bool {
-        let ttl = self.topic_cache_ttl;
-        self.write(|current| {
-            if current.reset_epoch != reset_epoch {
-                debug!("discarding a metadata response fetched before a rebootstrap");
-                return None;
-            }
-            let next = current.merge(response, full_refresh, ttl);
-            debug!(
-                brokers = next.brokers.len(),
-                topics = next.topics.len(),
-                "updated metadata"
-            );
-            Some(next)
-        })
+    fn apply(
+        &self,
+        response: MetadataResponse,
+        full_refresh: bool,
+        reset_epoch: u64,
+    ) -> Result<bool> {
+        let _serialized = self.write_lock.lock();
+        let current = self.cache.load_full();
+        if current.reset_epoch != reset_epoch {
+            debug!("discarding a metadata response fetched before a rebootstrap");
+            return Ok(false);
+        }
+        let next = current.merge(response, full_refresh, self.topic_cache_ttl);
+        // Never learn identities from a discarded generation. Reuse formatted
+        // addresses and avoid rebuilding the endpoint index on topic refresh.
+        if current.cluster_id != next.cluster_id || current.brokers != next.brokers {
+            self.pool.learn_brokers(
+                next.cluster_id.as_deref(),
+                next.brokers
+                    .iter()
+                    .map(|(&id, b)| (b.address().to_owned(), id)),
+            )?;
+        }
+        debug!(
+            brokers = next.brokers.len(),
+            topics = next.topics.len(),
+            "updated metadata"
+        );
+        self.cache.store(Arc::new(next));
+        Ok(true)
     }
 
     /// Time until the backoff permits the next fetch.
@@ -1616,7 +1641,7 @@ impl Inner {
             // Any successful response proves a broker is reachable.
             *self.metadata_attempt_start.lock() = None;
 
-            if self.apply(metadata, topics.is_none(), reset_epoch) {
+            if self.apply(metadata, topics.is_none(), reset_epoch)? {
                 return Ok(());
             }
         }
@@ -1865,7 +1890,7 @@ mod tests {
         /// Apply a response through the serialized write path.
         fn update_cache(&self, response: MetadataResponse, full_refresh: bool) {
             let epoch = self.inner.cache.load().reset_epoch;
-            assert!(self.inner.apply(response, full_refresh, epoch));
+            assert!(self.inner.apply(response, full_refresh, epoch).unwrap());
         }
     }
 
@@ -3879,7 +3904,7 @@ mod tests {
             true,
             epoch_at_fetch,
         );
-        assert!(!applied);
+        assert!(!applied.unwrap());
         assert!(meta.brokers().is_empty());
         assert!(meta.topic("t").is_none());
     }

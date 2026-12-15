@@ -1,11 +1,11 @@
 +++
 title = "krafka — a pure-Rust Apache Kafka client"
-description = "A pure-Rust async Apache Kafka client on Tokio, with producers, transactions, consumer groups, share groups and admin APIs."
+description = "Use Apache Kafka from Rust with Tokio. Produce records, manage consumer groups and run transactions without librdkafka. Includes an in-process test broker."
 template = "index.html"
 
 [extra]
-tagline = "An async Apache Kafka client in pure Rust."
-lede = "Produce, consume and manage Kafka topics on Tokio. Supports transactions, consumer groups and share groups."
+tagline = "Apache Kafka for Rust and Tokio"
+lede = "krafka is an async client for Kafka 3.9+. Produce and consume records, run transactions and test locally without librdkafka."
 
 [[extra.pillars]]
 title = "Build requirements"
@@ -29,7 +29,7 @@ a = "No. krafka implements the Kafka protocol in Rust. The default build needs R
 
 [[extra.faq]]
 q = "Which Kafka versions does krafka support?"
-a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2. Redpanda works too."
+a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2. See the broker matrix for tested Redpanda operations."
 
 [[extra.faq]]
 q = "Does krafka support exactly-once processing?"
@@ -41,7 +41,7 @@ a = "Yes. The `test-broker` feature adds an in-process fake Kafka cluster with f
 
 [[extra.highlights]]
 label = "Protocol"
-value = "Kafka 4.3"
+value = "Kafka 4.4"
 note = "checked against Kafka schemas"
 
 [[extra.highlights]]
@@ -68,6 +68,8 @@ cargo add tokio --features full
 ```
 
 ## Produce
+
+Create the `orders` topic on a local Kafka broker at `localhost:9092` first.
 
 ```rust,compile
 use krafka::{Kafka, Record};
@@ -107,6 +109,8 @@ async fn main() -> krafka::Result<()> {
 
 ## Guides
 
+- [Broker compatibility](@/docs/protocol.md#tested-broker-operations) lists tested Kafka and Redpanda operations by version and listener.
+- [Test without Kafka](@/docs/testing.md#run-the-round-trip) shows how to verify delivery and committed offsets in process.
 - [Authentication](@/docs/authentication.md) covers TLS, SASL and credential refresh. For managed clusters, see [Cloud platforms](@/docs/cloud.md).
 - [Metrics](@/docs/metrics.md) covers Prometheus output, tracing spans and broker telemetry.
 - [Testing](@/docs/testing.md) shows how to inject broker failures in process.

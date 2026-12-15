@@ -61,7 +61,7 @@
 //!   [`Metrics::prometheus_text`](metrics::Metrics::prometheus_text) renders
 //!   one for a scrape endpoint.
 //! - **Spans.** The clients emit spans through `tracing`, on OpenTelemetry
-//!   messaging semantic conventions [`OTEL_SEMCONV_VERSION`] (v1.44.0, whose
+//!   messaging semantic conventions [`OTEL_SEMCONV_VERSION`] (v1.45.0, whose
 //!   messaging conventions are still *Development*): a `send` span per
 //!   record from `send`/`enqueue` to its outcome (kind `producer`), a `poll`
 //!   span per `poll`/`recv` and a `commit` span per commit (kind `client`),
@@ -94,7 +94,7 @@
 //! | `oauth-oidc` | no | Built-in OIDC token provider for SASL/OAUTHBEARER: the `client_credentials` grant (KIP-768) and RFC 7523 client assertions (KIP-1258). Adds no cryptography dependency — assertions are supplied pre-signed. |
 //! | `native-tls-roots` | no | Load platform-native root certificates via `rustls-native-certs`. |
 //! | `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate. |
-//! | `unstable-protocol` | no | Enables protocol versions Kafka marks `latestVersionUnstable` — a released broker does not advertise them without `unstable.api.versions.enable=true`. Covers `ApiVersions` v5 (KIP-1242) and `InitProducerId` v6 (KIP-939). APIs under this feature may change without semver notice. |
+//! | `unstable-protocol` | no | Enables protocol versions Kafka marks `latestVersionUnstable` — a released broker does not advertise them without `unstable.api.versions.enable=true`. Covers `InitProducerId` v6 (KIP-939). APIs under this feature may change without semver notice. |
 //! | `test-broker` | no | In-process fake Kafka broker for testing your own code against a real client. Not for production builds; outside semver. |
 //!
 //! Always compiled in: gzip, Snappy and LZ4 compression, the KIP-932 share

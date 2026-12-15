@@ -1301,3 +1301,86 @@ async fn racks_topic_recreation_and_unhandled_overrides_are_visible_on_the_wire(
             .any(|v| v.api_key == ApiKey::ShareFetch && v.max_version == 2)
     );
 }
+
+#[tokio::test]
+async fn share_expiry_fences_the_old_holder_and_renew_restarts_the_clock() {
+    let (broker, topic) = share_broker().await;
+    let mut raw = Raw::connect(&broker, 0).await;
+    tokio::time::pause();
+    let get = share_fetch_as(&mut raw, "m1", 2, 0, topic, vec![], 6, 1, false).await;
+    assert_eq!(
+        get.responses[0].partitions[0].acquired_records[0].first_offset,
+        0
+    );
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let renew = share_fetch_as(&mut raw, "m1", 2, 1, topic, ack(1, 1, 4), 0, 1, true).await;
+    assert_eq!(
+        renew.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::None
+    );
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let get = share_fetch_as(&mut raw, "m2", 2, 0, topic, vec![], 6, 1, false).await;
+    let ranges = &get.responses[0].partitions[0].acquired_records;
+    assert_eq!(
+        ranges
+            .iter()
+            .map(|r| (r.first_offset, r.last_offset, r.delivery_count))
+            .collect::<Vec<_>>(),
+        [(0, 0, 2), (2, 5, 2)]
+    );
+    let old = share_fetch_as(&mut raw, "m1", 2, 2, topic, ack(0, 0, 1), 0, 1, false).await;
+    assert_eq!(
+        old.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::InvalidRecordState
+    );
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let expired = share_fetch_as(&mut raw, "m1", 2, 3, topic, ack(1, 1, 1), 0, 1, false).await;
+    assert_eq!(
+        expired.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::InvalidRecordState
+    );
+    let ok = share_fetch_as(&mut raw, "m2", 2, 1, topic, ack(0, 0, 1), 0, 1, false).await;
+    assert_eq!(
+        ok.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::None
+    );
+}
+
+#[tokio::test]
+async fn share_rejects_unordered_or_overlapping_ranges_atomically() {
+    let (broker, topic) = share_broker().await;
+    let mut raw = Raw::connect(&broker, 0).await;
+    share_fetch_as(&mut raw, "m1", 2, 0, topic, vec![], 6, 1, false).await;
+    for (epoch, second) in [(1, 0), (2, 1)] {
+        let mut acks = ack(1, 2, 1);
+        acks.extend(ack(second, second, 1));
+        let bad = share_fetch_as(&mut raw, "m1", 2, epoch, topic, acks, 0, 1, false).await;
+        assert_eq!(
+            bad.responses[0].partitions[0].acknowledge_error_code,
+            ErrorCode::InvalidRequest
+        );
+    }
+    // A compact repeated acknowledgement must be checked against actual
+    // acquisitions, regardless of the advertised end offset.
+    let unheld = share_fetch_as(
+        &mut raw,
+        "m1",
+        2,
+        3,
+        topic,
+        ack(0, i64::MAX, 1),
+        0,
+        1,
+        false,
+    )
+    .await;
+    assert_eq!(
+        unheld.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::InvalidRecordState
+    );
+    let good = share_fetch_as(&mut raw, "m1", 2, 4, topic, ack(0, 5, 1), 0, 1, false).await;
+    assert_eq!(
+        good.responses[0].partitions[0].acknowledge_error_code,
+        ErrorCode::None
+    );
+}

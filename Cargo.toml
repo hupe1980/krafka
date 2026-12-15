@@ -1,6 +1,6 @@
 [package]
 name = "krafka"
-version = "0.33.1"
+version = "0.34.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
@@ -84,9 +84,9 @@ arc-swap = "1.9.0"
 # SOCKS5 proxy support
 tokio-socks = "0.5"
 
-# JSON serialisation for the OIDC token provider (optional)
-serde = { version = "1.0.220", features = ["derive"], optional = true }
-serde_json = { version = "1.0.157", optional = true }
+# AWS_MSK_IAM response validation and the optional OIDC provider
+serde = { version = "1.0.220", features = ["derive"] }
+serde_json = "1.0.157"
 
 [features]
 default = ["ring"]
@@ -101,7 +101,7 @@ aws-msk = ["dep:aws-config", "dep:aws-credential-types"]
 # variant (KIP-1258). Without it, supply tokens through
 # `AuthConfig::sasl_oauthbearer_provider`. Adds no cryptography dependency:
 # assertions are pre-signed JWTs from a file or a callback.
-oauth-oidc = ["dep:serde", "dep:serde_json", "tokio/fs"]
+oauth-oidc = ["tokio/fs"]
 # Platform-native root certificates: `TlsConfig::with_native_roots()`.
 native-tls-roots = ["dep:rustls-native-certs"]
 # Passphrase-encrypted client private keys (`ssl.key.password`):
@@ -109,8 +109,7 @@ native-tls-roots = ["dep:rustls-native-certs"]
 # Decrypts PEM `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2: PBKDF2-HMAC-SHA-2 or
 # scrypt; AES-CBC). Adds the RustCrypto `pkcs8` stack.
 tls-encrypted-keys = ["dep:pkcs8"]
-# Protocol versions Kafka marks `latestVersionUnstable`: ApiVersions v5
-# (KIP-1242) and InitProducerId v6 (KIP-939). A broker advertises them only
+# Protocol versions Kafka marks `latestVersionUnstable`: InitProducerId v6 (KIP-939). A broker advertises them only
 # with `unstable.api.versions.enable=true`; outside semver.
 unstable-protocol = []
 # In-process fake Kafka broker in `krafka::testing` (outside semver): a TCP
@@ -178,6 +177,18 @@ required-features = ["test-broker"]
 [[bench]]
 name = "send_cpu"
 harness = false
+required-features = ["test-broker"]
+
+[[example]]
+name = "client_cost"
+required-features = ["test-broker"]
+
+[[example]]
+name = "producer_page"
+required-features = ["test-broker"]
+
+[[example]]
+name = "recovery"
 required-features = ["test-broker"]
 
 [[example]]

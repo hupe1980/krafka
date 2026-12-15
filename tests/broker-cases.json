@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "expectations": {
+    "apache/kafka-native:3.9.0": {
+      "share": "unsupported"
+    },
+    "apache/kafka:3.9.0": {
+      "share": "unsupported"
+    },
+    "apache/kafka:4.0.0": {
+      "share": "unsupported"
+    },
+    "apache/kafka:4.1.0": {
+      "share": "unsupported"
+    },
+    "apache/kafka:4.2.0": {
+      "share": "supported"
+    },
+    "apache/kafka:4.3.0": {
+      "share": "supported"
+    },
+    "apache/kafka:4.4.0": {
+      "share": "supported"
+    },
+    "redpandadata/redpanda:v26.2.4": {
+      "share": "unsupported"
+    }
+  }
+}

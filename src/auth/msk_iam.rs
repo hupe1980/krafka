@@ -1,7 +1,6 @@
 //! AWS Signature Version 4 signing for the `AWS_MSK_IAM` SASL mechanism.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -188,44 +187,41 @@ impl MskIamAuthenticator {
         let signature =
             self.calculate_signature(&date_stamp, &self.region, SERVICE_NAME, &string_to_sign);
 
-        // Build the authentication payload.
-        // All user-controlled string fields (host, access_key_id, region via
-        // credential_scope, session_token) are JSON-escaped per RFC 8259 §7 to
-        // prevent injection if a custom credential provider ever returns
-        // characters with JSON significance (`"`, `\`, control chars).
-        // Fixed fields (user-agent, action, algorithm) are compile-time
-        // constants; hex/ASCII fields (signature, amz_date, signed_headers)
-        // come from SigV4 internals and contain no JSON metacharacters.
-        let host_esc = json_escape_string(&self.host);
-        let akid_esc = json_escape_string(&self.access_key_id);
-        let scope_esc = json_escape_string(&credential_scope);
-
-        let mut payload = format!(
-            r#"{{"version":"2020_10_22","host":"{}","user-agent":"{}","action":"{}","x-amz-algorithm":"{}","x-amz-credential":"{}/{}","x-amz-date":"{}","x-amz-expires":"{}","x-amz-signedheaders":"{}","x-amz-signature":"{}""#,
-            host_esc,
-            USER_AGENT,
-            ACTION,
-            ALGORITHM,
-            akid_esc,
-            scope_esc,
-            amz_date,
-            EXPIRES_SECONDS,
-            SIGNED_HEADERS,
-            signature
-        );
-
-        // Add session token if present
-        if let Some(token) = &self.session_token {
-            let token_esc = json_escape_string(token);
-            // write! to String is infallible.
-            let Ok(()) = write!(payload, r#","x-amz-security-token":"{}""#, token_esc) else {
-                unreachable!("write! to String never fails");
-            };
+        // Serialize borrowed fields directly into the SASL frame. A session
+        // token can be large and must be omitted for long-lived credentials.
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct Payload<'a> {
+            version: &'a str,
+            host: &'a str,
+            user_agent: &'a str,
+            action: &'a str,
+            x_amz_algorithm: &'a str,
+            x_amz_credential: &'a str,
+            x_amz_date: &'a str,
+            x_amz_expires: &'a str,
+            x_amz_signedheaders: &'a str,
+            x_amz_signature: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            x_amz_security_token: Option<&'a str>,
         }
-
-        payload.push('}');
-
-        payload.into_bytes()
+        let payload = Payload {
+            version: "2020_10_22",
+            host: &self.host,
+            user_agent: USER_AGENT,
+            action: ACTION,
+            x_amz_algorithm: ALGORITHM,
+            x_amz_credential: &format!("{}/{}", self.access_key_id, credential_scope),
+            x_amz_date: &amz_date,
+            x_amz_expires: EXPIRES_SECONDS,
+            x_amz_signedheaders: SIGNED_HEADERS,
+            x_amz_signature: &signature,
+            x_amz_security_token: self.session_token.as_deref(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            unreachable!("serializing string fields to a Vec is infallible")
+        };
+        bytes
     }
 
     /// Build the canonical request for signing.
@@ -392,34 +388,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// JSON-escape a string per RFC 8259 §7.
-///
-/// Escapes `"`, `\`, and ASCII control characters (U+0000–U+001F).
-/// The result is safe for interpolation inside a JSON string literal
-/// (between the enclosing double-quote characters).
-fn json_escape_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x09' => out.push_str("\\t"),
-            '\x0A' => out.push_str("\\n"),
-            '\x0C' => out.push_str("\\f"),
-            '\x0D' => out.push_str("\\r"),
-            c if u32::from(c) < 0x20 => {
-                // write! to String is infallible; fmt::Error is never returned.
-                let Ok(()) = write!(out, "\\u{:04X}", u32::from(c)) else {
-                    unreachable!("write! to String never fails");
-                };
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// URL-encode a string per RFC 3986.
 fn url_encode(s: &str) -> String {
     let mut encoded = String::with_capacity(s.len() * 3);
@@ -507,6 +475,21 @@ mod tests {
         assert!(payload_str.contains("\"x-amz-security-token\":"));
     }
 
+    // Independent botocore 1.45.0 SigV4QueryAuth, GET /?Action=kafka-cluster%3AConnect,
+    // service kafka-cluster, 900 s, 20231114T221320Z. Token includes reserved bytes.
+    #[test]
+    fn temporary_credentials_match_aws_sigv4() {
+        let creds = test_credentials().with_session_token("session-1+/=");
+        let auth =
+            MskIamAuthenticator::new(&creds, "broker.kafka.us-east-1.amazonaws.com:9098").unwrap();
+        let bytes = auth.create_auth_payload_at(UNIX_EPOCH + Duration::from_secs(1700000000));
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            payload["x-amz-signature"],
+            "3bab651624b6ef523318cdc149213b40af0bfc2d02fc9e714725fa414770f225"
+        );
+    }
+
     #[test]
     fn test_deterministic_signature_at_same_time() {
         let creds = test_credentials();
@@ -539,27 +522,6 @@ mod tests {
             url_encode("kafka-cluster:Connect"),
             "kafka-cluster%3AConnect"
         );
-    }
-
-    #[test]
-    fn test_json_escape_string() {
-        // Baseline — safe characters pass through unchanged
-        assert_eq!(json_escape_string("hello"), "hello");
-        assert_eq!(json_escape_string("us-east-1"), "us-east-1");
-
-        // RFC 8259 §7 mandatory escapes
-        assert_eq!(json_escape_string("say \"hi\""), r#"say \"hi\""#);
-        assert_eq!(json_escape_string(r"back\slash"), r"back\\slash");
-        assert_eq!(json_escape_string("\x08here"), r"\bhere");
-        assert_eq!(json_escape_string("tab\there"), r"tab\there");
-        assert_eq!(json_escape_string("new\nline"), r"new\nline");
-        assert_eq!(json_escape_string("\x0Cpage"), r"\fpage");
-        assert_eq!(json_escape_string("cr\rhere"), r"cr\rhere");
-
-        // Other control characters use \uXXXX
-        assert_eq!(json_escape_string("\x00"), r"\u0000"); // null
-        assert_eq!(json_escape_string("\x0B"), r"\u000B"); // vertical tab — no RFC 8259 named escape
-        assert_eq!(json_escape_string("\x01\x1f"), r"\u0001\u001F");
     }
 
     /// The `AWS_MSK_IAM` 2020_10_22 scheme is a **presigned-URL** signature:

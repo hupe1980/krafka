@@ -52,7 +52,7 @@ id = "KIP-368"
 title = "Allow SASL connections to periodically re-authenticate"
 status = "partial"
 evidence = ["symbol:krafka::auth::AuthConfig"]
-reason = "The broker-reported session lifetime is honoured by replacing a pooled connection before it expires; in-band re-authentication of a live connection is not implemented."
+reason = "The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented."
 
 [[kip]]
 id = "KIP-373"
@@ -180,7 +180,7 @@ evidence = ["symbol:krafka::producer::ProducerBuilder::idempotent"]
 id = "KIP-699"
 title = "Update FindCoordinator to resolve multiple coordinators at a time"
 status = "implemented"
-evidence = ["api:FindCoordinator@4"]
+evidence = ["api:FindCoordinator@4", "test:admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3"]
 
 [[kip]]
 id = "KIP-714"
@@ -404,8 +404,8 @@ evidence = ["api:DescribeShareGroupOffsets@1", "symbol:krafka::admin::ShareParti
 id = "KIP-1242"
 title = "Detection and handling of misrouted connections"
 status = "partial"
-evidence = ["api:ApiVersions@5", "feature:unstable-protocol"]
-reason = "ApiVersions v5 is encoded behind unstable-protocol, but the ClusterId and NodeId fields are never populated and REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap."
+evidence = ["api:ApiVersions@5"]
+reason = "New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap."
 
 [[kip]]
 id = "KIP-1258"
@@ -436,7 +436,7 @@ reason = "No mature pure-Rust GSSAPI implementation exists, and linking system K
 id = "schema-registry"
 title = "Schema registry client"
 status = "out-of-scope"
-reason = "A schema registry is a separate service with its own protocol; krafka provides the serdes::Serializer and Deserializer hooks instead."
+reason = "Use a registry client with the Serializer and TypedDeserializer hooks."
 
 [[scope]]
 id = "runtime-agnostic"

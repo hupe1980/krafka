@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut};
 
 use super::{VersionedDecode, VersionedEncode, non_nullable_string};
-use crate::error::{ErrorCode, Result};
+use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::primitives::{Decode, Encode, KafkaString, TaggedFields, TryEncode};
 use crate::protocol::{
     array_len_i32, check_compact_array_len, check_decode_array_len, decode_capacity,
@@ -36,6 +36,8 @@ pub struct TxnOffsetCommitRequest {
 pub struct TxnOffsetCommitTopic {
     /// Topic name.
     pub name: String,
+    /// Topic UUID in v6 and later.
+    pub topic_id: Option<[u8; 16]>,
     /// Partitions with offsets.
     pub partitions: Vec<TxnOffsetCommitPartition>,
 }
@@ -98,6 +100,7 @@ impl TxnOffsetCommitRequest {
         } else {
             self.topics.push(TxnOffsetCommitTopic {
                 name: topic_name,
+                topic_id: None,
                 partitions: vec![partition_data],
             });
         }
@@ -145,6 +148,21 @@ impl TxnOffsetCommitRequest {
 
     /// Encode as version 3–5 (flexible, adds generation_id, member_id, group_instance_id).
     pub fn encode_v3(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.encode_flexible(buf, false)
+    }
+
+    fn encode_flexible(&self, buf: &mut impl BufMut, ids: bool) -> Result<()> {
+        if ids
+            && self
+                .topics
+                .iter()
+                .any(|t| t.topic_id.is_none_or(|id| id == [0; 16]))
+        {
+            return Err(KrafkaError::protocol_kind(
+                ProtocolErrorKind::InvalidValue,
+                "TxnOffsetCommit v6 requires nonzero topic IDs",
+            ));
+        }
         KafkaString(Some(self.transactional_id.clone())).try_encode_compact(buf)?;
         KafkaString(Some(self.group_id.clone())).try_encode_compact(buf)?;
         self.producer_id.encode(buf);
@@ -154,7 +172,11 @@ impl TxnOffsetCommitRequest {
         KafkaString(self.group_instance_id.clone()).try_encode_compact(buf)?;
         encode_compact_array_len(self.topics.len(), buf)?;
         for topic in &self.topics {
-            KafkaString(Some(topic.name.clone())).try_encode_compact(buf)?;
+            if ids {
+                buf.put_slice(&topic.topic_id.unwrap_or_default());
+            } else {
+                KafkaString(Some(topic.name.clone())).try_encode_compact(buf)?;
+            }
             encode_compact_array_len(topic.partitions.len(), buf)?;
             for partition in &topic.partitions {
                 partition.partition.encode(buf);
@@ -184,6 +206,8 @@ pub struct TxnOffsetCommitResponse {
 pub struct TxnOffsetCommitTopicResult {
     /// Topic name.
     pub name: String,
+    /// Topic UUID in v6 and later.
+    pub topic_id: Option<[u8; 16]>,
     /// Partition results.
     pub partitions: Vec<TxnOffsetCommitPartitionResult>,
 }
@@ -219,7 +243,11 @@ impl TxnOffsetCommitResponse {
                 });
             }
 
-            topics.push(TxnOffsetCommitTopicResult { name, partitions });
+            topics.push(TxnOffsetCommitTopicResult {
+                name,
+                topic_id: None,
+                partitions,
+            });
         }
 
         Ok(Self {
@@ -230,13 +258,32 @@ impl TxnOffsetCommitResponse {
 
     /// Decode from version 3–5 (flexible: compact strings, varint arrays, tagged fields).
     pub fn decode_v3(buf: &mut impl Buf) -> Result<Self> {
+        Self::decode_flexible(buf, false)
+    }
+
+    fn decode_flexible(buf: &mut impl Buf, ids: bool) -> Result<Self> {
         let throttle_time_ms = i32::decode(buf)?;
         let topic_count =
             check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
         let mut topics = Vec::with_capacity(decode_capacity(topic_count, buf.remaining()));
 
         for _ in 0..topic_count {
-            let name = non_nullable_string("topic name", KafkaString::decode_compact(buf)?.0)?;
+            let (name, topic_id) = if ids {
+                if buf.remaining() < 16 {
+                    return Err(KrafkaError::protocol_kind(
+                        ProtocolErrorKind::TruncatedFrame,
+                        "missing TxnOffsetCommit topic UUID",
+                    ));
+                }
+                let mut id = [0; 16];
+                buf.copy_to_slice(&mut id);
+                (String::new(), Some(id))
+            } else {
+                (
+                    non_nullable_string("topic name", KafkaString::decode_compact(buf)?.0)?,
+                    None,
+                )
+            };
             let partition_count =
                 check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
             let mut partitions =
@@ -253,7 +300,11 @@ impl TxnOffsetCommitResponse {
             }
 
             let _ = TaggedFields::decode(buf)?;
-            topics.push(TxnOffsetCommitTopicResult { name, partitions });
+            topics.push(TxnOffsetCommitTopicResult {
+                name,
+                topic_id,
+                partitions,
+            });
         }
 
         let _ = TaggedFields::decode(buf)?;
@@ -277,6 +328,7 @@ impl VersionedEncode for TxnOffsetCommitRequest {
             0..=1 => self.encode_v0(buf)?,
             2 => self.encode_v2(buf)?,
             3..=5 => self.encode_v3(buf)?,
+            6 => self.encode_flexible(buf, true)?,
             _ => return unsupported_encode!("TxnOffsetCommitRequest", version),
         }
         Ok(())
@@ -288,6 +340,7 @@ impl VersionedDecode for TxnOffsetCommitResponse {
         match version {
             0..=2 => Self::decode_v0(buf),
             3..=5 => Self::decode_v3(buf),
+            6 => Self::decode_flexible(buf, true),
             _ => unsupported_decode!("TxnOffsetCommitResponse", version),
         }
     }

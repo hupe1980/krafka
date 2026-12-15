@@ -85,6 +85,8 @@ impl PollTracker {
 /// Flags the heartbeat task raises for the poll path, and whether it runs.
 #[derive(Debug, Default)]
 pub(crate) struct HeartbeatController {
+    /// Wake suspended decoders without consuming the next poll's group flags.
+    pub(super) changed: tokio::sync::Notify,
     /// Whether a heartbeat task is running.
     running: AtomicBool,
     /// The coordinator asked for a rebalance.
@@ -107,8 +109,14 @@ impl HeartbeatController {
         self.running.store(false, Ordering::Release);
     }
 
+    pub(super) fn rebalance_pending(&self) -> bool {
+        self.rebalance_needed.load(Ordering::Acquire)
+            || self.member_invalidated.load(Ordering::Acquire)
+    }
+
     pub(crate) fn signal_rebalance(&self) {
         self.rebalance_needed.store(true, Ordering::Release);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn take_rebalance_needed(&self) -> bool {
@@ -119,6 +127,7 @@ impl HeartbeatController {
     pub(crate) fn signal_member_invalidated(&self) {
         self.member_invalidated.store(true, Ordering::Release);
         self.rebalance_needed.store(true, Ordering::Release);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn take_member_invalidated(&self) -> bool {

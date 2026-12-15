@@ -13,9 +13,64 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.34.0] — 2026-12-15
+
+### Added
+
+- Typed consumers support synchronous and asynchronous decoding, including
+  schema lookups. Records retain headers, metadata and tombstones.
+- Kafka 4.4 support includes ApiVersions v5, transactional offset commits by
+  topic ID, group deletion diagnostics, Streams topology descriptions and
+  controller unregistration. Older brokers negotiate compatible versions.
+- MSK IAM supports rotating AWS SDK credentials, including EKS Pod Identity.
+- Metrics report active work and busy time across producer and consumer
+  operations. New error helpers distinguish unsupported versions,
+  authentication failures and authorization denials.
+- Runnable examples cover Avro framing with schemreg, partial page admission
+  and recovery after lost acknowledgements.
+
+### Fixed
+
+- A consumer that loses ownership during typed decoding stops before
+  advancing the partition. Transactional replies must cover every requested
+  partition exactly once.
+- Zstd decoding checks declared frame sizes and optional checksums, including
+  concatenated frames. Oversized output still fails at the batch limit.
+- Keyless producers avoid unavailable leaders. Admin clients batch coordinator
+  discovery for up to 256 keys and correlate replies by key.
+- The test broker enforces share lock expiry and renewal, validates
+  acknowledgement ranges and can expire SASL sessions.
+
+### Breaking
+
+- Kafka errors 134–136 have named variants. The Rust discriminant of
+  `ErrorCode::Unknown` moved from 134 to 137. Use `to_i16()` and `from_i16()`
+  to persist wire values.
+
+- Kafka spans follow OpenTelemetry messaging v1.45.0. Update dashboards from
+  `messaging.system` to `messaging.system.name`, `messaging.kafka.offset` to
+  `kafka.offset` and `messaging.kafka.message.tombstone` to `kafka.message.tombstone`.
+
+- With `aws-msk`, environment-based MSK configuration now resolves the SDK
+  chain at connection time. For static keys only, call
+  `AwsMskIamCredentials::from_env()` explicitly. MSK success replies must
+  include a supported version and request ID.
+
+- Initial metadata discovery shares one `request_timeout` across bootstrap
+  servers, including connection attempts and the first metadata response.
+
+- `KrafkaError::RecordDeserialization` replaces `message: String` with
+  `source: Box<KrafkaError>`. Pass the original error to
+  `record_deserialization`. Check `is_retriable()` before skipping a record,
+  as it now follows the decoder error.
+
 ## [0.33.1] — 2026-12-08
 
 ### Fixed
+
+- Bound credential fetches by the connection deadline, renew pooled sessions
+  using the earlier OAuth or broker deadline, and suppress reflected SASL
+  and OIDC failure details.
 
 - A KIP-848 member keeps its member id and epoch when its group coordinator
   moves to another broker, as on a rolling restart, instead of failing `poll()`
@@ -1861,7 +1916,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.33.1...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/hupe1980/krafka/compare/v0.33.1...v0.34.0
 [0.33.1]: https://github.com/hupe1980/krafka/compare/v0.33.0...v0.33.1
 [0.33.0]: https://github.com/hupe1980/krafka/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/hupe1980/krafka/compare/v0.32.0...v0.32.1

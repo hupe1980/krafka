@@ -558,6 +558,7 @@ impl GroupCoordinator {
 
                         if poll_tracker.is_expired() {
                             if poll_tracker.mark_exceeded() {
+                                heartbeat.changed.notify_waiters();
                                 warn!(
                                     "Application has not called poll() for {:?}, exceeding \
                                      max_poll_interval ({:?}); leaving group '{}' so its \
@@ -596,6 +597,7 @@ impl GroupCoordinator {
                                         group_id
                                     );
                                     coordinator.spawn_rejoin(false);
+                                    heartbeat.changed.notify_waiters();
                                 } else {
                                     heartbeat.signal_rebalance();
                                 }

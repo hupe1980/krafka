@@ -7,9 +7,9 @@
 
 {%- set is_home = current_url is defined and current_url == get_url(path='@/_index.md') -%}
 {%- if is_home -%}
-  {%- set page_title = "krafka — a pure-Rust Apache Kafka client" -%}
+  {%- set page_title = "krafka — Apache Kafka client for Rust and Tokio" -%}
 {%- elif page is defined and page.title -%}
-  {%- set page_title = page.title ~ " · krafka" -%}
+  {%- set page_title = page.title ~ " · krafka Rust Kafka client" -%}
 {%- elif section is defined and section.title -%}
   {%- set page_title = section.title ~ " · krafka" -%}
 {%- else -%}
@@ -37,7 +37,7 @@
 <meta property="og:image" content="{{ og_image | safe }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="krafka — a pure-Rust Apache Kafka client">
+<meta property="og:image:alt" content="krafka — Apache Kafka client for Rust and Tokio">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ page_title }}">
@@ -65,8 +65,8 @@
   "runtimePlatform": "Rust",
   "license": ["https://opensource.org/licenses/MIT", "https://opensource.org/licenses/Apache-2.0"],
   "softwareVersion": {{ config.extra.version | json_encode | safe }},
-  "applicationCategory": "DeveloperApplication",
-  "keywords": "apache kafka, rust, kafka client, async, tokio, librdkafka alternative, kafka protocol, KIP-848, KIP-932, exactly-once, share groups"
+  "downloadUrl": "https://crates.io/crates/krafka",
+  "isAccessibleForFree": true
 }
 </script>
 {%- if page is defined and page.title %}

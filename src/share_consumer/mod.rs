@@ -203,6 +203,9 @@ impl ShareConsumer {
             self.0.metrics_source.client_id(),
         );
         if !span.is_disabled() {
+            if let Some(id) = self.0.metrics_source.cluster_id() {
+                span.record("kafka.cluster.id", id);
+            }
             let member = self.0.member.lock();
             crate::tracing_ext::record_destination(
                 &span,
@@ -214,6 +217,7 @@ impl ShareConsumer {
     }
 
     async fn poll_records(&self, timeout: Duration) -> Result<Vec<ConsumerRecord>> {
+        let _polling = self.0.metrics.polling.enter();
         let _timer = self.0.metrics.poll_latency.start();
         self.0.metrics.polls.inc();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -244,6 +248,7 @@ impl ShareConsumer {
     /// returns nothing and accepts nothing.
     pub async fn recv(&self) -> Result<Option<ConsumerRecord>> {
         let span = self.span(crate::tracing_ext::poll_span, "poll");
+        let _polling = self.0.metrics.polling.enter();
         let result = match self.next_records(None, 1).instrument(span.clone()).await {
             Ok(records) => Ok(records.and_then(|mut r| r.pop())),
             Err(KrafkaError::Closed { .. }) => Ok(None),

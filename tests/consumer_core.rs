@@ -396,14 +396,16 @@ async fn seek_on_an_unowned_partition_is_rejected_and_not_stored() {
 // ── US6: the listener contract (F3, F9) ─────────────────────────────────
 
 struct SlowRevoke {
-    finished: Arc<AtomicBool>,
+    consumer: Arc<std::sync::OnceLock<Weak<Consumer>>>,
 }
 
 impl ConsumerRebalanceListener for SlowRevoke {
     async fn on_partitions_assigned(&self, _p: &[TopicPartition]) {}
     async fn on_partitions_revoked(&self, _p: &[TopicPartition]) {
         tokio::time::sleep(Duration::from_secs(6)).await;
-        self.finished.store(true, Ordering::SeqCst);
+        let consumer = self.consumer.get().unwrap().upgrade().unwrap();
+        assert_eq!(consumer.position("events", 0).await, Some(1));
+        consumer.commit().await.unwrap();
     }
 }
 
@@ -411,7 +413,8 @@ impl ConsumerRebalanceListener for SlowRevoke {
 async fn a_slow_revocation_callback_runs_to_completion() {
     let broker = FakeBroker::start().await.unwrap();
     broker.create_topic("events", 1);
-    let finished = Arc::new(AtomicBool::new(false));
+    produce(&broker, "events", 1).await;
+    let handle = Arc::new(std::sync::OnceLock::new());
     let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
         .request_timeout(T)
         .connect_timeout(T)
@@ -420,22 +423,30 @@ async fn a_slow_revocation_callback_runs_to_completion() {
         .unwrap()
         .consumer("g-f3")
         .auto_offset_reset(AutoOffsetReset::Earliest)
+        .enable_auto_commit(false)
         .rebalance_listener(SlowRevoke {
-            finished: finished.clone(),
+            consumer: handle.clone(),
         })
         .build()
         .await
         .unwrap();
+    let consumer = Arc::new(consumer);
+    assert!(handle.set(Arc::downgrade(&consumer)).is_ok());
     consumer.subscribe(&["events"]).await.unwrap();
-    wait_assigned(&consumer).await;
+    let record = tokio::time::timeout(T, consumer.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.offset, 0);
 
     let t0 = Instant::now();
-    consumer.unsubscribe().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), consumer.unsubscribe())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(t0.elapsed() >= Duration::from_secs(6));
-    assert!(
-        finished.load(Ordering::SeqCst),
-        "the callback was not cut off"
-    );
+    assert_eq!(broker.request_count(ApiKey::OffsetCommit), 1);
     let _ = consumer.close().await;
 }
 
@@ -764,7 +775,7 @@ async fn a_permanently_fenced_partition_backs_off() {
     broker.create_topic("healthy", 1);
     broker.set_leader("fenced", 0, 0);
     broker.set_leader("healthy", 0, 1);
-    produce(&broker, "healthy", 200).await;
+    produce(&broker, "healthy", 1_000).await;
 
     let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
         .request_timeout(T)
@@ -822,8 +833,17 @@ async fn a_permanently_fenced_partition_backs_off() {
         broker.request_count(ApiKey::Metadata) > metadata_before,
         "metadata is refreshed"
     );
-    assert_eq!(healthy, 200, "the healthy partition is delivered in full");
-    let _ = consumer.close().await;
+    assert_eq!(healthy, 1_000, "the healthy partition is delivered in full");
+    assert!(broker.request_count(ApiKey::ListOffsets) <= 20);
+    broker.clear_hooks();
+    produce(&broker, "fenced", 1).await;
+    let recovered = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((&*recovered.topic, recovered.offset), ("fenced", 0));
+    consumer.close().await.unwrap();
 }
 
 // ── A join round the coordinator holds past request_timeout ─────────────
@@ -955,4 +975,128 @@ async fn a_held_sync_has_the_join_budget() {
 #[tokio::test]
 async fn a_commit_during_a_held_join_is_refused() {
     a_held_round_completes(Held::Join, true, "g-held-commit").await;
+}
+
+/// A heartbeat can revoke ownership while a registry lookup is suspended.
+/// The application should not need to resolve the lookup to let the group progress.
+#[tokio::test]
+async fn fencing_interrupts_typed_delivery_before_any_commit() {
+    struct BlockOnce(Arc<tokio::sync::Notify>, AtomicBool);
+    impl krafka::serdes::TypedDeserializer for BlockOnce {
+        type Output = bytes::Bytes;
+        async fn deserialize(
+            &self,
+            _: &str,
+            _: &krafka::Headers,
+            bytes: bytes::Bytes,
+            _: bool,
+        ) -> krafka::Result<bytes::Bytes> {
+            if !self.1.swap(true, Ordering::AcqRel) {
+                self.0.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(bytes)
+        }
+    }
+
+    for (protocol, api, code) in [
+        (
+            GroupProtocol::Classic,
+            ApiKey::Heartbeat,
+            ErrorCode::UnknownMemberId,
+        ),
+        (
+            GroupProtocol::Consumer,
+            ApiKey::ConsumerGroupHeartbeat,
+            ErrorCode::StaleMemberEpoch,
+        ),
+    ] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.create_topic("events", 2);
+        let events = Events::default();
+        let consumer = broker
+            .kafka()
+            .connect()
+            .await
+            .unwrap()
+            .consumer("suspended")
+            .group_protocol(protocol)
+            .auto_offset_reset(AutoOffsetReset::Earliest)
+            .enable_auto_commit(false)
+            .heartbeat_interval(Duration::from_millis(100))
+            .rebalance_listener(events.clone())
+            .build()
+            .await
+            .unwrap();
+        consumer.subscribe(["events"]).await.unwrap();
+        wait_assigned(&consumer).await;
+        produce(&broker, "events", 1).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let typed = consumer.typed(Ok, BlockOnce(entered.clone(), AtomicBool::new(false)));
+        {
+            let poll = typed.poll(Duration::from_secs(5));
+            tokio::pin!(poll);
+            tokio::select! {
+                ()=entered.notified()=>{},
+                result=&mut poll=>panic!("poll returned before entering the decoder: {result:?}"),
+                ()=tokio::time::sleep(T)=>panic!("decoder did not start"),
+            }
+            broker.on_once(api, move |_| Control::Error(code));
+            let batch = tokio::time::timeout(Duration::from_secs(4), poll)
+                .await
+                .expect("heartbeat fencing must interrupt the lookup")
+                .unwrap();
+            assert!(batch.is_empty());
+        }
+        assert_eq!(broker.request_count(ApiKey::OffsetCommit), 0);
+        let replay = tokio::time::timeout(Duration::from_secs(8), typed.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.offset, 0);
+        assert_eq!(events.count("lost"), 1);
+        typed.consumer().close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_fetch_is_distinct_from_paused_and_unassigned() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    let kafka = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap();
+    let consumer = kafka.consumer_without_group().build().await.unwrap();
+    assert_eq!(consumer.metrics().consumer.assigned_partitions, 0);
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.pause("events", &[0]).await;
+    let paused = consumer.metrics().consumer;
+    assert_eq!(
+        (paused.assigned_partitions, paused.paused_partitions),
+        (1, 1)
+    );
+    assert_eq!(paused.polling.active, 0);
+    consumer.resume("events", &[0]).await;
+    consumer.seek("events", 0, 0).await.unwrap();
+    broker.on_once(ApiKey::Fetch, |_| Control::Delay(T));
+    let mut poll = Box::pin(consumer.poll(T));
+    tokio::select! {
+        result=&mut poll => panic!("unexpected early result {result:?}"),
+        seen=broker.wait_for_requests(ApiKey::Fetch,1,T) => assert!(seen),
+    }
+    let busy = kafka.metrics().consumer;
+    assert_eq!(
+        (
+            busy.polling.active,
+            busy.fetching.active,
+            busy.decoding.active
+        ),
+        (1, 1, 0)
+    );
+    drop(poll);
+    assert_eq!(consumer.metrics().consumer.fetching, Default::default());
+    assert_eq!(consumer.metrics().consumer.polling, Default::default());
+    consumer.close().await.unwrap();
 }

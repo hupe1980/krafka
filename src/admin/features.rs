@@ -136,3 +136,43 @@ impl AdminClient {
         .await
     }
 }
+
+admin_options! {
+    /// Options for [`AdminClient::unregister_controller`].
+    UnregisterControllerOptions {}
+}
+
+impl AdminClient {
+    /// Remove one inactive controller registration (Kafka 4.4+).
+    ///
+    /// This changes cluster state. Pass a known controller ID, never a broker
+    /// chosen by discovery. After a lost reply inspect the quorum before retrying.
+    pub async fn unregister_controller(
+        &self,
+        controller_id: i32,
+        options: UnregisterControllerOptions,
+    ) -> Result<()> {
+        use crate::protocol::{UnregisterControllerRequest, UnregisterControllerResponse};
+        if controller_id < 0 {
+            return Err(KrafkaError::config("controller ID must be nonnegative"));
+        }
+        self.call("UnregisterController", Mode::Write, options.timeout)?
+            .single(Target::AnyBroker, |conn| async move {
+                let version = negotiate(
+                    &conn,
+                    ApiKey::UnregisterController,
+                    versions::UNREGISTER_CONTROLLER_MIN,
+                    versions::UNREGISTER_CONTROLLER_MAX,
+                )?;
+                let response: UnregisterControllerResponse = exchange(
+                    &conn,
+                    ApiKey::UnregisterController,
+                    version,
+                    &UnregisterControllerRequest { controller_id },
+                )
+                .await?;
+                answer(response.error_code, response.error_message)
+            })
+            .await
+    }
+}

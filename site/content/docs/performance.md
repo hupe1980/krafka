@@ -15,15 +15,46 @@ slug_id = "performance"
 | `cargo bench --bench send_cpu --features test-broker` | Process CPU time per enqueued record, including the in-process broker, with and without an INFO log subscriber |
 | `just bench-baseline` | Saves a baseline for `bench-check`; run it on a known-good commit |
 | `just bench-check` | Compares `benches/send_path.rs` and `benches/consume_path.rs` against the baseline; fails when a measurement regresses by more than 10 % with a confidence interval excluding zero. It never overwrites the baseline |
+| `just client-cost` | Scheduled sends, consumer replay and a delayed broker control on Unix |
+| `just client-cost matrix` | 100 B and 16 KiB records, 1 and 32 partitions, balanced and skewed traffic |
+| `just client-cost noise` | Ten adjacent pairs using the same executable to estimate local variability |
 
-Run `bench-check` after touching the send path, the accumulator, the codecs or
-the consume path.
+Run `bench-check` after changing the producer, codecs or consumer. Save a
+fresh baseline on the reference revision when upgrading the gate. Missing
+cases, malformed estimates and stale comparisons fail the check. Criterion
+includes the in-process broker, whose work and scheduling can vary across runs.
 
-The fake broker keeps its log in memory and handles one request at a time, so
-its cost dominates every measurement. Two runs of it compare (the constant
-cancels); one run gives no absolute figure and cannot rank two settings — all
-codecs measure the same against it. Throughput numbers need a real cluster with
-published hardware and configuration. This documentation publishes none.
+### Reading a client cost report
+
+Run the command from a checkout with Cargo, Python 3 and `just`. It builds a
+release executable and prints the path to a new JSONL file under the Cargo
+target directory. Each line identifies the binary by SHA-256, records the
+revision and dirty flag, and includes the settings and raw sample columns.
+Keep the file with the exact source changes used for the build.
+
+Each run starts two loopback fake brokers in one process and a single-threaded
+client in another. The client warms up with 64 records, then offers 500 at
+5,000 records/s with up to 64 outstanding. The skewed 32-partition case
+routes 90% to partition zero. The last two runs offer 20,000 records/s with
+and without a 20 ms delay on one broker. A failed tail control makes the
+suite inconclusive. Inspect the raw samples before repeating it.
+
+- **Queue** runs from the scheduled arrival until the client starts enqueueing.
+  It includes timer resolution, scheduler delays and time waiting for a slot.
+- **Enqueue** measures admission to the producer. **Latency** runs from the
+  original schedule through observed acknowledgement, including both waits.
+  Percentiles use nearest ranks. Achieved rate includes the final drain.
+- **Client CPU** includes the workload driver and instrumentation. Heap counts
+  measure allocator calls and requested live bytes. A signed delta can fall
+  below zero when warmup buffers are released. These figures exclude broker
+  CPU and do not measure resident memory.
+
+The balanced single-partition runs replay the same log through raw poll and
+recv, identity and copying transforms, typed decoding, and a simulated 20 ms
+lookup. Cancellation restores buffered bytes. The seek case then rewinds
+before replay. Every pass checks offsets and payloads. Treat a failed run as
+invalid and check for background load before interpreting small differences.
+For deployment capacity, repeat on representative hardware with real brokers.
 
 ## Coordination Traffic Has Its Own Connection
 

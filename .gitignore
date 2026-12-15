@@ -34,6 +34,7 @@ concepts/
 # its reader does not have.
 /specs/
 /.specify/
+/.agents/skills/speckit-*/
 
 # Third-party specifications — Apache Kafka message schemas and protocol guide,
 # KIP wiki pages, IETF RFCs, AWS and OpenTelemetry documents — live at
@@ -65,3 +66,6 @@ fuzz/coverage/
 
 # Python bytecode from the xtask check scripts.
 __pycache__/
+
+# Local reports for upstream maintainers.
+/FEEDBACK_*.md

@@ -44,7 +44,7 @@ impl RecordData {
 pub(crate) struct Release {
     memory: Arc<Semaphore>,
     barrier: Arc<InFlightBarrier>,
-    metrics: Arc<ProducerRecorder>,
+    pub(super) metrics: Arc<ProducerRecorder>,
 }
 
 impl Release {
@@ -230,7 +230,7 @@ impl Waiter {
     ) {
         match &result {
             Ok(metadata) if metadata.offset >= 0 => {
-                self.span.record("messaging.kafka.offset", metadata.offset);
+                self.span.record("kafka.offset", metadata.offset);
             }
             Ok(_) => {}
             Err(error) => crate::tracing_ext::record_error(&self.span, error),

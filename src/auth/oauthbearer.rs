@@ -45,7 +45,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -90,6 +90,7 @@ struct OAuthTokenStoreInner {
     /// the cached token stale queue behind this lock; the first winner fetches
     /// while the rest get the result on unlock.
     refreshing: Mutex<()>,
+    changed: Notify,
     /// Connection metrics to report token fetches into, once a pool has bound
     /// itself. See [`OAuthBearerTokenProviderHandle::bind_metrics`].
     metrics: OnceLock<Arc<ConnectionRecorder>>,
@@ -123,7 +124,7 @@ impl OAuthTokenStoreInner {
                     metrics.record_oauth_token_fetch_failure();
                 }
                 warn!(
-                    error = %e,
+                    retriable = e.is_retriable(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "OAUTHBEARER token fetch failed; broker connections needing a fresh \
                      token will fail until the provider recovers"
@@ -179,8 +180,7 @@ impl CachedToken {
 /// All clones of a handle share the same internal [`Arc`], so they all read
 /// from and write to the same token cache. A background proactive-refresh
 /// task (started by [`Self::start_refresh_task`]) wakes before the token
-/// expires and pre-warms the cache, ensuring that broker reconnects never
-/// need to wait for a provider call.
+/// expires to reduce the chance of waiting for a provider on reconnect.
 ///
 /// # Token lifecycle
 ///
@@ -201,6 +201,7 @@ impl OAuthBearerTokenProviderHandle {
             provider: Arc::new(provider),
             cached: RwLock::new(None),
             refreshing: Mutex::new(()),
+            changed: Notify::new(),
             metrics: OnceLock::new(),
         }))
     }
@@ -262,6 +263,7 @@ impl OAuthBearerTokenProviderHandle {
         // Fetch a fresh token and update the cache.
         let token = self.0.fetch().await?;
         *self.0.cached.write().await = Some(CachedToken::new(token.clone()));
+        self.0.changed.notify_waiters();
         Ok(token)
     }
 
@@ -276,59 +278,62 @@ impl OAuthBearerTokenProviderHandle {
 
     /// Start a background task that proactively refreshes the token before expiry.
     ///
-    /// The task wakes when the cached token enters the 30-second expiry skew
-    /// window and calls the provider to pre-warm the cache. This ensures that
-    /// broker connections and reconnects always find a ready token without
-    /// blocking on a provider call.
-    ///
-    /// When no token has been fetched yet, or the cached token has no
-    /// `lifetime_ms`, the task re-fetches every
-    /// the unknown-expiry maximum age — the same cadence on which
-    /// [`Self::provide_token`] considers such an entry stale.
-    ///
-    /// Returns the [`JoinHandle`] so the caller can abort the task on shutdown.
-    /// Must be called from within a Tokio runtime.
-    pub(crate) fn start_refresh_task(&self) -> JoinHandle<()> {
+    /// Recompute the timer whenever a connection installs a new token. Wait
+    /// for the first successful login instead of polling an empty cache.
+    pub(crate) fn start_refresh_task(&self, budget: Duration) -> JoinHandle<()> {
         let inner = self.0.clone();
         tokio::spawn(async move {
             loop {
-                // Compute how long to sleep before the next refresh window.
-                let sleep_duration = {
-                    let guard = inner.cached.read().await;
-                    match guard.as_ref().and_then(|e| e.token.lifetime_ms()) {
-                        Some(lifetime_ms) => {
-                            // Wake at `lifetime_ms - OAUTHBEARER_EXPIRY_SKEW_MARGIN_MS`.
-                            let wake_at_ms =
-                                lifetime_ms.saturating_sub(OAUTHBEARER_EXPIRY_SKEW_MARGIN_MS);
-                            let now_ms = current_epoch_ms().unwrap_or(i64::MAX);
-                            let remaining_ms = wake_at_ms.saturating_sub(now_ms).max(0);
-                            Duration::from_millis(remaining_ms as u64)
-                        }
-                        None => {
-                            // No token yet, or the cached token declares no
-                            // expiry. Re-fetch on the same cadence that makes
-                            // an unknown-expiry entry stale, so the cache can
-                            // never serve a token older than that.
-                            OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE
-                        }
-                    }
+                let changed = inner.changed.notified();
+                let cached = inner.cached.read().await;
+                let Some(entry) = cached.as_ref() else {
+                    drop(cached);
+                    changed.await;
+                    continue;
                 };
-
-                if !sleep_duration.is_zero() {
-                    tokio::time::sleep(sleep_duration).await;
-                }
-
-                // Proactively refresh under the coalescing lock. `fetch`
-                // records the outcome and logs a failure at WARN.
-                let _coalesce = inner.refreshing.lock().await;
-                match inner.fetch().await {
-                    Ok(token) => {
-                        *inner.cached.write().await = Some(CachedToken::new(token));
+                let fetched = entry.fetched_at;
+                let delay = match entry.token.lifetime_ms() {
+                    Some(expiry) => {
+                        let remaining =
+                            expiry.saturating_sub(current_epoch_ms().unwrap_or(i64::MAX));
+                        // Never spin on a successful response whose entire
+                        // lifetime is shorter than the normal skew margin.
+                        let ms = remaining
+                            .saturating_sub(OAUTHBEARER_EXPIRY_SKEW_MARGIN_MS)
+                            .max(0);
+                        Duration::from_millis(ms as u64)
+                            .max(Duration::from_secs(1).saturating_sub(fetched.elapsed()))
                     }
-                    Err(_) => {
-                        // Back off briefly before restarting the sleep loop
-                        // so a transient provider failure doesn't busy-spin.
-                        drop(_coalesce);
+                    None => OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE.saturating_sub(fetched.elapsed()),
+                };
+                drop(cached);
+                tokio::select! {
+                    ()=changed=>continue,
+                    ()=tokio::time::sleep(delay)=>{}
+                }
+                let guard = inner.refreshing.lock().await;
+                if inner
+                    .cached
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_none_or(|t| t.fetched_at != fetched)
+                {
+                    continue;
+                }
+                match tokio::time::timeout(budget, inner.fetch()).await {
+                    Ok(Ok(token)) => {
+                        *inner.cached.write().await = Some(CachedToken::new(token));
+                        inner.changed.notify_waiters();
+                    }
+                    result => {
+                        drop(guard);
+                        if result.is_err() {
+                            if let Some(metrics) = inner.metrics.get() {
+                                metrics.record_oauth_token_fetch_failure();
+                            }
+                            warn!("OAUTHBEARER background token refresh timed out");
+                        }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 }
@@ -550,11 +555,8 @@ impl OAuthBearerToken {
             return Ok(());
         }
 
-        // Server sent an error — parse the JSON error response
-        let error_msg = String::from_utf8_lossy(challenge);
-        Err(KrafkaError::auth(format!(
-            "OAUTHBEARER authentication failed: {error_msg}"
-        )))
+        // A broker can reflect the bearer token in its error body.
+        Err(KrafkaError::auth("OAUTHBEARER authentication failed"))
     }
 }
 
@@ -562,7 +564,7 @@ impl fmt::Debug for OAuthBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthBearerToken")
             .field("token_value", &"[REDACTED]")
-            .field("extensions", &self.extensions)
+            .field("extensions", &self.extensions.len())
             .field("lifetime_ms", &self.lifetime_ms)
             .finish()
     }
@@ -629,7 +631,7 @@ mod tests {
         let result = token.process_server_response(error_json);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("invalid_token"));
+        assert!(!err.contains("invalid_token"));
     }
 
     #[test]
@@ -907,8 +909,7 @@ mod tests {
 
     // ── Token-fetch observability ───────────────────────────────────────────
     //
-    // An OAUTHBEARER provider is called per connection. These pin the
-    // counters to the two paths that fetch.
+    // Pin the counters to actual provider calls, excluding cache hits.
 
     #[tokio::test]
     async fn a_successful_fetch_is_counted_with_its_expiry() {
@@ -1010,6 +1011,37 @@ mod tests {
         let handle =
             OAuthBearerTokenProviderHandle::new(|| async { Ok(OAuthBearerToken::new("jwt")) });
         assert!(handle.provide_token().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_lived_refresh_is_paced_and_a_hung_call_releases_the_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let handle = OAuthBearerTokenProviderHandle::new(move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 1 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(OAuthBearerToken::new("jwt").with_lifetime_ms(current_epoch_ms()? + 15_000))
+            }
+        });
+        let metrics = Arc::new(ConnectionRecorder::default());
+        handle.bind_metrics(metrics.clone());
+        let task = handle.start_refresh_task(Duration::from_millis(100));
+        tokio::task::yield_now().await;
+        handle.provide_token().await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(metrics.oauth_token_fetch_failures.get(), 1);
+        tokio::time::timeout(Duration::from_secs(1), handle.provide_token())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        task.abort();
     }
 
     #[tokio::test]
