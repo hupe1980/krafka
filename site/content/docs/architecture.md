@@ -13,7 +13,7 @@ slug_id = "architecture"
 - No C library to install and no system dependency: TLS is rustls, every
   codec decodes in Rust
 - The default build compiles C only inside `ring`, rustls' crypto backend;
-  the `rustls-aws-lc-rs` and `aws-msk` features compile more
+  the `zstd` (encoding), `rustls-aws-lc-rs` and `aws-msk` features compile more
 - `just no-c` checks the dependency graph
 
 ### 2. Tokio
@@ -77,6 +77,7 @@ krafka/src/
 │   └── retry.rs       # The retry backoff (capped at 1 s)
 ├── consumer/          # Consumer
 │   ├── mod.rs         # Consumer API
+│   ├── typed.rs       # TypedConsumer and guarded async decoding
 │   ├── builder.rs     # ConsumerBuilder
 │   ├── fetcher/       # Fetch planning, per-broker Fetch requests, decoding
 │   ├── fetch_session.rs # KIP-227 fetch sessions
@@ -139,7 +140,7 @@ feature.
 | Gzip | `flate2` | Best ratio, slowest |
 | Snappy | `snap`, snappy-java stream format (as the Java client writes it); raw snappy also decodes | Good balance |
 | LZ4 | `lz4_flex` | Fastest |
-| Zstd | `zrip` (decode; encode with the `zstd` feature) | High ratio, fast decode |
+| Zstd | `zrip` (decode), `zstd` (encode, feature) | High ratio, fast decode |
 
 ## Network Layer
 

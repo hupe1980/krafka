@@ -1,5 +1,4 @@
-//! Typed serialization for the producer, pluggable byte transforms for the
-//! consumer.
+//! Typed serialization, deserialization and byte transforms.
 //!
 //! A [`Serializer<T>`] turns an application value into the bytes of a
 //! record's key or value. [`TypedProducer`](crate::producer::TypedProducer)
@@ -7,8 +6,9 @@
 //! producer, so the interceptors see the encoded record. A serializer may write
 //! headers too, which is where a schema registry puts a schema id.
 //!
-//! A [`Deserializer`] runs on every record the consumer delivers, after the
-//! interceptors and immediately before `poll()` returns. Attach it with
+//! A [`Deserializer`] runs on every record the consumer delivers, before the
+//! consumer interceptor. A [`TypedDeserializer`] converts these bytes to domain
+//! values inside [`Consumer::typed`](crate::consumer::Consumer::typed). Attach it with
 //! `key_deserializer` / `value_deserializer` on the consumer builder.
 //!
 //! # What krafka deliberately does not ship
@@ -34,6 +34,40 @@ use bytes::Bytes;
 
 use crate::Headers;
 use crate::error::{KrafkaError, Result};
+
+/// Converts a present field into an owned value before advancing its offset.
+///
+/// Implement with `async fn deserialize` for header-aware or asynchronous work.
+/// For synchronous conversions, pass a closure taking [`Bytes`] and returning
+/// [`Result<T>`](crate::Result) directly. Pass `Ok` to keep bytes unchanged.
+///
+/// Calls run sequentially, key before value. A cancelled or failed delivery
+/// can repeat a call. Bound external lookups and make them safe to repeat.
+pub trait TypedDeserializer: Send + Sync {
+    /// The field type returned to the application.
+    type Output: Send;
+
+    /// Decode one non-null field. The headers retain wire order and duplicates.
+    fn deserialize(
+        &self,
+        topic: &str,
+        headers: &Headers,
+        payload: Bytes,
+        is_key: bool,
+    ) -> impl Future<Output = Result<Self::Output>> + Send;
+}
+
+impl<F, T> TypedDeserializer for F
+where
+    F: Fn(Bytes) -> Result<T> + Send + Sync,
+    T: Send,
+{
+    type Output = T;
+
+    async fn deserialize(&self, _: &str, _: &Headers, payload: Bytes, _: bool) -> Result<T> {
+        self(payload)
+    }
+}
 
 /// Encodes an application value as the bytes of a record key or value.
 ///

@@ -457,7 +457,7 @@ impl Inner {
                         record.partition,
                         record.offset,
                         if is_key { "key" } else { "value" },
-                        e.to_string(),
+                        e,
                     )
                 })
         };

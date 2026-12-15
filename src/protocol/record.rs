@@ -32,8 +32,8 @@ pub enum Compression {
     Lz4 = 3,
     /// Zstd compression.
     ///
-    /// Decoding is always available. Encoding requires the `zstd` Cargo
-    /// feature. Both use the pure-Rust zrip codec.
+    /// Decoding is pure Rust and always available. Encoding requires the
+    /// `zstd` Cargo feature, which pulls in `zstd-sys` and needs a C toolchain.
     Zstd = 4,
 }
 
@@ -106,13 +106,17 @@ impl Compression {
     /// Inclusive range of levels this codec accepts, or `None` when it takes
     /// no level.
     ///
-    /// `Gzip` is zlib's 0–9. `Zstd` takes libzstd's range, which the Java
-    /// client accepts; the encoder maps it onto the -7..=4 that zrip
-    /// implements.
+    /// `Gzip` is zlib's 0–9. `Zstd`'s range comes from the linked libzstd
+    /// rather than a hard-coded constant, because it has widened over time:
+    /// negative "fast" levels were added in 1.3.4 and the floor has moved
+    /// since.
     #[must_use]
     pub fn level_range(&self) -> Option<std::ops::RangeInclusive<i32>> {
         match self {
             Self::Gzip => Some(0..=9),
+            #[cfg(feature = "zstd")]
+            Self::Zstd => Some(zstd::compression_level_range()),
+            #[cfg(not(feature = "zstd"))]
             Self::Zstd => Some(-131_072..=22),
             _ => None,
         }
@@ -173,14 +177,8 @@ impl Compression {
             }
             #[cfg(feature = "zstd")]
             Self::Zstd => {
-                // 3 is libzstd's default and the Java client's, and libzstd's
-                // level 0 means that default. zrip implements -7..=4, so
-                // denser levels clamp to 4 and faster ones to -7.
-                let level = match level.unwrap_or(3) {
-                    0 => 3,
-                    l => l.clamp(-7, 4),
-                };
-                let compressed = zrip::compress(payload, level)
+                // 3 is libzstd's default and the Java client's.
+                let compressed = zstd::encode_all(payload, level.unwrap_or(3))
                     .map_err(|e| KrafkaError::compression(e.to_string()))?;
                 Ok(Bytes::from(compressed))
             }
@@ -1163,9 +1161,12 @@ fn decompress_records(
     Ok(Bytes::from(result))
 }
 
-/// Decompress zstd. A batch may hold several concatenated frames; all are
-/// decoded (skippable frames ignored), bounded by `max` in total.
+/// Decompress zstd with the pure-Rust decoder. A batch may hold several
+/// concatenated frames; all are decoded, bounded by `max` in total.
 fn decompress_zstd(data: &[u8], max: usize) -> Result<Vec<u8>> {
+    if data.is_empty() {
+        return Err(KrafkaError::compression("zstd: missing frame"));
+    }
     zrip::decompress_with_limit(data, max).map_err(|e| match e {
         zrip::DecompressError::OutputTooSmall => KrafkaError::compression(format!(
             "zstd decompressed size exceeds maximum {max} bytes (possible compression bomb)"
@@ -1180,7 +1181,7 @@ fn read_limited(decoder: impl std::io::Read, capacity_hint: usize, max: usize) -
     use std::io::Read;
     let mut out = Vec::with_capacity(capacity_hint.min(max));
     decoder
-        .take(max as u64 + 1)
+        .take((max as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| KrafkaError::compression(e.to_string()))?;
     Ok(out)
@@ -1477,8 +1478,8 @@ mod tests {
         let payload = compressible_payload();
 
         let fast = Compression::Zstd
-            .compress_with_level(&payload, Some(-7))
-            .expect("level -7 must encode");
+            .compress_with_level(&payload, Some(1))
+            .expect("level 1 must encode");
         let dense = Compression::Zstd
             .compress_with_level(&payload, Some(19))
             .expect("level 19 must encode");
@@ -1490,11 +1491,10 @@ mod tests {
         // in output size — on this fixture level 3 is *larger* than level 1,
         // because they use different match-finding strategies rather than the
         // same one turned up. Asserting a monotonic ladder would encode a
-        // property zstd does not promise. zrip clamps 19 to 4, which is also
-        // larger than 1 here, so the fast end is -7.
+        // property zstd does not promise.
         assert!(
             dense.len() < fast.len(),
-            "level 19 must compress better than level -7, got {} vs {}",
+            "level 19 must compress better than level 1, got {} vs {}",
             dense.len(),
             fast.len()
         );
@@ -1551,7 +1551,7 @@ mod tests {
                 .expect("batch must encode")
         };
 
-        let fast = encode_at(Some(-7));
+        let fast = encode_at(Some(1));
         let dense = encode_at(Some(19));
         assert!(
             dense.len() < fast.len(),
@@ -1830,34 +1830,22 @@ mod tests {
 
     #[test]
     #[cfg(feature = "zstd")]
-    fn test_zstd_decompression_uses_streaming_limit() {
-        // Verify that zstd uses a streaming decoder with size limit
-        // by compressing normal data and ensuring it round-trips correctly
-        let batch = RecordBatchBuilder::new()
-            .compression(Compression::Zstd)
-            .add_record(Some("key"), Some("value"))
-            .build();
-
-        let encoded = batch.encode().unwrap();
-        let decoded = RecordBatch::decode(&mut encoded.clone()).unwrap();
-        assert_eq!(decoded.records.len(), 1);
-    }
-
-    /// zrip implements -7..=4: denser libzstd levels clamp to 4, faster ones
-    /// to -7, and 0 is libzstd's default, 3.
-    #[cfg(feature = "zstd")]
-    #[test]
-    fn zstd_levels_map_onto_zrip_range() {
-        let payload = compressible_payload();
-        let at = |level| {
-            Compression::Zstd
-                .compress_with_level(&payload, Some(level))
-                .expect("every level in level_range must encode")
-        };
-
-        assert_eq!(at(22), at(4));
-        assert_eq!(at(0), at(3));
-        assert_eq!(at(-131_072), at(-7));
+    fn zstd_preserves_libzstd_levels_and_batch_limits() {
+        let plain = plain_batch(100, 256);
+        let records = records_of(&plain);
+        for level in [-7, 0, 3, 5, 19, 22] {
+            let frame = Compression::Zstd
+                .compress_with_level(records, Some(level))
+                .unwrap();
+            assert_eq!(frame, zstd::encode_all(records, level).unwrap());
+            let mut batch = repack(&plain, Compression::Zstd, &frame);
+            assert!(matches!(
+                RecordBatch::decode_with_limit(&mut batch.clone(), records.len() - 1),
+                Err(KrafkaError::Compression { .. })
+            ));
+            let decoded = RecordBatch::decode_with_limit(&mut batch, records.len()).unwrap();
+            assert_eq!(decoded.records.len(), 100);
+        }
     }
 
     #[test]
@@ -2156,6 +2144,68 @@ mod tests {
         ));
     }
 
+    // Kafka 4.4.0 ZstdCompression.wrapForOutput (magic 2, level 3) and
+    // zstd-jni 1.5.7-17 ZstdOutputStream with setChecksum(true). Both inputs
+    // contain 300,000 bytes, byte i = i % 31, spanning multiple blocks.
+    const JVM_ZSTD: &[u8] = &[
+        40, 181, 47, 253, 0, 88, 68, 1, 0, 248, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 1, 0, 123, 255, 139, 92,
+        57, 1, 76, 0, 0, 8, 4, 1, 0, 252, 255, 57, 16, 2, 76, 0, 0, 8, 8, 1, 0, 220, 19, 29, 8, 1,
+        1, 0, 0,
+    ];
+    const CHECKED_ZSTD: &[u8] = &[
+        40, 181, 47, 253, 4, 88, 68, 1, 0, 248, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 1, 0, 123, 255, 139, 92,
+        57, 1, 76, 0, 0, 8, 4, 1, 0, 252, 255, 57, 16, 2, 77, 0, 0, 8, 8, 1, 0, 220, 19, 29, 8, 1,
+        215, 34, 157, 161,
+    ];
+
+    #[test]
+    fn zstd_jvm_frames_and_shared_limit() {
+        let expected: Vec<u8> = (0..300_000).map(|i| (i % 31) as u8).collect();
+        for frame in [JVM_ZSTD, CHECKED_ZSTD] {
+            assert_eq!(decompress_zstd(frame, expected.len()).unwrap(), expected);
+            assert!(decompress_zstd(&frame[..frame.len() - 1], expected.len()).is_err());
+        }
+        let frames = Bytes::from([JVM_ZSTD, CHECKED_ZSTD].concat());
+        assert_eq!(
+            decompress_records(Compression::Zstd, &frames, 600_000)
+                .unwrap()
+                .as_ref(),
+            expected.repeat(2)
+        );
+        assert!(decompress_records(Compression::Zstd, &frames, 599_999).is_err());
+    }
+
+    #[test]
+    fn zstd_rejects_bad_checksum_in_any_frame() {
+        let mut bad = CHECKED_ZSTD.to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        for data in [[&bad[..], JVM_ZSTD].concat(), [JVM_ZSTD, &bad[..]].concat()] {
+            assert!(matches!(
+                decompress_zstd(&data, 600_000),
+                Err(KrafkaError::Compression { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn zstd_checks_declared_size_and_empty_frame() {
+        // Single segment with an explicit one-byte size and a final raw block.
+        let mut raw = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 9, 0, 0, b'x'];
+        assert_eq!(decompress_zstd(&raw, 1).unwrap(), b"x");
+        for wrong in [0, 2] {
+            raw[5] = wrong;
+            assert!(decompress_zstd(&raw, 2).is_err());
+        }
+        assert!(
+            decompress_zstd(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0], 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(decompress_zstd(&[], 1).is_err());
+    }
+
     #[test]
     fn zstd_decodes_in_every_build() {
         let plain = plain_batch(50, 100);
@@ -2174,16 +2224,9 @@ mod tests {
 
     #[test]
     fn zstd_decode_is_bounded() {
-        let frame = zrip::compress(&vec![0u8; 1024 * 1024], 1).unwrap();
-        let err = decompress_records(Compression::Zstd, &Bytes::from(frame), 64 * 1024)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("exceeds maximum"), "{err}");
-
-        // The limit spans concatenated frames, each under it on its own.
-        let frame = zrip::compress(&[0u8; 48], 1).unwrap();
-        let two = [frame.as_slice(), &frame].concat();
-        let err = decompress_records(Compression::Zstd, &Bytes::from(two), 64)
+        let frame = Bytes::from_static(JVM_ZSTD);
+        assert!(decompress_zstd(&frame, 64 * 1024).is_err());
+        let err = decompress_records(Compression::Zstd, &frame, 64 * 1024)
             .unwrap_err()
             .to_string();
         assert!(err.contains("exceeds maximum"), "{err}");

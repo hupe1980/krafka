@@ -51,6 +51,7 @@ pub fn seeds(default: Range<u64>) -> Vec<u64> {
 pub struct Sim {
     pub broker: FakeBroker,
     pub history: History,
+    pub violations: Vec<Violation>,
     faults: Arc<Mutex<SmallRng>>,
 }
 
@@ -171,6 +172,7 @@ where
         let mut sim = Sim {
             broker,
             history: History::default(),
+            violations: Vec::new(),
             faults: Arc::new(Mutex::new(SmallRng::seed_from_u64(seed ^ FAULT_STREAM))),
         };
         let history = sim.history.clone();
@@ -183,7 +185,8 @@ where
             sim.broker.restart(node);
         }
         let topics: Vec<&str> = topics.iter().map(|(t, _)| t.as_str()).collect();
-        let violations = history.check(&sim.broker, &topics);
+        let mut violations = history.check(&sim.broker, &topics);
+        violations.append(&mut sim.violations);
         let trace = trace(&sim, &history, &topics);
         Run { trace, violations }
     })

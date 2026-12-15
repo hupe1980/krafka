@@ -19,6 +19,7 @@
 //!
 //! `krafka::testing` is unstable and outside semver.
 
+use krafka::consumer::AutoOffsetReset;
 use krafka::error::ErrorCode;
 use krafka::producer::Producer;
 use krafka::testing::{ApiKey, Control, FakeBroker};
@@ -35,6 +36,10 @@ async fn publish_order(producer: &Producer, order_id: &str) -> krafka::Result<i6
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), run()).await?
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let broker = FakeBroker::start().await?;
     broker.create_topic("orders", 1);
 
@@ -50,6 +55,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(offset, 0);
     assert_eq!(broker.request_count(ApiKey::Produce), 2);
     println!("NOT_LEADER_OR_FOLLOWER: retried, order 1001 at offset {offset}");
+
+    // A commit stores the next offset. Read the broker's state independently.
+    let consumer = kafka
+        .consumer("shipping")
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .enable_auto_commit(false)
+        .build()
+        .await?;
+    consumer.subscribe(["orders"]).await?;
+    let record = consumer
+        .recv()
+        .await?
+        .ok_or("consumer closed before delivery")?;
+    assert_eq!(record.offset, offset);
+    assert_eq!(record.value_str(), Some("order 1001 created"));
+    consumer.commit().await?;
+    assert_eq!(broker.committed_offset("shipping", "orders", 0), Some(1));
+    println!("received order 1001 created at offset {offset}, committed next offset 1");
+    consumer.close().await?;
 
     // Fault 2: the broker appends the batch, then drops the connection before
     // answering. The retry carries the same producer id and sequence, so the

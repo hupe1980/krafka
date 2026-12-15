@@ -24,7 +24,7 @@
 //! ```sh
 //! just integration-sasl                 # the supported floor
 //! just integration-sasl-matrix          # every version in the SASL set
-//! KAFKA_VERSION=4.3.1 just integration-sasl
+//! KAFKA_VERSION=4.4.0 just integration-sasl
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -150,6 +150,10 @@ impl SaslKafka {
                 "KAFKA_LISTENER_NAME_PLAINONLY_SASL_ENABLED_MECHANISMS",
                 "PLAIN",
             ),
+            (
+                "KAFKA_LISTENER_NAME_TLS_OAUTHBEARER_CONNECTIONS_MAX_REAUTH_MS",
+                "2000",
+            ),
             ("KAFKA_SSL_KEYSTORE_LOCATION", "/tmp/tls/broker.p12"),
             ("KAFKA_SSL_KEYSTORE_TYPE", "PKCS12"),
             ("KAFKA_SSL_KEYSTORE_PASSWORD", "krafka-test"),
@@ -159,6 +163,12 @@ impl SaslKafka {
             ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
             ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
             ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
+            ("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR", "1"),
+            (
+                "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR",
+                "1",
+            ),
+            ("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_NUM_PARTITIONS", "1"),
         ];
         Self {
             image,
@@ -570,7 +580,17 @@ async fn assert_accepted(bootstrap: &str, auth: AuthConfig) {
 
 fn assert_auth_error(result: Result<AdminClient, KrafkaError>, what: &str) -> String {
     match result {
-        Err(e @ KrafkaError::Auth { .. }) => format!("{e}"),
+        Err(e @ KrafkaError::Auth { .. }) => {
+            assert!(!e.is_retriable());
+            let text = format!("{e:?} {}", chain(&e));
+            for secret in ["wrong-password", PLAIN_USER.1, SCRAM_USER.1, "eyJhbGci"] {
+                assert!(
+                    !text.contains(secret),
+                    "credential reflected in authentication error"
+                );
+            }
+            format!("{e}")
+        }
         Err(other) => panic!("{what}: expected KrafkaError::Auth, got {other:?}"),
         Ok(_) => panic!("{what}: the broker accepted it"),
     }
@@ -748,11 +768,131 @@ async fn plaintext_client_on_the_tls_port_fails_within_its_timeout() {
         .await;
     let took = started.elapsed();
     assert!(
-        result.is_err(),
-        "a plaintext client was accepted on the TLS port"
+        matches!(
+            result,
+            Err(KrafkaError::Network(_)
+                | KrafkaError::Timeout { .. }
+                | KrafkaError::Protocol { .. })
+        ),
+        "plaintext on TLS must fail as transport, protocol or timeout"
     );
     assert!(
         took < timeout + Duration::from_secs(10),
         "connect() took {took:?}, beyond its {timeout:?} request timeout"
     );
+}
+
+/// Only this listener/mechanism has a two-second broker session. A token
+/// provider with a longer lifetime cannot cause the observed reconnects.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn sasl_rollover_preserves_group_and_delivery() {
+    use krafka::auth::OAuthBearerToken;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let broker = broker();
+    let topic = "authenticated-rollover";
+    let generation = Arc::new(AtomicUsize::new(0));
+    let calls = generation.clone();
+    let auth = AuthConfig::sasl_oauthbearer_provider(move || {
+        let id = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let expires = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 32_000;
+            Ok(
+                OAuthBearerToken::new(unsecured_jwt("rollover", 3600 + id as i64))
+                    .with_lifetime_ms(expires),
+            )
+        }
+    })
+    .with_tls(tls(&broker));
+    let client = krafka::Kafka::builder(&broker.sasl_ssl)
+        .security(auth)
+        .connect()
+        .await
+        .unwrap();
+    client
+        .admin()
+        .create_topics(
+            vec![NewTopic::new(topic, 1, 1).unwrap()],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let producer = client.producer().build().await.unwrap();
+    let consumer = client
+        .consumer("rollover-group")
+        .enable_auto_commit(false)
+        .heartbeat_interval(Duration::from_millis(250))
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe([topic]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut identity = None;
+        let mut offset = 0;
+        let mut initial = 0;
+        let mut started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            let sent = producer
+                .send(krafka::Record::new(topic, "event"))
+                .await
+                .unwrap();
+            let received = consumer.recv().await.unwrap().unwrap();
+            assert_eq!(sent.offset, offset);
+            assert_eq!(received.offset, offset);
+            consumer.commit().await.unwrap();
+            let current = consumer.group_metadata().await.unwrap();
+            if offset == 0 {
+                identity = Some(current.clone());
+                initial = consumer.metrics().connections.connections_created;
+                started = Instant::now();
+            }
+            assert_eq!(identity.as_ref(), Some(&current));
+            offset += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let metrics = consumer.metrics().connections;
+        assert!(offset >= 10);
+        assert!(
+            metrics.connections_created >= initial + 4,
+            "expected two renewals each for data and coordinator, initial={initial}, final={}",
+            metrics.connections_created
+        );
+        assert_eq!(metrics.coordination_fallbacks, 0);
+        assert!(generation.load(Ordering::SeqCst) >= 3);
+    })
+    .await
+    .expect("rollover stalled");
+    consumer.close().await.unwrap();
+    producer.close().await.unwrap();
+}
+
+#[path = "support/broker_contract.rs"]
+mod broker_contract;
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn broker_contract_sasl() {
+    let b = broker();
+    let image = std::env::var("KAFKA_IMAGE").unwrap_or_else(|_| "apache/kafka".into());
+    let tag = std::env::var("KAFKA_VERSION").unwrap_or_else(|_| "3.9.0".into());
+    for (transport, mode) in [
+        (Transport::SaslSsl, "sasl-ssl"),
+        (Transport::SaslPlaintext, "sasl-plaintext"),
+    ] {
+        let builder = krafka::Kafka::builder(address(&b, transport)).security(auth(
+            &b,
+            Mechanism::Plain,
+            transport,
+        ));
+        broker_contract::check(builder, &format!("{image}:{tag}"), mode).await;
+    }
 }

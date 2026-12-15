@@ -16,6 +16,8 @@ admin_options! {
     DescribeStreamsGroupsOptions {
         /// Ask for each group's authorized operations.
         include_authorized_operations: bool,
+        /// Fetch the full processor graph. Requires Kafka 4.4 or newer.
+        include_topology_description:bool,
     }
 }
 
@@ -50,6 +52,7 @@ impl AdminClient {
         groups.dedup();
         let call = self.call("DescribeStreamsGroups", Mode::Read, options.timeout)?;
         let include_ops = options.include_authorized_operations;
+        let graph = options.include_topology_description;
         Ok(call
             .fan_out(
                 groups,
@@ -58,11 +61,16 @@ impl AdminClient {
                     let version = negotiate(
                         &conn,
                         ApiKey::StreamsGroupDescribe,
-                        versions::STREAMS_GROUP_DESCRIBE_MIN,
+                        if graph {
+                            1
+                        } else {
+                            versions::STREAMS_GROUP_DESCRIBE_MIN
+                        },
                         versions::STREAMS_GROUP_DESCRIBE_MAX,
                     )?;
                     let mut request = StreamsGroupDescribeRequest::new(groups);
                     request.include_authorized_operations = include_ops;
+                    request.include_topology_description = graph;
                     let response: StreamsGroupDescribeResponse =
                         exchange(&conn, ApiKey::StreamsGroupDescribe, version, &request).await?;
                     Ok(response

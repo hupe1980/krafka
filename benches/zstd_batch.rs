@@ -5,16 +5,19 @@
 
 #![allow(missing_docs, clippy::panic)]
 
+use std::hint::black_box;
+
 use bytes::Bytes;
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use krafka::__private::protocol::{Compression, RecordBatch, RecordBatchBuilder};
 
 /// Uncompressed payload sizes (keys plus values) to benchmark.
-const SIZES: [(&str, usize); 3] = [
+const SIZES: [(&str, usize); 4] = [
     ("1KiB", 1 << 10),
     ("16KiB", 16 << 10),
     ("256KiB", 256 << 10),
+    ("2MiB", 2 << 20),
 ];
 
 fn ok<T, E: std::fmt::Display>(result: Result<T, E>) -> T {

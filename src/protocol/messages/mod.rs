@@ -207,6 +207,9 @@ pub use share::*;
 mod share_group_offsets;
 pub use share_group_offsets::*;
 
+mod unregister_controller;
+pub use unregister_controller::*;
+
 mod streams_group_describe;
 pub use streams_group_describe::*;
 

@@ -532,3 +532,202 @@ async fn a_dropped_enqueue_queues_nothing() {
     );
     p.close().await.unwrap();
 }
+
+#[path = "../examples/producer_page/page.rs"]
+mod page;
+
+mod page_tests {
+    use super::page::{LIMIT, Page};
+    use krafka::interceptor::{InterceptorResult, ProducerInterceptor, RecordContext};
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    use krafka::{Kafka, KrafkaError, Record};
+    use tokio::time::{Duration, Instant, timeout};
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[tokio::test]
+    async fn page_limits_and_order() {
+        let b = FakeBroker::start().await.unwrap();
+        b.create_topic("t", 1);
+        let k = Kafka::builder(b.bootstrap_servers())
+            .connect()
+            .await
+            .unwrap();
+        let p = k.producer().batch_size(1024).build().await.unwrap();
+        let mut offset = 0;
+        for n in [0, 1, LIMIT, LIMIT + 1] {
+            let mut page = Page::new(vec![Record::new("t", "v"); n]);
+            assert_eq!(page.admit(&p, deadline()).await.is_ok(), n <= LIMIT);
+            page.settle().await;
+            assert_eq!(page.unsent.len(), if n > LIMIT { n } else { 0 });
+            assert_eq!(page.outcomes.len() + page.unsent.len(), n);
+            for result in page.outcomes {
+                assert_eq!(result.unwrap().offset, offset);
+                offset += 1;
+            }
+        }
+        let mut page = Page::new(vec![
+            Record::new("t", "v"),
+            Record::new("", "bad"),
+            Record::new("t", "last"),
+        ]);
+        assert!(page.admit(&p, deadline()).await.is_err());
+        p.close().await.unwrap();
+        page.settle().await;
+        assert_eq!(page.outcomes.len(), 1);
+        assert_eq!(page.unsent.len(), 2);
+        assert_eq!(page.unsent[0].topic, "");
+        assert_eq!(b.all_records("t").unwrap().len(), LIMIT + 2);
+    }
+
+    #[derive(Debug)]
+    struct AdvisoryFailure;
+    impl ProducerInterceptor for AdvisoryFailure {
+        fn on_send(&self, r: &mut Record, _: &mut RecordContext) -> InterceptorResult {
+            if r.value.as_deref() == Some(b"bad") {
+                return Err("blocked".into());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn page_keeps_ambiguous_write_separate_from_unsent() {
+        let b = FakeBroker::start_cluster(2).await.unwrap();
+        b.create_topic("t", 2);
+        assert!(b.set_leader("t", 0, 0) && b.set_leader("t", 1, 1));
+        let k = Kafka::builder(b.bootstrap_servers())
+            .connect_timeout(Duration::from_secs(1))
+            .request_timeout(Duration::from_secs(1))
+            .connect()
+            .await
+            .unwrap();
+        let p = k
+            .producer()
+            .interceptor(AdvisoryFailure)
+            .delivery_timeout(Duration::from_millis(1500))
+            .build()
+            .await
+            .unwrap();
+        b.on(ApiKey::Produce, |info| {
+            if info.node_id == 0 {
+                Control::ApplyThen(Box::new(Control::Error(
+                    krafka::error::ErrorCode::NotEnoughReplicasAfterAppend,
+                )))
+            } else {
+                Control::Pass
+            }
+        });
+        let mut page = Page::new(vec![
+            Record::new("t", "first").partition(0),
+            Record::tombstone("t", "k").partition(1),
+            Record::new("t", "bad").partition(1),
+            Record::new("", "invalid"),
+            Record::new("t", "tail"),
+        ]);
+        assert!(page.admit(&p, deadline()).await.is_err());
+        assert_eq!(page.unsent.len(), 2);
+        assert_eq!(page.unsent[0].value.as_deref(), Some(&b"invalid"[..]));
+        assert!(
+            timeout(Duration::from_millis(10), page.settle())
+                .await
+                .is_err()
+        );
+        page.settle().await;
+        assert_eq!(page.outcomes.len(), 3);
+        // Returned interceptor errors are advisory. A failed validation stops admission.
+        assert_eq!(page.outcomes[2].as_ref().unwrap().offset, 1);
+        assert!(matches!(
+            page.outcomes[0],
+            Err(KrafkaError::DeliveryTimeout {
+                possibly_written: true,
+                ..
+            })
+        ));
+        assert_eq!(page.outcomes[1].as_ref().unwrap().partition, 1);
+        let log = b.all_records("t").unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().any(|r| r.partition == 1 && r.value.is_none()));
+        p.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn page_deadline_and_cancelled_admission_keep_the_suffix() {
+        let b = FakeBroker::start().await.unwrap();
+        b.create_topic("t", 1);
+        let k = Kafka::builder(b.bootstrap_servers())
+            .connect()
+            .await
+            .unwrap();
+        let record = Record::new("t", "x".repeat(900)).partition(0);
+        let size = record.estimated_size();
+        let p = k
+            .producer()
+            .buffer_memory(size)
+            .batch_size(size)
+            .build()
+            .await
+            .unwrap();
+        b.on(ApiKey::Produce, |_| {
+            Control::Delay(Duration::from_millis(300))
+        });
+        let mut page = Page::new(vec![record; 2]);
+        assert!(page.admit(&p, Instant::now()).await.is_err());
+        assert_eq!(page.unsent.len(), 2);
+        assert!(
+            timeout(Duration::from_millis(100), page.admit(&p, deadline()))
+                .await
+                .is_err()
+        );
+        assert_eq!(page.unsent.len(), 1);
+        assert!(
+            page.admit(&p, Instant::now() + Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        assert_eq!(page.unsent.len(), 1);
+        p.flush().await.unwrap();
+        page.settle().await;
+        assert_eq!(page.outcomes.len(), 1);
+        assert!(page.outcomes[0].is_ok());
+        b.clear_hooks();
+        page.admit(&p, deadline()).await.unwrap();
+        page.settle().await;
+        assert_eq!(page.outcomes.len(), 2);
+        assert_eq!(b.all_records("t").unwrap().len(), 2);
+        p.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn page_close_during_admission() {
+        let b = FakeBroker::start().await.unwrap();
+        b.create_topic("t", 1);
+        let k = Kafka::builder(b.bootstrap_servers())
+            .connect()
+            .await
+            .unwrap();
+        let r = Record::new("t", "x".repeat(900)).partition(0);
+        let size = r.estimated_size();
+        let p = k
+            .producer()
+            .buffer_memory(size)
+            .batch_size(size)
+            .build()
+            .await
+            .unwrap();
+        b.on(ApiKey::Produce, |_| {
+            Control::Delay(Duration::from_millis(250))
+        });
+        let mut page = Page::new(vec![r; 2]);
+        let (admission, closed) = tokio::join!(biased;page.admit(&p,deadline()),p.close());
+        closed.unwrap();
+        assert!(admission.is_err());
+        page.settle().await;
+        assert_eq!(page.outcomes.len(), 1);
+        assert!(page.outcomes[0].is_ok());
+        assert_eq!(page.unsent.len(), 1);
+        assert_eq!(b.all_records("t").unwrap().len(), 1);
+    }
+}

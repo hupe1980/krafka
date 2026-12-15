@@ -1,9 +1,10 @@
 diff -ruN a/src/consumer/mod.rs b/src/consumer/mod.rs
 --- a/src/consumer/mod.rs
 +++ b/src/consumer/mod.rs
-@@ -542,6 +542,7 @@
-         loop {
-             let records = self.deliver(max)?;
+@@ -766,7 +766,8 @@
+                 break;
+             }
+             let records = deliver(max).await?;
              if !records.is_empty() {
 +                tokio::task::yield_now().await;
                  return Ok(records);

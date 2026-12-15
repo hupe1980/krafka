@@ -208,6 +208,8 @@ pub enum ApiKey {
     AlterShareGroupOffsets = 91,
     /// Delete share-group offsets (KIP-932).
     DeleteShareGroupOffsets = 92,
+    /// Unregister a controller.
+    UnregisterController = 94,
     /// Unknown API key.
     Unknown(i16),
 }
@@ -294,7 +296,8 @@ impl ApiKey {
             | Self::StreamsGroupDescribe
             | Self::DescribeShareGroupOffsets
             | Self::AlterShareGroupOffsets
-            | Self::DeleteShareGroupOffsets => 0,
+            | Self::DeleteShareGroupOffsets
+            | Self::UnregisterController => 0,
             _ => return None,
         };
         Some(min)
@@ -397,6 +400,7 @@ impl ApiKey {
             90 => Self::DescribeShareGroupOffsets,
             91 => Self::AlterShareGroupOffsets,
             92 => Self::DeleteShareGroupOffsets,
+            94 => Self::UnregisterController,
             other => Self::Unknown(other),
         }
     }
@@ -498,6 +502,7 @@ impl ApiKey {
             Self::DescribeShareGroupOffsets => 90,
             Self::AlterShareGroupOffsets => 91,
             Self::DeleteShareGroupOffsets => 92,
+            Self::UnregisterController => 94,
             Self::Unknown(key) => key,
         }
     }
@@ -602,7 +607,8 @@ impl ApiKey {
             | Self::StreamsGroupDescribe
             | Self::DescribeShareGroupOffsets
             | Self::AlterShareGroupOffsets
-            | Self::DeleteShareGroupOffsets => 0,
+            | Self::DeleteShareGroupOffsets
+            | Self::UnregisterController => 0,
             // Unknown APIs: assume never flexible (safest default).
             Self::Unknown(_) => i16::MAX,
         }
@@ -1096,6 +1102,34 @@ mod tests {
 
     use super::*;
     use crate::protocol::primitives::TaggedField;
+
+    #[test]
+    fn negotiated_response_seeds_decode_completely() {
+        for version in 0..=5 {
+            // Nonempty ApiVersions response bodies, also used to generate
+            // the negotiation seeds in the separate fuzz workspace.
+            let seed: &[u8] = match version {
+                0 => include_bytes!("testdata/versions-v0.bin"),
+                1..=2 => include_bytes!("testdata/versions-v1.bin"),
+                _ => include_bytes!("testdata/versions-v3.bin"),
+            };
+            let decode = |body: &mut &[u8]| match version {
+                0 => ApiVersionsResponse::decode_v0(body),
+                1..=2 => ApiVersionsResponse::decode_v1(body),
+                _ => ApiVersionsResponse::decode_v3(body),
+            };
+            let mut body = seed;
+            let response = decode(&mut body).unwrap();
+            assert!(body.is_empty());
+            assert_eq!(response.error_code, 0);
+            assert_eq!(
+                response.api_keys,
+                [ApiVersionRange::new(ApiKey::ApiVersions, 0, 5)]
+            );
+            assert_eq!(response.throttle_time_ms, if version == 0 { 0 } else { 17 });
+            assert!(decode(&mut &seed[..seed.len() - 1]).is_err());
+        }
+    }
 
     #[test]
     fn test_api_key_roundtrip() {

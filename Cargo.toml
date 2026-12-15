@@ -1,6 +1,6 @@
 [package]
 name = "krafka"
-version = "0.33.1"
+version = "0.34.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
@@ -36,7 +36,8 @@ tracing = "0.1.41"
 flate2 = "1"                                          # gzip
 snap = "1"                                            # snappy
 lz4_flex = "0.11.6"                                   # lz4
-zrip = { version = "0.8.21", default-features = false, features = ["std", "simd"] } # zstd (pure Rust; encode behind `zstd`)
+zrip = { version = "0.8.35", default-features = false, features = ["std", "simd"] } # Zstd decode
+zstd = { version = "0.14.3", optional = true }        # zstd encode (requires C toolchain via zstd-sys)
 
 # CRC32 for protocol
 crc32c = "0.6"
@@ -83,15 +84,15 @@ arc-swap = "1.9.0"
 # SOCKS5 proxy support
 tokio-socks = "0.5"
 
-# JSON serialisation for the OIDC token provider (optional)
-serde = { version = "1.0.220", features = ["derive"], optional = true }
-serde_json = { version = "1.0.157", optional = true }
+# AWS_MSK_IAM response validation and the optional OIDC provider
+serde = { version = "1.0.220", features = ["derive"] }
+serde_json = "1.0.157"
 
 [features]
 default = ["ring"]
-# Enable Zstd *compression* on the producer (pure Rust, via zrip). Zstd
-# decompression is always available.
-zstd = []
+# Enable Zstd *compression* on the producer (requires a C toolchain via
+# zstd-sys). Zstd decompression is pure Rust and always available.
+zstd = ["dep:zstd"]
 # AWS SDK credential chain for MSK IAM (EC2, ECS, EKS, SSO); adds about 2-3 MB
 # to a release binary. `AwsMskIamCredentials::from_env()` works without it.
 aws-msk = ["dep:aws-config", "dep:aws-credential-types"]
@@ -100,7 +101,7 @@ aws-msk = ["dep:aws-config", "dep:aws-credential-types"]
 # variant (KIP-1258). Without it, supply tokens through
 # `AuthConfig::sasl_oauthbearer_provider`. Adds no cryptography dependency:
 # assertions are pre-signed JWTs from a file or a callback.
-oauth-oidc = ["dep:serde", "dep:serde_json", "tokio/fs"]
+oauth-oidc = ["tokio/fs"]
 # Platform-native root certificates: `TlsConfig::with_native_roots()`.
 native-tls-roots = ["dep:rustls-native-certs"]
 # Passphrase-encrypted client private keys (`ssl.key.password`):
@@ -108,8 +109,7 @@ native-tls-roots = ["dep:rustls-native-certs"]
 # Decrypts PEM `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2: PBKDF2-HMAC-SHA-2 or
 # scrypt; AES-CBC). Adds the RustCrypto `pkcs8` stack.
 tls-encrypted-keys = ["dep:pkcs8"]
-# Protocol versions Kafka marks `latestVersionUnstable`: ApiVersions v5
-# (KIP-1242) and InitProducerId v6 (KIP-939). A broker advertises them only
+# Protocol versions Kafka marks `latestVersionUnstable`: InitProducerId v6 (KIP-939). A broker advertises them only
 # with `unstable.api.versions.enable=true`; outside semver.
 unstable-protocol = []
 # In-process fake Kafka broker in `krafka::testing` (outside semver): a TCP
@@ -154,15 +154,14 @@ harness = false
 required-features = ["internal"]
 
 [[bench]]
-name = "protocol"
-harness = false
-required-features = ["internal"]
-
-# Zstd batch encode and decode at the producer default level.
-[[bench]]
 name = "zstd_batch"
 harness = false
 required-features = ["internal", "zstd"]
+
+[[bench]]
+name = "protocol"
+harness = false
+required-features = ["internal"]
 
 # End-to-end send path against the fake broker: a krafka-vs-krafka regression
 # gate, not a quotable benchmark.
@@ -183,6 +182,18 @@ required-features = ["test-broker"]
 [[bench]]
 name = "send_cpu"
 harness = false
+required-features = ["test-broker"]
+
+[[example]]
+name = "client_cost"
+required-features = ["test-broker"]
+
+[[example]]
+name = "producer_page"
+required-features = ["test-broker"]
+
+[[example]]
+name = "recovery"
 required-features = ["test-broker"]
 
 [[example]]

@@ -429,3 +429,60 @@ async fn a_parked_join_does_not_stall_another_member_on_the_same_handle() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn one_dropped_heartbeat_replaces_only_its_members_socket() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    let kafka = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap();
+    let member = |group: &'static str| {
+        kafka
+            .consumer(group)
+            .group_protocol(GroupProtocol::Classic)
+            .heartbeat_interval(Duration::from_millis(200))
+            .build()
+    };
+    let a = member("first").await.unwrap();
+    let b = member("second").await.unwrap();
+    for consumer in [&a, &b] {
+        consumer.subscribe(["events"]).await.unwrap();
+        wait_assigned(consumer).await;
+    }
+    let identities = (
+        a.group_metadata().await.unwrap(),
+        b.group_metadata().await.unwrap(),
+    );
+    let original: HashSet<_> = broker
+        .requests()
+        .iter()
+        .filter(|r| r.api_key == ApiKey::JoinGroup)
+        .map(|r| r.connection)
+        .collect();
+    assert_eq!(original.len(), 2);
+    broker.clear_requests();
+    broker.on_once(ApiKey::Heartbeat, |_| Control::Disconnect);
+    assert!(broker.wait_for_requests(ApiKey::Heartbeat, 10, T).await);
+    let recent: HashSet<_> = broker
+        .requests()
+        .iter()
+        .rev()
+        .filter(|r| r.api_key == ApiKey::Heartbeat)
+        .take(4)
+        .map(|r| r.connection)
+        .collect();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent.intersection(&original).count(), 1);
+    assert_eq!(broker.request_count(ApiKey::JoinGroup), 0);
+    assert_eq!(
+        identities,
+        (
+            a.group_metadata().await.unwrap(),
+            b.group_metadata().await.unwrap()
+        )
+    );
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}

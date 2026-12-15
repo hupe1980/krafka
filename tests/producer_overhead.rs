@@ -183,6 +183,7 @@ async fn span_send_is_not_built_at_info() {
         let _ = p.send(rec("t", 0, &format!("v{i}"))).await.unwrap();
     }
     assert_eq!(capture.spans("send").len(), 0, "no send span at info");
+    assert!(capture.spans("request").is_empty());
 
     let consumer = kafka.consumer_without_group().build().await.unwrap();
     consumer.assign("t", vec![0]).await.unwrap();
@@ -219,7 +220,7 @@ async fn span_send_is_built_at_debug_with_its_outcome() {
         );
     }
     assert_eq!(
-        spans[0].fields.get("messaging.kafka.offset"),
+        spans[0].fields.get("kafka.offset"),
         Some(&ok.offset.to_string())
     );
     assert!(spans[1].fields.contains_key("error.type"), "{:?}", spans[1]);
@@ -679,4 +680,127 @@ async fn drop_warns_only_with_records_at_risk() {
         .unwrap();
     drop(txn);
     assert_eq!(warnings(&capture), 1, "an idle transactional producer");
+}
+
+#[tokio::test]
+async fn request_spans_scope_the_endpoint_and_keep_payloads_private() {
+    let (capture, _guard) = Capture::install("debug");
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("t", 1);
+    broker.require_sasl_plain("alice", "credential-sentinel");
+    let kafka = krafka::Kafka::builder(broker.bootstrap_servers())
+        .security(krafka::auth::AuthConfig::sasl_plain(
+            "alice",
+            "credential-sentinel",
+        ))
+        .connect()
+        .await
+        .unwrap();
+    let producer = kafka.producer().build().await.unwrap();
+    let _ = producer
+        .send(rec("t", 0, "payload-sentinel").key("key-sentinel"))
+        .await
+        .unwrap();
+    let share = kafka.share_consumer("g-span").build().await.unwrap();
+    share.subscribe(["t"]).await.unwrap();
+    let _ = share.poll(Duration::from_millis(100)).await.unwrap();
+    let _ = share.commit().await.unwrap();
+    let requests = capture.spans("request");
+    assert!(
+        requests
+            .iter()
+            .any(|r| !r.fields.contains_key("kafka.cluster.id"))
+    );
+    let produce = requests
+        .iter()
+        .find(|r| r.fields.get("krafka.api").is_some_and(|s| s == "Produce"))
+        .unwrap();
+    assert_eq!(produce.fields["kafka.cluster.id"], "krafka-fake-cluster");
+    assert_eq!(
+        format!(
+            "{}:{}",
+            produce.fields["server.address"], produce.fields["server.port"]
+        ),
+        broker.bootstrap_servers()
+    );
+    for name in ["send", "poll", "commit"] {
+        let spans = capture.spans(name);
+        assert!(!spans.is_empty());
+        for span in spans {
+            assert_eq!(span.fields["kafka.cluster.id"], "krafka-fake-cluster");
+            assert!(!span.fields.contains_key("server.address"));
+        }
+    }
+    assert!(!format!("{:?}", capture.0.lock().unwrap().spans).contains("-sentinel"));
+}
+
+#[tokio::test]
+async fn admission_and_produce_are_independent_across_cancellation() {
+    let b = FakeBroker::start().await.unwrap();
+    b.create_topic("t", 1);
+    let kafka = kafka(&b).await;
+    let budget = 8192;
+    let p = kafka
+        .producer()
+        .buffer_memory(budget)
+        .batch_size(1024)
+        .build()
+        .await
+        .unwrap();
+    let _ = p.send(rec("t", 0, "warm")).await.unwrap();
+    let count = b.request_count(ApiKey::Produce);
+    b.on_once(ApiKey::Produce, |_| {
+        Control::Delay(Duration::from_millis(500))
+    });
+    let delivery = p.enqueue(near_budget_record("t", budget)).await.unwrap();
+    assert!(
+        b.wait_for_requests(ApiKey::Produce, count + 1, Duration::from_secs(2))
+            .await
+    );
+    tokio::time::pause();
+    let mut first = Box::pin(p.enqueue(near_budget_record("t", budget)));
+    let mut second = Box::pin(p.enqueue(near_budget_record("t", budget)));
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(kafka.metrics().producer.admission.active, 2);
+    drop(first);
+    let metrics = p.metrics().producer;
+    assert_eq!(metrics.admission.active, 1);
+    assert_eq!(metrics.admission.busy_for, Duration::from_millis(10));
+    assert_eq!(metrics.producing.active, 1);
+    drop(second);
+    assert_eq!(p.metrics().producer.admission, Default::default());
+    tokio::time::resume();
+    let _ = delivery.await.unwrap();
+    assert_eq!(p.metrics().producer.producing, Default::default());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn distinct_keys_do_not_create_series() {
+    let b = FakeBroker::start().await.unwrap();
+    b.create_topic("t", 1);
+    let p = kafka(&b).await.producer().build().await.unwrap();
+    let series = || {
+        p.metrics()
+            .prometheus_text()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split_whitespace().next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let _ = p.send(rec("t", 0, "warm")).await.unwrap();
+    let before = series();
+    for i in 0..10_000 {
+        drop(
+            p.enqueue(rec("t", 0, "payload-sentinel").key(format!("key-sentinel-{i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    p.flush().await.unwrap();
+    assert_eq!(before, series());
+    assert!(!p.metrics().prometheus_text().contains("-sentinel"));
+    p.close().await.unwrap();
 }

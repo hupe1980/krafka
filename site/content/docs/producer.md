@@ -190,6 +190,37 @@ future dropped while waiting queued nothing. A `send()` future dropped after
 the record was queued does not cancel delivery — sending the record again may
 write it twice.
 
+### Submit a page with one admission deadline
+
+For a finite page of changes, enqueue in order and keep each delivery handle.
+The [runnable example](https://github.com/hupe1980/krafka/tree/main/examples/producer_page)
+queues an update and a tombstone before an invalid topic stops admission.
+
+```sh
+cargo run --example producer_page --features test-broker
+```
+
+The example caps a page at 1,024 records before enqueueing anything. Bound
+the bytes you read from the source too. The producer's buffer budget excludes
+records still held by the caller.
+
+1. Pass one absolute deadline to the admission loop. Each enqueue also has
+   its own `max_block` limit. A synchronous interceptor can run past a deadline.
+2. Keep the original record until enqueue returns a handle. Cloning shares
+   the payload bytes but can copy topic and header data. A returned interceptor
+   error is advisory. Validate mandatory policy before enqueue.
+3. Settle the accepted prefix even if admission stopped. Delivery runs concurrently.
+   Reading handles in input order keeps indices stable across brokers. It can
+   delay observing a later success behind a slow earlier request.
+4. After settling, `outcomes[i]` corresponds to input `i`. The first unqueued
+   index is `outcomes.len()`. Fix the rejected input before resubmitting the
+   suffix. Reconcile ambiguous deliveries by durable ID before replay.
+
+Keep the page itself alive when cancelling a wait. Resume settlement to
+observe pending outcomes. Dropping handles discards access to the results
+while delivery continues. A page has no atomicity guarantee. Use a transaction
+when all updates must become visible together.
+
 ## Flushing
 
 `flush()` sends everything queued before the call without waiting for
@@ -255,14 +286,21 @@ removed from the table and reported as a `TableChange` with `is_delete()`.
 
 ### Default partitioning
 
-Without a `.partitioner(..)`, the producer partitions as Java's built-in
-partitioner does (KIP-794):
+The default partitioner implements the sticky byte threshold from KIP-794.
+It does not weight partitions by broker queue size or exclude slow brokers.
 
 - a keyed record goes to `murmur2(key) mod partitions`, the partition a Java
   producer picks;
 - keyless records stick to one partition until at least `batch_size` bytes
-  were routed to it, then switch to a different partition chosen at random —
-  at any `linger`, however batches are sealed.
+  have been routed to it, then switch at random among eligible alternatives.
+  When refreshed metadata marks the current partition unavailable, the next
+  keyless write can switch early. If there are no known routes, the producer
+  falls back to the full range and the usual delivery deadline still applies.
+
+A temporary leader outage never changes the hash divisor. A keyed write
+can therefore wait for its partition to recover even when another leader
+is available. Explicit partitions and custom partitioners keep control of
+their own choices.
 
 ```rust,compile
 // Messages with the same key go to the same partition
@@ -282,7 +320,7 @@ not avoid slow brokers (Java's `partitioner.adaptive.partitioning.enable` and
 With `client_rack` set and `partitioner_rack_aware(true)`, a keyless switch
 chooses only partitions whose current leader is in the client's rack, which
 keeps produce traffic in one availability zone. When no partition of the topic
-is led from that rack, keyless records spread over all partitions. Keyed
+is led from that rack, keyless records spread over all routable partitions. Keyed
 records always follow their key's hash.
 
 ```rust,compile
@@ -860,12 +898,20 @@ back through `FromStr`, so storing it needs no bespoke serialisation.
 > `read_committed` consumers on its partitions until an operator resolves it.
 > Store the state durably before reporting the prepare as successful.
 
+When the group coordinator supports `TxnOffsetCommit` v6 (Kafka 4.4+),
+the producer binds each input topic to its UUID. It checks every partition
+in the reply and retries only unresolved offsets after a partial response.
+If a refresh finds a recreated topic, abort the transaction and re-read the
+input. Older coordinators identify topics by name and cannot provide this
+identity check.
+
 ## Typed keys and values
 
 `TypedProducer<K, V>` serializes typed keys and values with a
 `Serializer<K>` and a `Serializer<V>` before the record enters the producer.
 A serializer is synchronous and may add headers — where a schema registry
-puts its schema id. `BytesSerializer` passes byte values through,
+can put its schema ID. The [Avro recipe](@/docs/cookbook.md#use-a-schema-registry)
+prepares the subject before sending and also supports payload framing. `BytesSerializer` passes byte values through,
 `StringSerializer` encodes strings as UTF-8, and `NoKey` is the key serializer
 of a producer that never sends keys. The key is serialized first, then the
 value; the interceptors see the encoded record. A `None` key or value is not

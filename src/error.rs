@@ -143,8 +143,11 @@ pub enum KrafkaError {
     ///
     /// ```rust,ignore
     /// match consumer.poll(timeout).await {
-    ///     Err(KrafkaError::RecordDeserialization { topic, partition, offset, .. }) => {
-    ///         consumer.seek(&topic, partition, offset + 1).await?;
+    ///     Err(e) if e.is_retriable() => return Err(e),
+    ///     // Only after confirming malformed input and accepting the loss.
+    ///     Err(KrafkaError::RecordDeserialization { topic, partition, offset, source, .. })
+    ///         if may_skip(&source) => {
+    ///         consumer.seek(&topic, partition, offset.saturating_add(1)).await?;
     ///     }
     ///     other => other?,
     /// };
@@ -154,9 +157,7 @@ pub enum KrafkaError {
     /// the record and everything fetched behind it are put back, so nothing is
     /// skipped silently. Equivalent to the Java client's
     /// `RecordDeserializationException`.
-    #[error(
-        "failed to deserialize the {part} of {topic}-{partition} at offset {offset}: {message}"
-    )]
+    #[error("failed to deserialize the {part} of {topic}-{partition} at offset {offset}: {source}")]
     RecordDeserialization {
         /// Topic the record was read from.
         topic: String,
@@ -166,8 +167,8 @@ pub enum KrafkaError {
         offset: i64,
         /// Which half of the record failed — `"key"` or `"value"`.
         part: &'static str,
-        /// Human-readable description of the failure.
-        message: String,
+        /// Original decoder error, including its retry classification.
+        source: Box<KrafkaError>,
     },
 
     /// The client, or the component the call needed, has been closed. Fatal.
@@ -361,14 +362,14 @@ impl KrafkaError {
         partition: crate::PartitionId,
         offset: i64,
         part: &'static str,
-        message: impl Into<String>,
+        source: KrafkaError,
     ) -> Self {
         Self::RecordDeserialization {
             topic: topic.into(),
             partition,
             offset,
             part,
-            message: message.into(),
+            source: Box::new(source),
         }
     }
 
@@ -512,6 +513,7 @@ impl KrafkaError {
     /// is not: the producer has already retried for the whole delivery budget.
     pub fn is_retriable(&self) -> bool {
         match self {
+            Self::RecordDeserialization { source, .. } => source.is_retriable(),
             Self::Network(_) | Self::Timeout { .. } => true,
             Self::Broker { code, .. } => code.is_retriable(),
             Self::Protocol { kind, .. } => kind.is_retriable(),
@@ -552,6 +554,52 @@ impl KrafkaError {
                     code: ErrorCode::TransactionAbortable,
                     ..
                 }
+        )
+    }
+
+    /// The broker rejected the API version or advertised no compatible version.
+    /// Check the requested operation on this listener before changing settings.
+    #[must_use]
+    pub fn is_unsupported_version(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol {
+                kind: ProtocolErrorKind::UnknownApiVersion,
+                ..
+            } | Self::Broker {
+                code: ErrorCode::UnsupportedVersion,
+                ..
+            }
+        )
+    }
+
+    /// The client or broker reported an authentication failure. This includes
+    /// TLS certificate rejection and SASL or token provider authentication.
+    #[must_use]
+    pub fn is_authentication_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Auth { .. }
+                | Self::Broker {
+                    code: ErrorCode::SaslAuthenticationFailed,
+                    ..
+                }
+        )
+    }
+
+    /// The broker denied access to a Kafka resource.
+    #[must_use]
+    pub fn is_authorization_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Broker {
+                code: ErrorCode::TopicAuthorizationFailed
+                    | ErrorCode::GroupAuthorizationFailed
+                    | ErrorCode::ClusterAuthorizationFailed
+                    | ErrorCode::TransactionalIdAuthorizationFailed
+                    | ErrorCode::DelegationTokenAuthorizationFailed,
+                ..
+            }
         )
     }
 
@@ -943,6 +991,12 @@ pub enum ErrorCode {
     StreamsTopologyFenced = 132,
     /// The share session limit has been reached on the broker (KIP-932).
     ShareSessionLimitReached = 133,
+    /// The broker could not delete a group.
+    GroupDeletionFailed = 134,
+    /// The broker could not process a Streams topology description.
+    StreamsTopologyDescriptionUpdateFailed = 135,
+    /// The controller ID is not registered.
+    ControllerIdNotRegistered = 136,
     /// Unknown error code.
     Unknown(i16),
 }
@@ -1087,6 +1141,9 @@ impl ErrorCode {
             131 => Self::StreamsInvalidTopologyEpoch,
             132 => Self::StreamsTopologyFenced,
             133 => Self::ShareSessionLimitReached,
+            136 => Self::ControllerIdNotRegistered,
+            135 => Self::StreamsTopologyDescriptionUpdateFailed,
+            134 => Self::GroupDeletionFailed,
             other => Self::Unknown(other),
         }
     }
@@ -1230,6 +1287,9 @@ impl ErrorCode {
             Self::StreamsInvalidTopologyEpoch => 131,
             Self::StreamsTopologyFenced => 132,
             Self::ShareSessionLimitReached => 133,
+            Self::ControllerIdNotRegistered => 136,
+            Self::StreamsTopologyDescriptionUpdateFailed => 135,
+            Self::GroupDeletionFailed => 134,
             Self::Unknown(code) => code,
         }
     }
@@ -1238,7 +1298,7 @@ impl ErrorCode {
     ///
     /// # Reconciliation with Kafka's `Errors.java`
     ///
-    /// For codes `0..=133` this classification follows the exception
+    /// For codes `0..=136` this classification follows the exception
     /// superclass chain of each entry in Apache Kafka's
     /// `org.apache.kafka.common.protocol.Errors`. An error is retriable in Java when its
     /// exception extends `RetriableException`, either directly or via
@@ -1448,7 +1508,13 @@ mod tests {
             (KrafkaError::compression("x"), false, false, false),
             (KrafkaError::serialization("x"), false, false, false),
             (
-                KrafkaError::record_deserialization("t", 0, 0, "value", "x"),
+                KrafkaError::record_deserialization(
+                    "t",
+                    0,
+                    0,
+                    "value",
+                    KrafkaError::serialization("x"),
+                ),
                 false,
                 false,
                 false,
@@ -1693,7 +1759,7 @@ mod tests {
         assert!(ErrorCode::ElectionNotNeeded.is_retriable());
     }
 
-    // ── Reconciliation with Kafka's `Errors.java` (codes 0..=133) ──
+    // ── Reconciliation with Kafka's `Errors.java` (codes 0..=136) ──
 
     /// Codes whose exception class extends `RetriableException` in Apache Kafka
     /// trunk — directly, or via `InvalidMetadataException` /
@@ -1722,10 +1788,10 @@ mod tests {
     }
 
     /// The retriable set is exactly the Java set plus the documented
-    /// deviations — nothing else in 0..=133 may creep in unnoticed.
+    /// deviations — nothing else in 0..=136 may creep in unnoticed.
     #[test]
     fn test_retriable_classification_over_full_range() {
-        for code in 0i16..=133 {
+        for code in 0i16..=136 {
             let ec = ErrorCode::from_i16(code);
             let expected = JAVA_RETRIABLE.contains(&code) || KRAFKA_EXTRA_RETRIABLE.contains(&code);
             assert_eq!(
@@ -1738,18 +1804,18 @@ mod tests {
         assert!(!ErrorCode::UnknownServerError.is_retriable());
     }
 
-    /// Every code in -1..=133 must round-trip through `from_i16`/`to_i16`.
+    /// Every code in -1..=136 must round-trip through `from_i16`/`to_i16`.
     /// Codes with no named variant fall through to `Unknown`, which still
     /// round-trips.
     #[test]
     fn test_error_code_round_trip_full_range() {
-        for code in -1i16..=133 {
+        for code in -1i16..=136 {
             let ec = ErrorCode::from_i16(code);
             assert_eq!(ec.to_i16(), code, "round-trip failed for code {code}");
         }
     }
 
-    /// Codes 120..=133 must match Apache Kafka trunk exactly. The historical
+    /// Codes 120..=136 must match Apache Kafka trunk exactly. The historical
     /// bug here mapped 124 to `REBOOTSTRAP_REQUIRED`; upstream assigns 124 to
     /// `FENCED_STATE_EPOCH` and `REBOOTSTRAP_REQUIRED` to 129. Because
     /// `ClusterMetadata` triggers its KIP-899 rebootstrap path from
@@ -1889,4 +1955,35 @@ mod tests {
         assert!(s.contains("CrcMismatch"), "got: {s}");
         assert!(s.contains("details"), "got: {s}");
     }
+}
+
+#[test]
+fn denial_is_not_a_version_mismatch() {
+    use ErrorCode::*;
+    for (code, expected) in [
+        (UnsupportedVersion, (true, false, false)),
+        (SaslAuthenticationFailed, (false, true, false)),
+        (TopicAuthorizationFailed, (false, false, true)),
+        (ClusterAuthorizationFailed, (false, false, true)),
+        (GroupAuthorizationFailed, (false, false, true)),
+        (TransactionalIdAuthorizationFailed, (false, false, true)),
+        (DelegationTokenAuthorizationFailed, (false, false, true)),
+        (RequestTimedOut, (false, false, false)),
+    ] {
+        let e = KrafkaError::broker(code, "unsupported version");
+        assert_eq!(
+            (
+                e.is_unsupported_version(),
+                e.is_authentication_error(),
+                e.is_authorization_error()
+            ),
+            expected,
+            "{code:?}"
+        );
+    }
+    assert!(
+        KrafkaError::protocol_kind(ProtocolErrorKind::UnknownApiVersion, "")
+            .is_unsupported_version()
+    );
+    assert!(KrafkaError::auth("denied").is_authentication_error());
 }

@@ -495,3 +495,51 @@ async fn a_fenced_producer_reports_fenced() {
     );
     successor.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn offset_retries_never_follow_a_recreated_topic() {
+    use krafka::consumer::ConsumerGroupMetadata;
+    use krafka::producer::TopicPartitionOffset;
+    for (version, recreate) in [(5, false), (6, false), (6, true)] {
+        let broker = Arc::new(broker(2).await);
+        broker.create_topic("input", 1);
+        broker.set_api_versions(ApiKey::TxnOffsetCommit, 5, version);
+        let producer = txn_producer(&broker, "bound-commit").await;
+        producer.begin().unwrap();
+        let _ = producer.send(rec("output")).await.unwrap();
+        let server = Arc::downgrade(&broker);
+        broker.on_once(ApiKey::TxnOffsetCommit, move |_| {
+            if recreate {
+                let b = server.upgrade().unwrap();
+                assert!(b.delete_topic("input"));
+                assert!(b.create_topic("input", 1));
+            }
+            Control::Error(if version == 6 {
+                ErrorCode::UnknownTopicId
+            } else {
+                ErrorCode::CoordinatorLoadInProgress
+            })
+        });
+        let group = ConsumerGroupMetadata::new("reader", 7, "member", None);
+        let result = producer
+            .send_offsets(&[TopicPartitionOffset::new("input", 0, 42)], &group)
+            .await;
+        if recreate {
+            assert!(result.is_err());
+            assert!(producer.commit().await.is_err());
+            producer.abort().await.unwrap();
+            assert_eq!(broker.committed_offset("reader", "input", 0), None);
+        } else {
+            result.unwrap();
+            producer.commit().await.unwrap();
+            assert_eq!(broker.committed_offset("reader", "input", 0), Some(42));
+        }
+        let attempts: Vec<_> = broker
+            .requests()
+            .into_iter()
+            .filter(|r| r.api_key == ApiKey::TxnOffsetCommit)
+            .map(|r| r.api_version)
+            .collect();
+        assert_eq!(attempts, vec![version; if recreate { 1 } else { 2 }]);
+    }
+}

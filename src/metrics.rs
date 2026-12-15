@@ -64,6 +64,64 @@ pub struct Metrics {
     pub connections: ConnectionMetrics,
 }
 
+/// Live work in one phase. A busy interval begins when the count rises
+/// from zero and ends when the last operation leaves, including cancellation.
+/// Overlapping operations can keep it busy while individual calls succeed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Activity {
+    /// Operations currently in this phase.
+    pub active: u64,
+    /// Continuous busy time, zero when idle. Across clients this is the
+    /// longest current interval of any one client.
+    pub busy_for: Duration,
+}
+
+impl Activity {
+    fn add(&mut self, other: Self) {
+        self.active += other.active;
+        self.busy_for = self.busy_for.max(other.busy_for);
+    }
+}
+
+// One count and one clock per phase regardless of concurrency. No lock
+// crosses a poll, callback or await. Update the pair together so a late
+// cancellation cannot reset the next busy interval.
+#[derive(Debug, Default)]
+pub(crate) struct ActivityRecorder {
+    state: parking_lot::Mutex<(u64, Option<Instant>)>,
+}
+
+impl ActivityRecorder {
+    pub(crate) fn enter(&self) -> ActivityGuard<'_> {
+        let mut state = self.state.lock();
+        state.1.get_or_insert_with(Instant::now);
+        state.0 += 1;
+        ActivityGuard(self)
+    }
+
+    fn snapshot(&self) -> Activity {
+        let (active, since) = *self.state.lock();
+        Activity {
+            active,
+            busy_for: since.map_or(Duration::ZERO, |t| t.elapsed()),
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct ActivityGuard<'a>(&'a ActivityRecorder);
+
+impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.0 -= 1;
+        if state.0 == 0 {
+            state.1 = None;
+        }
+    }
+}
+
 /// Count, total and maximum of a timed operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -117,6 +175,10 @@ pub struct ProducerMetrics {
     pub uncompressed_bytes: u64,
     /// Records currently held under `buffer_memory` (a gauge).
     pub buffered_records: u64,
+    /// Enqueues waiting for routing, transaction registration or buffer space.
+    pub admission: Activity,
+    /// Produce requests awaiting a response, including local transport queueing.
+    pub producing: Activity,
     /// Time from a batch's first record to its acknowledgement.
     pub send_latency: Latency,
     /// Per-topic counters, sorted by topic. At most
@@ -143,6 +205,8 @@ impl ProducerMetrics {
         self.compressed_bytes += other.compressed_bytes;
         self.uncompressed_bytes += other.uncompressed_bytes;
         self.buffered_records += other.buffered_records;
+        self.admission.add(other.admission);
+        self.producing.add(other.producing);
         self.send_latency.add(&other.send_latency);
         for theirs in &other.topics {
             match self.topics.iter_mut().find(|t| t.topic == theirs.topic) {
@@ -209,6 +273,12 @@ pub struct ConsumerMetrics {
     pub paused_partitions: u64,
     /// Records fetched and not yet handed out (a gauge).
     pub buffered_records: u64,
+    /// Poll or receive rounds currently running.
+    pub polling: Activity,
+    /// Fetch operations in progress, including connection setup on regular consumers.
+    pub fetching: Activity,
+    /// Delivery batches running byte transforms or typed deserializers.
+    pub decoding: Activity,
     /// Duration of `poll` rounds.
     pub poll_latency: Latency,
     /// Duration of fetch round trips.
@@ -232,6 +302,9 @@ impl ConsumerMetrics {
         self.assigned_partitions += other.assigned_partitions;
         self.paused_partitions += other.paused_partitions;
         self.buffered_records += other.buffered_records;
+        self.polling.add(other.polling);
+        self.fetching.add(other.fetching);
+        self.decoding.add(other.decoding);
         self.poll_latency.add(&other.poll_latency);
         self.fetch_latency.add(&other.fetch_latency);
     }
@@ -259,6 +332,8 @@ pub struct ConnectionMetrics {
     /// Coordination requests sent on the shared data connection because the
     /// connection cap left no room for a coordination connection.
     pub coordination_fallbacks: u64,
+    /// Operations waiting for a broker quota mute to expire.
+    pub throttled: Activity,
     /// TLS handshakes.
     pub tls_handshake_latency: Latency,
     /// SASL/OAUTHBEARER token fetches attempted, by a token provider.
@@ -383,6 +458,38 @@ impl Metrics {
         vec![
             s(
                 Producer,
+                Gauge,
+                "krafka_producer_admission_active",
+                "admission.active",
+                "Enqueues waiting for routing, transaction registration or buffer space.",
+                p.admission.active,
+            ),
+            s(
+                Producer,
+                Gauge,
+                "krafka_producer_admission_busy_ms",
+                "admission.busy.ms",
+                "Current continuous admission interval in milliseconds.",
+                u64::try_from(p.admission.busy_for.as_millis()).unwrap_or(u64::MAX),
+            ),
+            s(
+                Producer,
+                Gauge,
+                "krafka_producer_producing_active",
+                "producing.active",
+                "Produce requests awaiting a response, including local transport queueing.",
+                p.producing.active,
+            ),
+            s(
+                Producer,
+                Gauge,
+                "krafka_producer_producing_busy_ms",
+                "producing.busy.ms",
+                "Current continuous producing interval in milliseconds.",
+                u64::try_from(p.producing.busy_for.as_millis()).unwrap_or(u64::MAX),
+            ),
+            s(
+                Producer,
                 Counter,
                 "krafka_producer_records_sent_total",
                 "record.send.total",
@@ -452,6 +559,54 @@ impl Metrics {
                 "buffered.records",
                 "Records currently held under buffer_memory.",
                 p.buffered_records,
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_polling_active",
+                "polling.active",
+                "Poll or receive rounds currently running.",
+                c.polling.active,
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_polling_busy_ms",
+                "polling.busy.ms",
+                "Current continuous polling interval in milliseconds.",
+                u64::try_from(c.polling.busy_for.as_millis()).unwrap_or(u64::MAX),
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_fetching_active",
+                "fetching.active",
+                "Fetch operations in progress, including connection setup on regular consumers.",
+                c.fetching.active,
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_fetching_busy_ms",
+                "fetching.busy.ms",
+                "Current continuous fetching interval in milliseconds.",
+                u64::try_from(c.fetching.busy_for.as_millis()).unwrap_or(u64::MAX),
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_decoding_active",
+                "decoding.active",
+                "Delivery batches running byte transforms or typed deserializers.",
+                c.decoding.active,
+            ),
+            s(
+                Consumer,
+                Gauge,
+                "krafka_consumer_decoding_busy_ms",
+                "decoding.busy.ms",
+                "Current continuous decoding interval in milliseconds.",
+                u64::try_from(c.decoding.busy_for.as_millis()).unwrap_or(u64::MAX),
             ),
             s(
                 Consumer,
@@ -572,6 +727,22 @@ impl Metrics {
                 "buffered.records",
                 "Records fetched and not yet handed out.",
                 c.buffered_records,
+            ),
+            s(
+                Connection,
+                Gauge,
+                "krafka_connection_throttled_active",
+                "throttled.active",
+                "Operations waiting for a broker quota mute to expire.",
+                n.throttled.active,
+            ),
+            s(
+                Connection,
+                Gauge,
+                "krafka_connection_throttled_busy_ms",
+                "throttled.busy.ms",
+                "Current continuous throttled interval in milliseconds.",
+                u64::try_from(n.throttled.busy_for.as_millis()).unwrap_or(u64::MAX),
             ),
             s(
                 Connection,
@@ -852,6 +1023,10 @@ impl MetricsSource {
         &self.client_id
     }
 
+    pub(crate) fn cluster_id(&self) -> Option<&str> {
+        self.pool.cluster_id()
+    }
+
     /// The client's own counters: no connections, no client id.
     pub(crate) fn client_counters(&self) -> Metrics {
         Metrics {
@@ -1027,6 +1202,8 @@ pub(crate) struct ProducerRecorder {
     pub(crate) compressed_bytes: Counter,
     pub(crate) uncompressed_bytes: Counter,
     pub(crate) buffered_records: Gauge,
+    pub(crate) admission: ActivityRecorder,
+    pub(crate) producing: ActivityRecorder,
     pub(crate) send_latency: LatencyRecorder,
     topics: arc_swap::ArcSwap<AHashMap<String, Arc<TopicRecorder>>>,
     topic_write_lock: parking_lot::Mutex<()>,
@@ -1051,6 +1228,8 @@ impl ProducerRecorder {
             compressed_bytes: Counter::default(),
             uncompressed_bytes: Counter::default(),
             buffered_records: Gauge::default(),
+            admission: ActivityRecorder::default(),
+            producing: ActivityRecorder::default(),
             send_latency: LatencyRecorder::default(),
             topics: arc_swap::ArcSwap::from_pointee(AHashMap::new()),
             topic_write_lock: parking_lot::Mutex::new(()),
@@ -1158,6 +1337,8 @@ impl ProducerRecorder {
             compressed_bytes: self.compressed_bytes.get(),
             uncompressed_bytes: self.uncompressed_bytes.get(),
             buffered_records: self.buffered_records.get(),
+            admission: self.admission.snapshot(),
+            producing: self.producing.snapshot(),
             send_latency: self.send_latency.snapshot(),
             topics,
         }
@@ -1182,6 +1363,9 @@ pub(crate) struct ConsumerRecorder {
     pub(crate) assigned_partitions: Gauge,
     pub(crate) paused_partitions: Gauge,
     pub(crate) buffered_records: Gauge,
+    pub(crate) polling: ActivityRecorder,
+    pub(crate) fetching: ActivityRecorder,
+    pub(crate) decoding: ActivityRecorder,
     pub(crate) poll_latency: LatencyRecorder,
     pub(crate) fetch_latency: LatencyRecorder,
 }
@@ -1237,6 +1421,9 @@ impl ConsumerRecorder {
             assigned_partitions: self.assigned_partitions.get(),
             paused_partitions: self.paused_partitions.get(),
             buffered_records: self.buffered_records.get(),
+            polling: self.polling.snapshot(),
+            fetching: self.fetching.snapshot(),
+            decoding: self.decoding.snapshot(),
             poll_latency: self.poll_latency.snapshot(),
             fetch_latency: self.fetch_latency.snapshot(),
         }
@@ -1254,6 +1441,7 @@ pub(crate) struct ConnectionRecorder {
     pub(crate) throttle_delay_ms: Counter,
     pub(crate) stalled_connections: Counter,
     pub(crate) coordination_fallbacks: Counter,
+    pub(crate) throttled: ActivityRecorder,
     pub(crate) tls_handshake_latency: LatencyRecorder,
     pub(crate) oauth_token_fetches: Counter,
     pub(crate) oauth_token_fetch_failures: Counter,
@@ -1333,6 +1521,7 @@ impl ConnectionRecorder {
             throttle_delay_ms: self.throttle_delay_ms.get(),
             stalled_connections: self.stalled_connections.get(),
             coordination_fallbacks: self.coordination_fallbacks.get(),
+            throttled: self.throttled.snapshot(),
             tls_handshake_latency: self.tls_handshake_latency.snapshot(),
             oauth_token_fetches: self.oauth_token_fetches.get(),
             oauth_token_fetch_failures: self.oauth_token_fetch_failures.get(),

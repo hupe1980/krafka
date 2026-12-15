@@ -639,7 +639,11 @@ pub(crate) fn resolve_crypto_provider() -> Arc<CryptoProvider> {
         }
         #[cfg(all(feature = "ring", not(feature = "rustls-aws-lc-rs")))]
         {
-            Arc::new(rustls::crypto::ring::default_provider())
+            // rustls 0.23.48 deprecated ring for lacking PQ. This backend
+            // deliberately targets ring-only builds, as documented above.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            Arc::new(provider)
         }
         // Only reachable when no backend feature is set, which the
         // `compile_error!` in `lib.rs` already rejects. Present so that the

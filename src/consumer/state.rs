@@ -163,6 +163,13 @@ pub(super) struct PartitionRecord {
 }
 
 impl PartitionRecord {
+    fn advance(&mut self, last: &ConsumerRecord) {
+        self.position = Some(last.offset.saturating_add(1));
+        if last.leader_epoch.is_some() {
+            self.epoch = last.leader_epoch;
+        }
+    }
+
     /// The highest offset this consumer may read: the last stable offset
     /// under `read_committed` when the broker reported one, else the high
     /// watermark.
@@ -846,7 +853,7 @@ impl SubscriptionState {
             return None;
         }
         let mut delivery = Delivery::default();
-        let ready: Vec<PartitionKey> = self
+        let mut ready: Vec<PartitionKey> = self
             .partitions
             .iter()
             .filter(|(_, r)| {
@@ -861,12 +868,13 @@ impl SubscriptionState {
         }
         let start = self.rotation % ready.len();
         self.rotation = self.rotation.wrapping_add(1);
-        for key in ready.iter().cycle().skip(start).take(ready.len()) {
+        ready.rotate_left(start);
+        for key in ready {
             let remaining = max - delivery.records.len();
             if remaining == 0 {
                 break;
             }
-            let Some(r) = self.partitions.get_mut(key) else {
+            let Some(r) = self.partitions.get_mut(&key) else {
                 continue;
             };
             let Some(fetch) = r.buffered.as_mut() else {
@@ -876,12 +884,35 @@ impl SubscriptionState {
             delivery.records.extend(fetch.records.drain(..take));
             r.delivering = true;
             delivery.partitions.push(DeliveredPartition {
-                key: key.clone(),
+                key,
                 version: r.version,
                 count: take,
             });
         }
         Some(delivery)
+    }
+
+    fn delivery_current(&self, delivery: &Delivery) -> bool {
+        delivery.partitions.iter().all(|part| {
+            self.partitions
+                .get(&part.key)
+                .is_some_and(|r| r.version == part.version)
+        })
+    }
+
+    /// The caller has checked every version under the state lock. Keep the
+    /// record vector intact and touch only the last offset of each partition.
+    fn finish_full_delivery(&mut self, delivery: Delivery) -> Vec<ConsumerRecord> {
+        let mut end = 0;
+        for part in delivery.partitions {
+            end += part.count;
+            if let Some(r) = self.partitions.get_mut(&part.key) {
+                r.delivering = false;
+                r.advance(&delivery.records[end - 1]);
+                r.settle_buffer();
+            }
+        }
+        delivery.records
     }
 
     /// Hand out the first `handed_out` records of `delivery` and put the rest
@@ -895,6 +926,9 @@ impl SubscriptionState {
         delivery: Delivery,
         handed_out: usize,
     ) -> Vec<ConsumerRecord> {
+        if handed_out == delivery.records.len() && self.delivery_current(&delivery) {
+            return self.finish_full_delivery(delivery);
+        }
         let Delivery {
             records,
             partitions,
@@ -919,10 +953,7 @@ impl SubscriptionState {
             let put_back: Vec<ConsumerRecord> = chunk.collect();
 
             if let Some(last) = delivered.last() {
-                r.position = Some(last.offset.saturating_add(1));
-                if last.leader_epoch.is_some() {
-                    r.epoch = last.leader_epoch;
-                }
+                r.advance(last);
             }
             if let Some(fetch) = r.buffered.as_mut() {
                 for record in put_back.into_iter().rev() {
@@ -1022,6 +1053,21 @@ impl<'a> DeliveryGuard<'a> {
             Some(delivery) => &mut delivery.records,
             None => &mut [],
         }
+    }
+
+    /// Keep a parallel batch of typed values aligned with the raw records.
+    /// A concurrent seek or revocation invalidates the batch as a whole.
+    pub(super) fn finish_current(mut self, count: usize) -> Option<Vec<ConsumerRecord>> {
+        let delivery = self.delivery.take()?;
+        let mut state = self.state.lock();
+        if !state.delivery_current(&delivery) {
+            state.abort_delivery(delivery);
+            return None;
+        }
+        if count == delivery.records.len() {
+            return Some(state.finish_full_delivery(delivery));
+        }
+        Some(state.complete_delivery(delivery, count))
     }
 
     /// Hand out the first `handed_out` records and put the rest back.
@@ -1185,6 +1231,16 @@ mod tests {
         let r = state.partition(&key("t", 0)).unwrap();
         assert_eq!(r.position, Some(0));
         assert_eq!(r.fetch_position(), Some(10));
+    }
+
+    #[test]
+    fn completed_delivery_reuses_the_record_vector() {
+        let mut state = buffered_state();
+        let delivery = state.take_delivery(10).unwrap();
+        let ptr = delivery.records.as_ptr();
+        let records = state.complete_delivery(delivery, 10);
+        assert_eq!(records.len(), 10);
+        assert_eq!(records.as_ptr(), ptr);
     }
 
     #[test]

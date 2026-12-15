@@ -148,6 +148,7 @@ impl ReconnectState {
 
 /// Everything the pool knows, under one lock.
 struct PoolState {
+    nodes: AHashMap<String, BrokerId>,
     /// Data connections keyed by broker ID (always a cluster-assigned ID).
     by_id: AHashMap<BrokerId, Arc<BrokerConnection>>,
     /// Every pooled connection, keyed by address and purpose.
@@ -167,6 +168,7 @@ struct PoolState {
 impl PoolState {
     fn new() -> Self {
         Self {
+            nodes: AHashMap::new(),
             by_id: AHashMap::new(),
             by_key: AHashMap::new(),
             dialing: AHashMap::new(),
@@ -236,7 +238,9 @@ impl ConnectionPool {
     /// background sweep task. Without that call, connections are never evicted
     /// **automatically** (though [`Self::evict_idle`] can still be called
     /// manually, regardless of [`Self::with_max_idle`]).
-    pub fn new(config: ConnectionConfig) -> Self {
+    pub fn new(mut config: ConnectionConfig) -> Self {
+        // A cloned transport config may seed multiple independent pools.
+        config.cluster = Arc::default();
         Self {
             state: Arc::new(RwLock::new(PoolState::new())),
             config,
@@ -276,6 +280,10 @@ impl ConnectionPool {
         let pool = Arc::new(Self::new(config));
         pool.start_idle_evictor();
         pool
+    }
+
+    pub(crate) fn cluster_id(&self) -> Option<&str> {
+        self.config.cluster.get().map(String::as_str)
     }
 
     /// The recorder every connection of this pool writes to.
@@ -369,7 +377,8 @@ impl ConnectionPool {
     /// requests never queue behind data requests or behind another member's
     /// parked `JoinGroup`. When the connection cap leaves no room for it, the
     /// data connection is used instead; the pool's `coordination_fallbacks`
-    /// counter counts those calls and the pool logs one warning.
+    /// counter counts those calls. One warning is logged until the next
+    /// dedicated coordination connection opens.
     pub async fn get_coordinator_connection(
         &self,
         address: &str,
@@ -493,6 +502,27 @@ impl ConnectionPool {
         Ok(DialStart::Wait(rx))
     }
 
+    /// Remember the first cluster across rebootstrap. Only newly dialed
+    /// connections need these hints, so the data path takes no extra lock.
+    pub(crate) fn learn_brokers(
+        &self,
+        cluster: Option<&str>,
+        brokers: impl Iterator<Item = (String, BrokerId)>,
+    ) -> Result<()> {
+        let mut state = self.state.write();
+        if let Some(id) = cluster
+            && self.config.cluster.get_or_init(|| id.to_owned()) != id
+        {
+            return Err(KrafkaError::broker(
+                crate::error::ErrorCode::InconsistentClusterId,
+                "metadata cluster changed",
+            ));
+        }
+        state.nodes.clear();
+        state.nodes.extend(brokers);
+        Ok(())
+    }
+
     /// Dial in a task of its own, so a caller that stops waiting does not
     /// cancel the attempt other callers share.
     fn spawn_dial(&self, key: PoolKey, generation: u64) {
@@ -501,9 +531,16 @@ impl ConnectionPool {
         tokio::spawn(async move {
             let connect_timeout = config.connect_timeout;
             let address = key.0.clone();
+            let (cluster, node) = {
+                let s = state.read();
+                (
+                    config.cluster.get().cloned(),
+                    s.nodes.get(&address).copied().unwrap_or(-1),
+                )
+            };
             let result = match tokio::time::timeout(
                 connect_timeout,
-                BrokerConnection::connect(&address, config),
+                BrokerConnection::connect_to(&address, config, cluster, node),
             )
             .await
             {
@@ -524,6 +561,9 @@ impl ConnectionPool {
                     }
                     Ok(conn) => {
                         s.reconnect.remove(&address);
+                        if key.1 == ConnectionPurpose::Coordination {
+                            s.fallback_warned = false;
+                        }
                         s.by_key.insert(key, conn.clone());
                         Ok(conn)
                     }
@@ -534,7 +574,7 @@ impl ConnectionPool {
                             address = %address,
                             failures,
                             backoff_ms = backoff.as_millis() as u64,
-                            error = %e,
+                            retriable = e.is_retriable(),
                             "Connection attempt failed"
                         );
                         s.reconnect.insert(
@@ -758,7 +798,7 @@ impl ConnectionPool {
             );
             return;
         }
-        let refresh_handle = provider.start_refresh_task();
+        let refresh_handle = provider.start_refresh_task(self.config.connect_timeout);
         if let Some(prev) = self.oauth_refresh_handle.lock().replace(refresh_handle) {
             prev.abort();
         }
@@ -1222,6 +1262,72 @@ mod tests {
             .expect("replaced, not refused");
         assert!(!Arc::ptr_eq(&expired, &fresh));
         assert!(fresh.is_usable());
+    }
+
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn stale_socket_is_refused_and_each_pool_lane_renews() {
+        use crate::testing::{ApiKey, FakeBroker};
+        let broker = FakeBroker::start().await.unwrap();
+        broker.require_sasl_plain("test", "secret");
+        broker.set_sasl_session_lifetime(Duration::from_millis(200));
+        let addr = broker.bootstrap_servers();
+        let config = ConnectionConfig::builder()
+            .auth(crate::auth::AuthConfig::sasl_plain("test", "secret"))
+            .build()
+            .unwrap();
+        let pool = ConnectionPool::new(config).with_max_total_connections(2);
+        let slot = pool.coordination_slot();
+        let data = pool.get_connection(&addr).await.unwrap();
+        let coord = pool.get_coordinator_connection(&addr, &slot).await.unwrap();
+        assert!(!Arc::ptr_eq(&data, &coord));
+        // A retained socket bypasses checkout. The same valid request works
+        // before expiry and reaches the broker a second time after expiry.
+        let probe = || data.send_request(ApiKey::ApiVersions, 0, |_| Ok(()));
+        probe().await.unwrap();
+        let before = broker.request_count(ApiKey::ApiVersions);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(probe().await.is_err());
+        assert_eq!(broker.request_count(ApiKey::ApiVersions), before + 1);
+        assert!(coord.is_alive() && !coord.is_usable());
+        let next = pool.get_coordinator_connection(&addr, &slot).await.unwrap();
+        assert!(!Arc::ptr_eq(&coord, &next));
+        assert!(!Arc::ptr_eq(
+            &data,
+            &pool.get_connection(&addr).await.unwrap()
+        ));
+        assert_eq!(broker.request_count(ApiKey::SaslAuthenticate), 4);
+    }
+
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn dedicated_dial_rearms_the_fallback_warning() {
+        let broker = crate::testing::FakeBroker::start().await.unwrap();
+        let addr = broker.bootstrap_servers();
+        let pool = ConnectionPool::new(ConnectionConfig::default()).with_max_total_connections(2);
+        let data = pool.get_connection(&addr).await.unwrap();
+        let a = pool.coordination_slot();
+        let b = pool.coordination_slot();
+        pool.get_coordinator_connection(&addr, &a).await.unwrap();
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(
+                &data,
+                &pool.get_coordinator_connection(&addr, &b).await.unwrap()
+            ));
+            assert!(pool.state.read().fallback_warned);
+        }
+        drop(a);
+        assert!(!Arc::ptr_eq(
+            &data,
+            &pool.get_coordinator_connection(&addr, &b).await.unwrap()
+        ));
+        assert!(!pool.state.read().fallback_warned);
+        let c = pool.coordination_slot();
+        assert!(Arc::ptr_eq(
+            &data,
+            &pool.get_coordinator_connection(&addr, &c).await.unwrap()
+        ));
+        assert!(pool.state.read().fallback_warned);
     }
 
     /// A successful dial clears the address's backoff state.

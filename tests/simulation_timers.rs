@@ -322,3 +322,26 @@ fn a_refused_fetch_backs_off_instead_of_spinning() {
     assert_eq!(polled.unwrap(), 0);
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn consumer_protocol_leave_epoch_matches_membership() {
+    use krafka::consumer::GroupProtocol;
+    for (instance, expected) in [(None, -1), (Some("worker-1"), -2)] {
+        let broker = broker();
+        let (consumer, _) = group_consumer(&broker, |builder| {
+            let builder = builder.group_protocol(GroupProtocol::Consumer);
+            match instance {
+                Some(id) => builder.group_instance_id(id),
+                None => builder,
+            }
+        })
+        .await;
+        assert!(!consumer.assignment().await.is_empty());
+        consumer.close().await.unwrap();
+        let beats = broker.consumer_group_heartbeats();
+        let leave = beats.last().unwrap();
+        assert_eq!(leave.member_epoch, expected);
+        assert_eq!(leave.instance_id.as_deref(), instance);
+        assert_eq!(beats.iter().filter(|b| b.member_epoch < 0).count(), 1);
+    }
+}

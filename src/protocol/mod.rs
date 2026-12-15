@@ -482,20 +482,9 @@ api_versions! {
     "ListGroups" [16] => LIST_GROUPS_MIN = 1 ..= LIST_GROUPS_MAX = 5,
         "v3 flexible, v4 state filter (KIP-518), v5 type filter (KIP-848)";
 
-    "ApiVersions" [18] cfg(not(feature = "unstable-protocol")) => API_VERSIONS_MIN = 0 ..= API_VERSIONS_MAX = 4,
-        "v3 flexible (KIP-511 client software name), v4 SupportedFeatures fix (KAFKA-17011)",
-        { "ApiVersions is the bootstrap API: its version cannot be negotiated from a \
-           previous ApiVersions response, so the client sends this ceiling and falls \
-           back on UNSUPPORTED_VERSION. The ceiling is therefore the *highest version a \
-           released broker supports*, not the highest this crate can encode — sending \
-           v5 to a Kafka 4.x broker would cost a rejected round trip on every single \
-           connection. v5 (KIP-1242) is available behind `unstable-protocol`." };
-
-    "ApiVersions" [18] cfg(feature = "unstable-protocol") => API_VERSIONS_MIN = 0 ..= API_VERSIONS_MAX = 5,
-        "v3 flexible (KIP-511), v4 SupportedFeatures fix (KAFKA-17011), v5 ClusterId/NodeId (KIP-1242, unstable)",
-        { "v5 targets unreleased Kafka builds. Against a broker that does not implement \
-           it the handshake costs one extra rejected round trip per connection before \
-           falling back — which is why it is not the default ceiling." };
+    "ApiVersions" [18] => API_VERSIONS_MIN = 0 ..= API_VERSIONS_MAX = 5,
+        "v3 client software, v4 SupportedFeatures fix, v5 cluster and node validation (KIP-1242)",
+        { "Start at v5. Fall back only on UNSUPPORTED_VERSION." };
 
     "CreateTopics" [19] => CREATE_TOPICS_MIN = 2 ..= CREATE_TOPICS_MAX = 7,
         "v5 flexible, v7 topic_id in response (KIP-464, KIP-525)",
@@ -537,8 +526,8 @@ api_versions! {
         { "Kafka 4.0 removed v0. v2 shipped in Kafka 4.2; the field is `ignorable`, \
            so a v2-capable broker tolerates the default of 0 (legacy TV0/TV1)." };
 
-    "TxnOffsetCommit" [28] => TXN_OFFSET_COMMIT_MIN = 0 ..= TXN_OFFSET_COMMIT_MAX = 5,
-        "v2 leader epoch, v3 flexible + consumer fields, v4–v5 abortable-transaction errors (KIP-890)";
+    "TxnOffsetCommit" [28] => TXN_OFFSET_COMMIT_MIN = 0 ..= TXN_OFFSET_COMMIT_MAX = 6,
+        "v2 leader epoch, v3 flexible + consumer fields, v4–v5 abortable-transaction errors (KIP-890), v6 topic IDs";
 
     "DescribeAcls" [29] => DESCRIBE_ACLS_MIN = 1 ..= DESCRIBE_ACLS_MAX = 3,
         "v2 flexible, v3 user resource type",
@@ -587,8 +576,8 @@ api_versions! {
         "v2 flexible, v3 token requester fields",
         { "Kafka 4.0 removed v0." };
 
-    "DeleteGroups" [42] => DELETE_GROUPS_MIN = 0 ..= DELETE_GROUPS_MAX = 2,
-        "v2 flexible encoding";
+    "DeleteGroups" [42] => DELETE_GROUPS_MIN = 0 ..= DELETE_GROUPS_MAX = 3,
+        "v2 flexible encoding, v3 per-group error message";
 
     "ElectLeaders" [43] => ELECT_LEADERS_MIN = 0 ..= ELECT_LEADERS_MAX = 2,
         "v0 preferred-only, v1 ElectionType (KIP-460), v2 flexible encoding";
@@ -688,8 +677,8 @@ api_versions! {
     // Streams-*runtime* API whose request carries the application topology; a
     // client that fabricated one would corrupt the topology metadata every
     // real member of the group shares. See `xtask/protocol_parity.py`.
-    "StreamsGroupDescribe" [89] => STREAMS_GROUP_DESCRIBE_MIN = 0 ..= STREAMS_GROUP_DESCRIBE_MAX = 0,
-        "v0 only (KIP-1071 Streams groups; observational — see DELIBERATE_GAPS for key 88)";
+    "StreamsGroupDescribe" [89] => STREAMS_GROUP_DESCRIBE_MIN = 0 ..= STREAMS_GROUP_DESCRIBE_MAX = 1,
+        "v1 optional topology description and assignor (KIP-1071 Streams groups; observational — see DELIBERATE_GAPS for key 88)";
 
     "DescribeShareGroupOffsets" [90] => DESCRIBE_SHARE_GROUP_OFFSETS_MIN = 0 ..= DESCRIBE_SHARE_GROUP_OFFSETS_MAX = 1,
         "v0 KIP-932 share-partition start offsets, v1 adds Lag (KIP-1226)",
@@ -705,6 +694,9 @@ api_versions! {
         "v0 only (KIP-932); deletes a share group's per-topic offset state",
         { "The group must be empty. Use after retiring a topic so the coordinator \
            stops carrying state for partitions that no longer exist." };
+
+    "UnregisterController" [94] => UNREGISTER_CONTROLLER_MIN = 0 ..= UNREGISTER_CONTROLLER_MAX = 0,
+        "v0 explicitly unregister an inactive controller";
 }
 
 #[cfg(test)]

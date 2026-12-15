@@ -7,14 +7,10 @@ weight = 75
 slug_id = "cloud"
 +++
 
-Connection recipes for managed Kafka services. Each one names the vendor page it
-follows and the date that page was read. Every recipe on this page is compiled
-by `just docs-test` (with `--all-features`); none of them is run against the
-service. When a vendor changes its endpoints or mechanisms, its page wins.
-
-All of these services require TLS, so every recipe ends in `with_tls(..)` or
-uses a constructor that implies it. The mechanisms themselves are described in
-[Authentication](@/docs/authentication.md).
+Use the bootstrap address and credentials from your service console.
+All recipes use TLS. Check the linked provider limits for your tier before
+deploying. The examples are compile-tested locally. For credential refresh
+and certificate settings, see [Authentication](@/docs/authentication.md).
 
 | Service | Mechanism | Port | krafka feature |
 |---|---|---|---|
@@ -24,17 +20,30 @@ uses a constructor that implies it. The mechanisms themselves are described in
 | Amazon MSK Serverless | AWS_MSK_IAM | from the console | `aws-msk` for the SDK credential chain |
 | Confluent Cloud | PLAIN (API key) or OAUTHBEARER | 9092 | `oauth-oidc` for the built-in token provider |
 
+## Diagnosing a rejected request
+
+| Signal | What to check first |
+|---|---|
+| `is_unsupported_version()` | Check whether the endpoint and service tier expose the requested API. Use classic group management when a newer group protocol is unavailable and classic semantics are suitable. |
+| `is_authentication_error()` | Check the listener, TLS trust, SASL mechanism, credential source and expiry. |
+| `is_authorization_error()` | Verify grants for the authenticated principal on the named topic, group, transactional ID or cluster. |
+| Timeout or lost connection | Check DNS, routing, network policy and broker logs before drawing a conclusion about feature support. |
+
+Preserve required durability and isolation. A classic consumer cannot replace
+share acknowledgement semantics. If the service enforces a client ID policy,
+configure its approved value on the [Kafka handle](@/docs/configuration.md#choosing-a-client-id).
+Confirm the ID in the service's group description or logs. Changing the ID
+cannot grant permissions.
+
 ## Azure Event Hubs
 
 Source: [Apache Kafka protocol support in Azure Event Hubs](https://learn.microsoft.com/en-us/azure/event-hubs/azure-event-hubs-apache-kafka-overview)
-and the [Event Hubs OAuth sample](https://github.com/Azure/azure-event-hubs-for-kafka/tree/master/tutorials/oauth/python),
-read 2026-10-09.
+and the [Event Hubs OAuth sample](https://github.com/Azure/azure-event-hubs-for-kafka/tree/master/tutorials/oauth/python).
 
 The Kafka endpoint is `<namespace>.servicebus.windows.net:9093`, over
-`SASL_SSL`. As of 2026-10-09 it exists on the Standard, Premium and Dedicated
-tiers, not Basic.
+`SASL_SSL`. Choose Standard, Premium or Dedicated for Kafka access.
 
-Platform limits that meet krafka's settings, as of 2026-10-09:
+Check these tier limits before connecting.
 
 - **Compression**: only `gzip`, and only on Premium and Dedicated. krafka's
   default (`Compression::None`) works on every tier; `Compression::Gzip` needs
@@ -91,14 +100,13 @@ let kafka = Kafka::builder("my-namespace.servicebus.windows.net:9093")
 
 The provider sends the client secret with HTTP Basic authentication, which the
 Entra ID token endpoint lists as `client_secret_basic` in its OpenID
-configuration (read 2026-10-09).
+configuration.
 
 ## Google Cloud Managed Service for Apache Kafka
 
 Source: [Authentication for Apache Kafka clients](https://docs.cloud.google.com/managed-service-for-apache-kafka/docs/authentication-kafka),
 [View a cluster](https://docs.cloud.google.com/managed-service-for-apache-kafka/docs/view-cluster)
-and Google's [`GcpLoginCallbackHandler`](https://github.com/googleapis/managedkafka/blob/main/kafka-java-auth/src/main/java/com/google/cloud/hosted/kafka/auth/GcpLoginCallbackHandler.java),
-read 2026-10-09.
+and Google's [`GcpLoginCallbackHandler`](https://github.com/googleapis/managedkafka/blob/main/kafka-java-auth/src/main/java/com/google/cloud/hosted/kafka/auth/GcpLoginCallbackHandler.java).
 
 The SASL bootstrap address is
 `bootstrap.<cluster>.<location>.managedkafka.<project>.cloud.goog:9092`.
@@ -115,7 +123,7 @@ base64url (unpadded) segments joined by `.`: the header
 `{"typ":"JWT","alg":"GOOG_OAUTH2_TOKEN"}`, the claims `exp`, `iat`,
 `scope: "kafka"` and `sub` (the principal's email), and the access token
 itself. The provider below builds the same string, so it is called again for
-every new connection and each one gets a current token.
+every new connection. The input must still be valid.
 
 ```rust,compile
 use base64::Engine as _;
@@ -124,10 +132,16 @@ use krafka::Kafka;
 use krafka::auth::{AuthConfig, CredentialProvider, OAuthBearerToken, TlsConfig};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A Google access token and its expiry in Unix seconds, from Application
-/// Default Credentials (an ADC library, or the metadata server on GCE/GKE).
-async fn google_access_token() -> krafka::Result<(String, u64)> {
-    todo!("fetch an access token with the cloud-platform scope")
+// Local demo. Use a refreshing ADC provider for a long-running service.
+fn google_access_token() -> krafka::Result<(String, u64)> {
+    let token = std::env::var("GOOGLE_ACCESS_TOKEN")
+        .ok().filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| krafka::error::KrafkaError::auth("missing GOOGLE_ACCESS_TOKEN"))?;
+    let expiry = std::env::var("GOOGLE_TOKEN_EXPIRY_SECONDS")
+        .ok().and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s <= (i64::MAX / 1000) as u64)
+        .ok_or_else(|| krafka::error::KrafkaError::auth("invalid token expiry"))?;
+    Ok((token, expiry))
 }
 
 struct GoogleManagedKafka {
@@ -137,8 +151,11 @@ struct GoogleManagedKafka {
 
 impl CredentialProvider<OAuthBearerToken> for GoogleManagedKafka {
     async fn credentials(&self) -> krafka::Result<OAuthBearerToken> {
-        let (access_token, expires_at) = google_access_token().await?;
+        let (access_token, expires_at) = google_access_token()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if expires_at <= now {
+            return Err(krafka::error::KrafkaError::auth("expired Google access token"));
+        }
         let header = r#"{"typ":"JWT","alg":"GOOG_OAUTH2_TOKEN"}"#;
         let claims = serde_json::json!({
             "exp": expires_at,
@@ -164,6 +181,12 @@ let kafka = Kafka::builder("bootstrap.my-cluster.us-central1.managedkafka.my-pro
     .connect()
     .await?;
 ```
+
+For a short local run, supply `GOOGLE_ACCESS_TOKEN` and
+`GOOGLE_TOKEN_EXPIRY_SECONDS` (Unix seconds) before starting the process.
+Use the matching principal and cloud-platform scope. A running process does
+not inherit later shell changes. For a service replace the two environment
+reads with a refreshing Application Default Credentials provider.
 
 The snippet uses `base64` and `serde_json` (`cargo add base64 serde_json`).
 
@@ -198,27 +221,27 @@ password.
 
 Source: [Port information](https://docs.aws.amazon.com/msk/latest/developerguide/port-info.html),
 [What is MSK Serverless?](https://docs.aws.amazon.com/msk/latest/developerguide/serverless.html)
-and [Configuration properties for MSK Serverless clusters](https://docs.aws.amazon.com/msk/latest/developerguide/serverless-config.html),
-read 2026-10-09.
+and [Configuration properties for MSK Serverless clusters](https://docs.aws.amazon.com/msk/latest/developerguide/serverless-config.html).
 
-Ports from inside AWS, as of 2026-10-09: IAM 9098, SASL/SCRAM 9096 (public
-access: 9198 and 9196; IPv6: 20098 and 20096).
+Inside AWS, use port 9098 for IAM or 9096 for SCRAM. For public access or IPv6, use the matching bootstrap string from MSK.
 
 ### Provisioned, IAM
 
-The `aws-msk` feature loads credentials from the AWS SDK default chain
-(environment, shared config, SSO, ECS/EC2 roles, EKS web identity). Passing it
-as a provider resolves credentials on every new connection, so temporary
-credentials are refreshed. `aws_msk_iam_provider` always uses `SASL_SSL`.
+Enable `aws-msk` to use the SDK default chain with TLS. Krafka resolves
+temporary credentials on each new connection. On EKS, follow the
+[Pod Identity setup and session rotation guide](@/docs/authentication.md#eks-pod-identity).
+The SDK and signing checks use a local agent and TLS broker fixture. No live
+EKS or MSK deployment is required to run them. Run
+`cargo test --all-features --lib eks_pod_identity_rotates_msk_session_credentials`.
+Cloud networking, role associations and MSK authorization remain unverified
+by this test.
 
 ```rust,compile
 use krafka::Kafka;
-use krafka::auth::{AuthConfig, AwsMskIamCredentials};
+use krafka::auth::AuthConfig;
 
 let kafka = Kafka::builder("b-1.my-cluster.abc123.c2.kafka.eu-central-1.amazonaws.com:9098")
-    .security(AuthConfig::aws_msk_iam_provider(|| async {
-        AwsMskIamCredentials::from_default_chain("eu-central-1").await
-    }))
+    .security(AuthConfig::aws_msk_iam_default_chain("eu-central-1"))
     .connect()
     .await?;
 ```
@@ -253,31 +276,26 @@ The recipe is the provisioned IAM one with the bootstrap address the console or
 
 ```rust,compile
 use krafka::Kafka;
-use krafka::auth::{AuthConfig, AwsMskIamCredentials};
+use krafka::auth::AuthConfig;
 
 let bootstrap = std::env::var("MSK_BOOTSTRAP").expect("MSK_BOOTSTRAP required");
 
 let kafka = Kafka::builder(bootstrap)
-    .security(AuthConfig::aws_msk_iam_provider(|| async {
-        AwsMskIamCredentials::from_default_chain("eu-central-1").await
-    }))
+    .security(AuthConfig::aws_msk_iam_default_chain("eu-central-1"))
     .connect()
     .await?;
 ```
 
-As of 2026-10-09 a Serverless topic's `max.message.bytes` defaults to
-1048588 bytes and can be raised to at most 8 MiB; only a fixed list of topic
-configs can be set (`segment.bytes`, for example, cannot).
+Check the Serverless topic limit for `max.message.bytes` before increasing producer request sizes.
 
 ## Confluent Cloud
 
 Source: [Configure clients for Confluent Cloud](https://docs.confluent.io/cloud/current/client-apps/config-client.html),
 [Use OAuth/OIDC to authenticate to Confluent Cloud](https://docs.confluent.io/cloud/current/security/authenticate/workload-identities/identity-providers/oauth/overview.html)
-and the [OAuth configuration reference](https://docs.confluent.io/cloud/current/security/authenticate/workload-identities/identity-providers/oauth/clients/configuration-reference.html),
-read 2026-10-09.
+and the [OAuth configuration reference](https://docs.confluent.io/cloud/current/security/authenticate/workload-identities/identity-providers/oauth/clients/configuration-reference.html).
 
 The bootstrap address is `<cluster>.<region>.<cloud>.confluent.cloud:9092`
-over `SASL_SSL`. As of 2026-10-09 clients must support TLS 1.2 and either PLAIN
+over `SASL_SSL`. Clients must support TLS 1.2 and either PLAIN
 or OAUTHBEARER.
 
 ### API key (PLAIN)
@@ -300,7 +318,7 @@ let kafka = Kafka::builder("pkc-xxxxx.us-east-1.aws.confluent.cloud:9092")
 ### OAuth (OAUTHBEARER)
 
 The token comes from your own identity provider, registered with Confluent
-Cloud. Confluent reads two SASL extensions, as of 2026-10-09:
+Cloud. Supply both SASL extensions.
 
 - `logicalCluster` (the `lkc-…` cluster ID): not required on Dedicated,
   Freight, and Enterprise clusters reached through an `lkc-` bootstrap URL;

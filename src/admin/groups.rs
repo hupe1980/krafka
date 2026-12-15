@@ -290,7 +290,7 @@ impl AdminClient {
                     Ok(response
                         .results
                         .into_iter()
-                        .map(|r| (r.group_id, answer(r.error_code, None)))
+                        .map(|r| (r.group_id, answer(r.error_code, r.error_message)))
                         .collect())
                 },
             )

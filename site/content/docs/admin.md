@@ -492,6 +492,13 @@ for (tp, result) in &offsets {
 
 ## Streams groups (KIP-1071)
 
+To inspect the full processing graph on Kafka 4.4+, pass
+`DescribeStreamsGroupsOptions::default().include_topology_description(true)`.
+Check `topology_description` for `Available`, `NotStored`, `Error` or
+`NotRequested`. The available graph includes source topics, state stores,
+downstream nodes and global stores. An explicit request fails on older
+coordinators. The default keeps the smaller response.
+
 `describe_streams_groups` returns a Streams application's topology, members,
 task assignments and offsets (Kafka 4.1+). It only reads: krafka cannot join a
 Streams group.
@@ -625,6 +632,27 @@ println!("{:?}", quotas.get(&alice));
 ```
 
 A value of `None` in an alteration removes that quota.
+
+## Coordinator lookups
+
+Pass multiple group IDs in one admin call. On brokers supporting
+`FindCoordinator` v4 or later, krafka deduplicates keys and looks up up to
+256 at once. Group IDs and transactional IDs use separate requests.
+Responses are matched by key, so broker reply order does not matter.
+Older brokers receive one lookup per key. A coordinator move invalidates
+the affected route, and completed operations keep their results.
+
+## Controller registrations
+
+Kafka 4.4 adds `AdminClient::unregister_controller`. This operation removes
+an inactive controller registration and requires an explicit controller ID
+and `UnregisterControllerOptions`. Verify the ID against quorum membership
+before calling. A broker ID from cluster discovery is insufficient.
+An active controller rejects removal. If the connection drops before the
+reply, inspect the quorum before deciding whether to retry.
+
+Group deletion on Kafka 4.4 preserves each failed group's broker message
+alongside its error code. Treat diagnostic text as untrusted input.
 
 ## Features (KIP-584)
 

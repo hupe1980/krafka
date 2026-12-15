@@ -80,8 +80,9 @@ pub use crate::protocol::{
     ConfigResourceType, DescribedStreamsGroup, ElectionType, FeatureUpdateKey, FeatureUpgradeType,
     FinalizedFeature, ListedConfigResource, ScramCredentialDeletion, ScramCredentialUpsertion,
     ShareGroupDescription, ShareGroupMember, ShareTopicAssignment, StreamsAssignment,
-    StreamsEndpoint, StreamsGroupMember, StreamsKeyValue, StreamsSubtopology, StreamsTaskIds,
-    StreamsTaskOffset, StreamsTopicInfo, StreamsTopology, SupportedFeature,
+    StreamsEndpoint, StreamsGroupMember, StreamsKeyValue, StreamsNode, StreamsSubtopology,
+    StreamsTaskIds, StreamsTaskOffset, StreamsTopicInfo, StreamsTopology,
+    StreamsTopologyDescription, SupportedFeature,
 };
 
 /// Declare an operation's options struct: a `timeout` plus the listed
@@ -159,7 +160,9 @@ pub use configs::{
     ConfigSynonymEntry, ConfigValue, DescribeClusterOptions, DescribeConfigsOptions,
     IncrementalAlterConfigsOptions, ListConfigResourcesOptions,
 };
-pub use features::{DescribeFeaturesOptions, FeatureMetadata, UpdateFeaturesOptions};
+pub use features::{
+    DescribeFeaturesOptions, FeatureMetadata, UnregisterControllerOptions, UpdateFeaturesOptions,
+};
 pub use group_offsets::{
     AlterConsumerGroupOffsetsOptions, ConsumerGroupLag, ConsumerGroupLagOptions,
     DeleteConsumerGroupOffsetsOptions, GroupOffset, ListConsumerGroupOffsetsOptions,

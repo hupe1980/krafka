@@ -38,6 +38,7 @@ mod rebalance;
 mod record;
 mod state;
 mod stream;
+mod typed;
 
 pub mod compacted;
 
@@ -56,6 +57,7 @@ pub use rebalance::{ConsumerRebalanceListener, NoOpRebalanceListener};
 pub(crate) use record::headers_from_wire;
 pub use record::{ConsumerRecord, TimestampType, TopicPartition};
 pub use stream::ConsumerStream;
+pub use typed::TypedConsumer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -692,6 +694,15 @@ impl Consumer {
     /// # }
     /// ```
     pub async fn poll(&self, timeout: Duration) -> Result<Vec<ConsumerRecord>> {
+        self.poll_with(timeout, |max| std::future::ready(self.deliver(max)))
+            .await
+    }
+
+    async fn poll_with<T, F: Future<Output = Result<Vec<T>>>>(
+        &self,
+        timeout: Duration,
+        deliver: impl Fn(usize) -> F,
+    ) -> Result<Vec<T>> {
         let max = if self.config.max_poll_records > 0 {
             self.config.max_poll_records as usize
         } else {
@@ -699,7 +710,7 @@ impl Consumer {
         };
         let span = self.poll_span();
         let result = self
-            .poll_records(max, timeout)
+            .poll_records(max, timeout, &deliver)
             .instrument(span.clone())
             .await;
         crate::tracing_ext::record_poll_outcome(&span, result.as_ref().map(Vec::len));
@@ -714,6 +725,9 @@ impl Consumer {
             self.metrics_source.client_id(),
         );
         if !span.is_disabled() {
+            if let Some(id) = self.metrics_source.cluster_id() {
+                span.record("kafka.cluster.id", id);
+            }
             let state = self.state.lock();
             crate::tracing_ext::record_destination(
                 &span,
@@ -725,13 +739,19 @@ impl Consumer {
     }
 
     /// Poll for at most `max` records.
-    async fn poll_records(&self, max: usize, timeout: Duration) -> Result<Vec<ConsumerRecord>> {
+    async fn poll_records<T, F: Future<Output = Result<Vec<T>>>>(
+        &self,
+        max: usize,
+        timeout: Duration,
+        deliver: &impl Fn(usize) -> F,
+    ) -> Result<Vec<T>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(KrafkaError::closed("consumer is closed"));
         }
         if self.wakeup_flag.swap(false, Ordering::AcqRel) {
             return Err(KrafkaError::Wakeup);
         }
+        let _polling = self.metrics.polling.enter();
         let _poll_timer = self.metrics.poll_latency.start();
         self.metrics.polls.inc();
         let deadline = Instant::now() + timeout;
@@ -742,11 +762,17 @@ impl Consumer {
         }
 
         loop {
-            let records = self.deliver(max)?;
+            if self.delivery_interrupted() {
+                break;
+            }
+            let records = deliver(max).await?;
             if !records.is_empty() {
                 return Ok(records);
             }
 
+            if self.delivery_interrupted() {
+                break;
+            }
             self.update_positions(None).await?;
             self.validate_positions().await;
 
@@ -821,6 +847,12 @@ impl Consumer {
         Ok(Vec::new())
     }
 
+    fn delivery_interrupted(&self) -> bool {
+        self.group_coordinator
+            .as_ref()
+            .is_some_and(|group| group.delivery_interrupted())
+    }
+
     /// Hand out up to `max` buffered records.
     ///
     /// The records leave the buffer inside a [`DeliveryGuard`]; deserializers
@@ -838,7 +870,8 @@ impl Consumer {
         let mut failure = None;
 
         if self.key_deserializer.is_some() || self.value_deserializer.is_some() {
-            let mut decoded: Vec<(Option<Bytes>, Option<Bytes>)> = Vec::new();
+            let _decoding = self.metrics.decoding.enter();
+            let mut decoded = Vec::with_capacity(handed_out);
             for record in guard.records_mut().iter() {
                 match self.deserialize(record) {
                     Ok(pair) => decoded.push(pair),
@@ -856,6 +889,15 @@ impl Consumer {
         }
 
         let records = guard.finish(handed_out);
+        self.observe_delivery(&records, failure)?;
+        Ok(records)
+    }
+
+    fn observe_delivery(
+        &self,
+        records: &[ConsumerRecord],
+        failure: Option<KrafkaError>,
+    ) -> Result<()> {
         self.update_gauges();
         if let Some(error) = failure
             && records.is_empty()
@@ -869,9 +911,9 @@ impl Consumer {
                 .map(|r| r.value.as_ref().map_or(0, |v| v.len() as u64))
                 .sum();
             self.metrics.record_receive(records.len() as u64, bytes);
-            crate::interceptor::safe_on_consume(&*self.interceptor, &records);
+            crate::interceptor::safe_on_consume(&*self.interceptor, records);
         }
-        Ok(records)
+        Ok(())
     }
 
     /// Run the configured deserializers over one record's key and value.
@@ -886,7 +928,7 @@ impl Consumer {
                             record.partition,
                             record.offset,
                             if is_key { "key" } else { "value" },
-                            e.to_string(),
+                            e,
                         )
                     })
             };
@@ -921,8 +963,16 @@ impl Consumer {
     /// loses no record and moves no position; the next call returns the record
     /// it would have.
     pub async fn recv(&self) -> Result<Option<ConsumerRecord>> {
+        self.recv_with(|max| std::future::ready(self.deliver(max)))
+            .await
+    }
+
+    async fn recv_with<T, F: Future<Output = Result<Vec<T>>>>(
+        &self,
+        deliver: impl Fn(usize) -> F,
+    ) -> Result<Option<T>> {
         let span = self.poll_span();
-        let result = self.recv_one().instrument(span.clone()).await;
+        let result = self.recv_one(&deliver).instrument(span.clone()).await;
         crate::tracing_ext::record_poll_outcome(
             &span,
             result.as_ref().map(|record| usize::from(record.is_some())),
@@ -930,12 +980,15 @@ impl Consumer {
         result
     }
 
-    async fn recv_one(&self) -> Result<Option<ConsumerRecord>> {
+    async fn recv_one<T, F: Future<Output = Result<Vec<T>>>>(
+        &self,
+        deliver: &impl Fn(usize) -> F,
+    ) -> Result<Option<T>> {
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            match self.poll_records(1, Duration::from_secs(1)).await {
+            match self.poll_records(1, Duration::from_secs(1), deliver).await {
                 Ok(mut records) if !records.is_empty() => return Ok(Some(records.swap_remove(0))),
                 Ok(_) => continue,
                 Err(_) if self.closed.load(Ordering::SeqCst) => return Ok(None),
@@ -1204,6 +1257,7 @@ impl Consumer {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.wakeup_notify.notify_waiters();
         let commit_result = if self.config.enable_auto_commit {
             self.commit().await
         } else {

@@ -167,14 +167,20 @@ impl<'a> SendObligation<'a> {
     ///
     /// The first `.await` that does not complete at once starts the send's
     /// `max_block` budget (see [`remaining`](Self::remaining)).
-    pub(crate) async fn suspend<T>(&mut self, fut: impl std::future::Future<Output = T>) -> T {
+    pub(crate) async fn suspend<T>(
+        &mut self,
+        admission: &crate::metrics::ActivityRecorder,
+        fut: impl std::future::Future<Output = T>,
+    ) -> T {
         self.suspended = true;
         let mut fut = std::pin::pin!(fut);
         let blocked_since = &mut self.blocked_since;
+        let mut active = None;
         let output = std::future::poll_fn(|cx| {
             let poll = fut.as_mut().poll(cx);
-            if poll.is_pending() && blocked_since.is_none() {
-                *blocked_since = Some(Instant::now());
+            if poll.is_pending() {
+                blocked_since.get_or_insert_with(Instant::now);
+                active.get_or_insert_with(|| admission.enter());
             }
             poll
         })
@@ -287,6 +293,11 @@ where
     let mut obligation =
         SendObligation::on_send(interceptor, accumulator.topics(), &mut record, client_id)?;
 
+    if !obligation.span.is_disabled()
+        && let Some(id) = metadata.cluster_id()
+    {
+        obligation.span.record("kafka.cluster.id", id.as_str());
+    }
     if let Err(error) = record.validate() {
         return Err(obligation.fail(UNKNOWN_PARTITION, &record.headers, error));
     }
@@ -297,15 +308,18 @@ where
     let record = routed.record;
 
     let partition = match obligation
-        .suspend(resolve_partition(
-            metadata,
-            partitioning,
-            &topic,
-            record.key_bytes(),
-            routed.partition,
-            record_size,
-            obligation.remaining(max_block),
-        ))
+        .suspend(
+            accumulator.admission(),
+            resolve_partition(
+                metadata,
+                partitioning,
+                &topic,
+                record.key_bytes(),
+                routed.partition,
+                record_size,
+                obligation.remaining(max_block),
+            ),
+        )
         .await
     {
         Ok(partition) => partition,
@@ -317,7 +331,10 @@ where
     );
 
     if let Err(error) = obligation
-        .suspend(register(TopicHandle::clone(&topic), partition))
+        .suspend(
+            accumulator.admission(),
+            register(TopicHandle::clone(&topic), partition),
+        )
         .await
     {
         return Err(obligation.fail(partition, &record.headers, error));

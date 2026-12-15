@@ -58,11 +58,17 @@ impl FindCoordinatorRequest {
     /// compact array. We encode our single key as a one-element array.
     /// v5 (KIP-890) and v6 (KIP-932) share the same wire format.
     pub fn encode_v4(&self, buf: &mut impl BufMut) -> Result<()> {
-        self.key_type.encode(buf);
-        // CoordinatorKeys: compact array of strings — varint encodes count + 1.
-        // This is []string (primitive), not []struct, so no per-element tagged fields.
-        encode_compact_array_len(1, buf)?;
-        KafkaString::new(&self.key).try_encode_compact(buf)?;
+        Self::encode_keys(buf, self.key_type, &[self.key.as_str()])
+    }
+
+    pub(crate) fn encode_keys(buf: &mut impl BufMut, kind: i8, keys: &[&str]) -> Result<()> {
+        kind.encode(buf);
+        encode_compact_array_len(keys.len(), buf)?;
+        for key in keys {
+            // A compact string is a compact array of UTF-8 bytes.
+            encode_compact_array_len(key.len(), buf)?;
+            buf.put_slice(key.as_bytes());
+        }
         // Top-level tagged fields.
         TaggedFields::default().try_encode(buf)?;
         Ok(())
@@ -84,14 +90,6 @@ pub struct FindCoordinatorResponse {
     pub host: String,
     /// Coordinator port.
     pub port: i32,
-}
-
-struct BatchedCoordinatorEntry {
-    node_id: i32,
-    host: String,
-    port: i32,
-    error_code: ErrorCode,
-    error_message: Option<String>,
 }
 
 impl FindCoordinatorResponse {
@@ -134,61 +132,83 @@ impl FindCoordinatorResponse {
         })
     }
 
-    fn decode_batched_coordinator(buf: &mut impl Buf) -> Result<BatchedCoordinatorEntry> {
-        let _ = non_nullable_string("coordinator key", KafkaString::decode_compact(buf)?.0)?;
+    fn read_entry(buf: &mut impl Buf, throttle_time_ms: i32) -> Result<(String, Self)> {
+        let key = non_nullable_string("coordinator key", KafkaString::decode_compact(buf)?.0)?;
         let node_id = i32::decode(buf)?;
         let host = non_nullable_string("coordinator host", KafkaString::decode_compact(buf)?.0)?;
         let port = i32::decode(buf)?;
         let error_code = ErrorCode::from_i16(i16::decode(buf)?);
         let error_message = KafkaString::decode_compact(buf)?.0;
-        let _ = TaggedFields::decode(buf)?;
-
-        Ok(BatchedCoordinatorEntry {
-            node_id,
-            host,
-            port,
-            error_code,
-            error_message,
-        })
+        TaggedFields::decode(buf)?;
+        Ok((
+            key,
+            Self {
+                throttle_time_ms,
+                node_id,
+                host,
+                port,
+                error_code,
+                error_message,
+            },
+        ))
     }
 
-    /// Decode from version 4–6 (batched coordinators array, KIP-699).
-    ///
-    /// v4 returns a compact `Coordinators` array. We extract the first entry.
-    /// v5 (KIP-890) and v6 (KIP-932) share the same wire format.
+    /// Decode the response to a single-key v4–v6 lookup.
     pub fn decode_v4(buf: &mut impl Buf) -> Result<Self> {
-        let throttle_time_ms = i32::decode(buf)?;
+        let throttle = i32::decode(buf)?;
         let count = check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
         if count == 0 {
-            let _ = TaggedFields::decode(buf)?;
             return Err(KrafkaError::protocol_kind(
                 ProtocolErrorKind::Malformed,
                 "FindCoordinator v4: empty coordinators array",
             ));
         }
-
-        let BatchedCoordinatorEntry {
-            node_id,
-            host,
-            port,
-            error_code,
-            error_message,
-        } = Self::decode_batched_coordinator(buf)?;
-
-        // Skip remaining coordinators
+        let (_, reply) = Self::read_entry(buf, throttle)?;
         for _ in 1..count {
-            let _ = Self::decode_batched_coordinator(buf)?;
+            Self::read_entry(buf, throttle)?;
         }
-        let _ = TaggedFields::decode(buf)?;
+        TaggedFields::decode(buf)?;
+        if count != 1 {
+            return Err(KrafkaError::protocol_kind(
+                ProtocolErrorKind::Malformed,
+                "unexpected extra coordinator",
+            ));
+        }
+        Ok(reply)
+    }
 
-        Ok(Self {
-            throttle_time_ms,
-            error_code,
-            error_message,
-            node_id,
-            host,
-            port,
-        })
+    /// Resolve in request order. Allocation is bounded by the local page.
+    pub(crate) fn decode_keys(buf: &mut impl Buf, keys: &[&str]) -> Result<Vec<Self>> {
+        let throttle = i32::decode(buf)?;
+        let count = check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
+        let invalid = || {
+            KrafkaError::protocol_kind(
+                ProtocolErrorKind::Malformed,
+                "FindCoordinator results do not match requested keys",
+            )
+        };
+        if count != keys.len() {
+            return Err(invalid());
+        }
+        if let [expected] = keys {
+            let (key, value) = Self::read_entry(buf, throttle)?;
+            if key != *expected {
+                return Err(invalid());
+            }
+            TaggedFields::decode(buf)?;
+            return Ok(vec![value]);
+        }
+        let mut results = std::collections::HashMap::with_capacity(count);
+        for _ in 0..count {
+            let (key, value) = Self::read_entry(buf, throttle)?;
+            if results.insert(key, value).is_some() {
+                return Err(invalid());
+            }
+        }
+        TaggedFields::decode(buf)?;
+        keys.iter()
+            .map(|key| results.remove(*key).ok_or_else(invalid))
+            .collect()
     }
 }
 
@@ -574,5 +594,29 @@ mod tests {
         assert_eq!(resp.node_id, 7);
         assert_eq!(resp.host, "host-7");
         assert_eq!(resp.port, 9092);
+    }
+    #[test]
+    fn batched_keys_require_an_exact_permutation() {
+        let keys = ["a", "b"];
+        let response = |names: &[u8]| {
+            let mut buf = BytesMut::new();
+            buf.put_i32(0);
+            buf.put_u8(names.len() as u8 + 1);
+            for &key in names {
+                buf.put_slice(&[2, key]);
+                buf.put_i32(i32::from(key));
+                buf.put_slice(&[2, b'h']);
+                buf.put_i32(9092);
+                buf.put_slice(&[0, 0, 0, 0]);
+            }
+            buf.put_u8(0);
+            FindCoordinatorResponse::decode_keys(&mut buf, &keys)
+        };
+        for bad in [b"a".as_slice(), b"aa", b"bc"] {
+            assert!(response(bad).is_err());
+        }
+        let reply = response(b"ba").unwrap();
+        assert_eq!(reply[0].node_id, 97);
+        assert_eq!(reply[1].node_id, 98);
     }
 }

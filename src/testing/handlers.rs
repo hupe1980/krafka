@@ -144,10 +144,12 @@ pub(crate) fn dispatch(
     }
     match api_key {
         ApiKey::ApiVersions => api_versions(api_version, state, out),
-        ApiKey::Metadata => metadata(body, state, out),
+        ApiKey::Metadata => metadata(body, api_version, state, out),
         ApiKey::Produce => produce(body, api_version, node_id, state, out),
         ApiKey::ListOffsets => list_offsets(body, api_version, node_id, state, out),
-        ApiKey::FindCoordinator => find_coordinator(body, state, out),
+        ApiKey::FindCoordinator => {
+            find_coordinator(body, api_version, Some(state), ErrorCode::None, out)
+        }
         ApiKey::JoinGroup => join_group(body, node_id, client_id, state, out),
         ApiKey::SyncGroup => sync_group(body, node_id, state, out),
         ApiKey::Heartbeat => heartbeat(body, node_id, state, out),
@@ -158,7 +160,7 @@ pub(crate) fn dispatch(
         ApiKey::InitProducerId => init_producer_id(body, api_version, node_id, state, out),
         ApiKey::AddPartitionsToTxn => add_partitions_to_txn(body, api_version, node_id, state, out),
         ApiKey::AddOffsetsToTxn => add_offsets_to_txn(body, api_version, node_id, state, out),
-        ApiKey::TxnOffsetCommit => txn_offset_commit(body, node_id, state, out),
+        ApiKey::TxnOffsetCommit => txn_offset_commit(body, api_version, node_id, state, out),
         ApiKey::EndTxn => end_txn(body, api_version, node_id, state, out),
         ApiKey::CreateTopics => create_topics(body, node_id, state, out),
         ApiKey::DeleteTopics => delete_topics(body, node_id, state, out),
@@ -196,6 +198,7 @@ pub(crate) fn sasl_handshake(body: &mut Bytes, out: &mut BytesMut) -> Result<()>
 pub(crate) fn sasl_authenticate(
     body: &mut Bytes,
     credentials: &(String, String),
+    lifetime_ms: i64,
     out: &mut BytesMut,
 ) -> Result<bool> {
     let auth = crate::protocol::KafkaBytes::decode(body)?
@@ -211,7 +214,7 @@ pub(crate) fn sasl_authenticate(
         write_string(out, "Authentication failed: invalid credentials")?;
     }
     0i32.encode(out); // empty auth bytes
-    0i64.encode(out); // session_lifetime_ms
+    lifetime_ms.encode(out); // session_lifetime_ms
     Ok(ok)
 }
 
@@ -297,7 +300,9 @@ pub(crate) fn dispatch_error(
                 out.put_i32(i32::MIN); // topic_authorized_operations
                 write_empty_tagged_fields(out)?;
             }
-            // v12 drops cluster_authorized_operations.
+            if api_version >= 13 {
+                write_error(out, code);
+            }
             write_empty_tagged_fields(out)
         }
         ApiKey::Produce => {
@@ -349,10 +354,7 @@ pub(crate) fn dispatch_error(
                 .collect();
             write_list_offsets_response(out, api_version, &topics)
         }
-        ApiKey::FindCoordinator => {
-            let _ = FindCoordinatorReq::read(body)?;
-            write_find_coordinator(out, code, -1, "", -1)
-        }
+        ApiKey::FindCoordinator => find_coordinator(body, api_version, None, code, out),
         ApiKey::JoinGroup => {
             let req = JoinGroupReq::read(body)?;
             out.put_i32(0);
@@ -428,27 +430,8 @@ pub(crate) fn dispatch_error(
             Ok(())
         }
         ApiKey::TxnOffsetCommit => {
-            let req = TxnOffsetCommitReq::read(body)?;
-            let mut by_topic: Vec<(String, Vec<i32>)> = Vec::new();
-            for offset in req.offsets {
-                match by_topic.iter_mut().find(|(name, _)| *name == offset.topic) {
-                    Some((_, partitions)) => partitions.push(offset.partition),
-                    None => by_topic.push((offset.topic, vec![offset.partition])),
-                }
-            }
-            out.put_i32(0);
-            write_compact_array_len(out, by_topic.len())?;
-            for (topic, partitions) in &by_topic {
-                write_compact_string(out, topic)?;
-                write_compact_array_len(out, partitions.len())?;
-                for partition in partitions {
-                    out.put_i32(*partition);
-                    write_error(out, code);
-                    write_empty_tagged_fields(out)?;
-                }
-                write_empty_tagged_fields(out)?;
-            }
-            write_empty_tagged_fields(out)
+            let req = TxnOffsetCommitReq::read(body, api_version)?;
+            write_transactional_offsets(&req, code, out)
         }
         ApiKey::EndTxn => {
             let _ = EndTxnReq::read(body)?;
@@ -845,7 +828,12 @@ fn write_feature_tagged_fields(state: &ClusterState, out: &mut BytesMut) -> Resu
 // Metadata
 // ---------------------------------------------------------------------------
 
-fn metadata(body: &mut Bytes, state: &mut ClusterState, out: &mut BytesMut) -> Result<()> {
+fn metadata(
+    body: &mut Bytes,
+    version: i16,
+    state: &mut ClusterState,
+    out: &mut BytesMut,
+) -> Result<()> {
     let req = MetadataReq::read_v12(body)?;
 
     // Requested topics that do not exist are created when the cluster is in
@@ -923,7 +911,9 @@ fn metadata(body: &mut Bytes, state: &mut ClusterState, out: &mut BytesMut) -> R
         }
     }
 
-    // v12 drops cluster_authorized_operations (it existed only in v8-v10).
+    if version >= 13 {
+        write_error(out, ErrorCode::None);
+    }
     write_empty_tagged_fields(out)
 }
 
@@ -1452,12 +1442,12 @@ pub(crate) const HEARTBEAT_INTERVAL_MS: i32 = 1_000;
 /// default).
 const CONSUMER_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Acquisition-lock timeout reported in `ShareFetch` responses.
-///
-/// The fake broker never expires a lock — a record stays acquired until the
-/// client acknowledges it. This value is what a client would *see*, so a test
-/// can observe the field being carried; it is not a timer.
+/// Acquisition-lock timeout both advertised and enforced by the fake.
 pub(crate) const ACQUISITION_LOCK_TIMEOUT_MS: i32 = 30_000;
+
+fn share_deadline(now: tokio::time::Instant) -> tokio::time::Instant {
+    now + Duration::from_millis(ACQUISITION_LOCK_TIMEOUT_MS as u64)
+}
 
 /// Serve a KIP-848 `ConsumerGroupHeartbeat`.
 ///
@@ -2045,40 +2035,67 @@ fn first_at_or_after(
 /// `key_type` value for a transaction coordinator lookup.
 const COORDINATOR_TYPE_TRANSACTION: i8 = 1;
 
-fn find_coordinator(body: &mut Bytes, state: &mut ClusterState, out: &mut BytesMut) -> Result<()> {
-    let req = FindCoordinatorReq::read(body)?;
-
-    let node_id = if req.key_type == COORDINATOR_TYPE_TRANSACTION {
-        state.txn_coordinator(&req.key)
-    } else {
-        state.group_coordinator(&req.key)
-    };
-
-    match state.broker(node_id).filter(|b| b.online).cloned() {
-        Some(broker) => write_find_coordinator(
-            out,
-            ErrorCode::None,
-            broker.node_id,
-            &broker.host,
-            broker.port,
-        ),
-        None => write_find_coordinator(out, ErrorCode::CoordinatorNotAvailable, -1, "", -1),
-    }
-}
-
-fn write_find_coordinator(
+fn find_coordinator(
+    body: &mut Bytes,
+    version: i16,
+    state: Option<&ClusterState>,
+    error: ErrorCode,
     out: &mut BytesMut,
-    code: ErrorCode,
-    node_id: i32,
-    host: &str,
-    port: i32,
 ) -> Result<()> {
-    out.put_i32(0); // throttle_time_ms
-    write_error(out, code);
-    write_nullable_string(out, None)?; // error_message
-    out.put_i32(node_id);
-    write_string(out, host)?;
-    out.put_i32(port);
+    let req = FindCoordinatorReq::read(body, version)?;
+    out.put_i32(0);
+    if version >= 4 {
+        write_compact_array_len(out, req.keys.len())?;
+    }
+    // Reverse the reply so a positional client routes to the wrong node.
+    for key in req.keys.iter().rev() {
+        let node = state.and_then(|s| {
+            let id = if req.key_type == COORDINATOR_TYPE_TRANSACTION {
+                s.txn_coordinator(key)
+            } else {
+                s.group_coordinator(key)
+            };
+            s.broker(id).filter(|b| b.online)
+        });
+        let (code, id, host, port) = match node {
+            Some(b) => (ErrorCode::None, b.node_id, b.host.as_str(), b.port),
+            None => (
+                if error.is_ok() {
+                    ErrorCode::CoordinatorNotAvailable
+                } else {
+                    error
+                },
+                -1,
+                "",
+                -1,
+            ),
+        };
+        if version >= 4 {
+            write_compact_string(out, key)?;
+        } else {
+            write_error(out, code);
+            if version == 3 {
+                write_compact_nullable_string(out, None)?;
+            } else {
+                write_nullable_string(out, None)?;
+            }
+        }
+        out.put_i32(id);
+        if version >= 3 {
+            write_compact_string(out, host)?;
+        } else {
+            write_string(out, host)?;
+        }
+        out.put_i32(port);
+        if version >= 4 {
+            write_error(out, code);
+            write_compact_nullable_string(out, None)?;
+            write_empty_tagged_fields(out)?;
+        }
+    }
+    if version >= 3 {
+        write_empty_tagged_fields(out)?;
+    }
     Ok(())
 }
 
@@ -2887,7 +2904,7 @@ fn add_offsets_to_txn(
     Ok(())
 }
 
-/// Serve `TxnOffsetCommit` v3–v5.
+/// Serve `TxnOffsetCommit` v3–v6.
 ///
 /// The offsets are **staged**, not committed: they become visible to
 /// `OffsetFetch` only when `EndTxn(commit)` applies them. An aborted
@@ -2895,11 +2912,20 @@ fn add_offsets_to_txn(
 /// them — which is the half of exactly-once a produce-only test never reaches.
 fn txn_offset_commit(
     body: &mut Bytes,
+    version: i16,
     node_id: i32,
     state: &mut ClusterState,
     out: &mut BytesMut,
 ) -> Result<()> {
-    let req = TxnOffsetCommitReq::read(body)?;
+    let mut req = TxnOffsetCommitReq::read(body, version)?;
+    for item in &mut req.offsets {
+        if let Some(id) = item.topic_id {
+            let Some(name) = topic_name_for_id(state, id) else {
+                return write_transactional_offsets(&req, ErrorCode::UnknownTopicId, out);
+            };
+            item.topic = name;
+        }
+    }
 
     // Routed to the **group** coordinator, not the transaction coordinator.
     let rejection = coordinator_check(state, &req.group_id, node_id).or_else(|| {
@@ -2953,23 +2979,42 @@ fn txn_offset_commit(
         }
     }
 
-    // Response v3+: flexible, results grouped by topic.
-    let mut by_topic: Vec<(String, Vec<i32>)> = Vec::new();
-    for offset in &req.offsets {
-        match by_topic.iter_mut().find(|(name, _)| *name == offset.topic) {
-            Some((_, partitions)) => partitions.push(offset.partition),
-            None => by_topic.push((offset.topic.clone(), vec![offset.partition])),
-        }
-    }
+    write_transactional_offsets(&req, rejection.unwrap_or(ErrorCode::None), out)
+}
 
-    out.put_i32(0); // throttle_time_ms
-    write_compact_array_len(out, by_topic.len())?;
-    for (topic, partitions) in &by_topic {
-        KafkaString::new(topic).try_encode_compact(out)?;
-        write_compact_array_len(out, partitions.len())?;
-        for partition in partitions {
-            out.put_i32(*partition);
-            write_error(out, rejection.unwrap_or(ErrorCode::None));
+fn write_transactional_offsets(
+    req: &TxnOffsetCommitReq,
+    code: ErrorCode,
+    out: &mut BytesMut,
+) -> Result<()> {
+    // V6 returns the ID supplied by the caller even on UNKNOWN_TOPIC_ID.
+    let mut groups = std::collections::BTreeMap::new();
+    for offset in &req.offsets {
+        let key = (
+            offset.topic_id,
+            if offset.topic_id.is_some() {
+                ""
+            } else {
+                offset.topic.as_str()
+            },
+        );
+        groups
+            .entry(key)
+            .or_insert_with(Vec::new)
+            .push(offset.partition);
+    }
+    out.put_i32(0);
+    write_compact_array_len(out, groups.len())?;
+    for ((id, name), parts) in groups {
+        if let Some(id) = id {
+            out.put_slice(&id);
+        } else {
+            write_compact_string(out, name)?;
+        }
+        write_compact_array_len(out, parts.len())?;
+        for partition in parts {
+            out.put_i32(partition);
+            write_error(out, code);
             write_empty_tagged_fields(out)?;
         }
         write_empty_tagged_fields(out)?;
@@ -3381,26 +3426,26 @@ fn apply_share_acks(
     partition: i32,
     batches: &[ShareAckBatch],
 ) -> ErrorCode {
-    let mut plan: Vec<(i64, i8)> = Vec::new();
+    if batches.is_empty() {
+        return ErrorCode::None;
+    }
+    // Validate the wire shape before looking at ownership. Never expand a
+    // repeated type into an allocation sized by a caller-supplied offset.
+    let mut previous = -1;
     for batch in batches {
-        if batch.last_offset < batch.first_offset {
+        let types = &batch.acknowledge_types;
+        if batch.first_offset <= previous
+            || batch.last_offset < batch.first_offset
+            || types.is_empty()
+            || (types.len() != 1
+                && batch.last_offset - batch.first_offset != (types.len() - 1) as i64)
+            || types
+                .iter()
+                .any(|&t| !(0..=4).contains(&t) || (t == 4 && api_version < 2))
+        {
             return ErrorCode::InvalidRequest;
         }
-        let span = batch.last_offset - batch.first_offset + 1;
-        let types: Vec<i8> = match batch.acknowledge_types.len() {
-            1 => vec![batch.acknowledge_types[0]; span as usize],
-            n if n as i64 == span => batch.acknowledge_types.clone(),
-            _ => return ErrorCode::InvalidRequest,
-        };
-        for (i, &ack_type) in types.iter().enumerate() {
-            if !(0..=4).contains(&ack_type) || (ack_type == 4 && api_version < 2) {
-                return ErrorCode::InvalidRequest;
-            }
-            plan.push((batch.first_offset + i as i64, ack_type));
-        }
-    }
-    if plan.is_empty() {
-        return ErrorCode::None;
+        previous = batch.last_offset;
     }
     let share_partition = state
         .share_groups
@@ -3409,14 +3454,25 @@ fn apply_share_acks(
         .partitions
         .entry((topic.to_string(), partition))
         .or_default();
-    if !plan
-        .iter()
-        .all(|&(offset, _)| share_partition.held_by(offset, offset, member_id))
-    {
-        return ErrorCode::InvalidRecordState;
+    let now = tokio::time::Instant::now();
+    share_partition.expire(now);
+    // Disjoint ordered ranges bound validation by the number of held
+    // records. Stop at the first missing offset and apply nothing on error.
+    for batch in batches {
+        if !share_partition.held_by(batch.first_offset, batch.last_offset, member_id) {
+            return ErrorCode::InvalidRecordState;
+        }
     }
-    for (offset, ack_type) in plan {
-        share_partition.acknowledge(offset, ack_type);
+    let deadline = share_deadline(now);
+    for batch in batches {
+        let types = &batch.acknowledge_types;
+        for (i, offset) in (batch.first_offset..=batch.last_offset).enumerate() {
+            share_partition.acknowledge(
+                offset,
+                types.get(i).copied().unwrap_or(types[0]),
+                deadline,
+            );
+        }
     }
     ErrorCode::None
 }
@@ -3584,6 +3640,9 @@ fn acquire_share_records(
         .or_default();
 
     let mut records = Vec::new();
+    let now = tokio::time::Instant::now();
+    share_partition.expire(now);
+    let deadline = share_deadline(now);
     let mut acquired: Vec<(i64, i16)> = Vec::new();
     for batch in &log {
         if *budget <= 0 {
@@ -3597,7 +3656,7 @@ fn acquire_share_records(
                 break;
             }
             if share_partition.is_available(offset) {
-                acquired.push((offset, share_partition.acquire(offset, member_id)));
+                acquired.push((offset, share_partition.acquire(offset, member_id, deadline)));
                 taken += 1;
             }
         }
@@ -4437,7 +4496,7 @@ mod tests {
         let mut body = body.freeze();
 
         let mut out = BytesMut::new();
-        metadata(&mut body, &mut state, &mut out).unwrap();
+        metadata(&mut body, 12, &mut state, &mut out).unwrap();
 
         let mut encoded = out.freeze();
         let decoded = MetadataResponse::decode_versioned(12, &mut encoded).unwrap();

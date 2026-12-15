@@ -22,7 +22,6 @@ use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_util::time::{DelayQueue, delay_queue};
 use tracing::{debug, error, info, trace, warn};
@@ -308,6 +307,8 @@ pub struct ConnectionConfig {
     /// What every connection created from this config records into; one per
     /// pool.
     pub(crate) connection_metrics: Arc<ConnectionRecorder>,
+    /// Learned from accepted metadata, shared with already open sockets.
+    pub(crate) cluster: Arc<std::sync::OnceLock<String>>,
     /// SOCKS5 proxy configuration (optional).
     ///
     /// When set, all connections are tunneled through the proxy.
@@ -513,6 +514,7 @@ impl Default for ConnectionConfigBuilder {
             connection_attempt_delay: Duration::from_millis(250),
             msk_iam_clock_offset_secs: Arc::new(AtomicI64::new(0)),
             connection_metrics: Arc::new(ConnectionRecorder::default()),
+            cluster: Arc::default(),
             proxy: None,
             #[cfg(feature = "test-broker")]
             connector: None,
@@ -976,7 +978,16 @@ impl BrokerConnection {
     /// 2. Upgrade to TLS if required by the security protocol
     /// 3. Perform SASL authentication handshake if required
     /// 4. Fetch API versions
-    pub async fn connect(address: &str, config: ConnectionConfig) -> Result<Self> {
+    pub fn connect(address: &str, config: ConnectionConfig) -> impl Future<Output = Result<Self>> {
+        Self::connect_to(address, config, None, -1)
+    }
+
+    pub(super) async fn connect_to(
+        address: &str,
+        config: ConnectionConfig,
+        cluster: Option<String>,
+        node: i32,
+    ) -> Result<Self> {
         let stream = super::connector::dial(address, &config).await?;
 
         debug!("Connected to broker at {address}");
@@ -1082,19 +1093,15 @@ impl BrokerConnection {
                 // TLS + SASL: authenticate on the TLS stream, then run event loop
                 let mut tls_stream = tls_stream;
 
-                let session_lifetime_ms = Self::perform_sasl_handshake(
+                connection.session_expiry = Self::perform_sasl_handshake(
                     &mut tls_stream,
                     auth,
                     address,
                     &config.client_id,
-                    request_timeout,
                     handshake_deadline,
                     &config.msk_iam_clock_offset_secs,
                 )
                 .await?;
-
-                connection.session_expiry =
-                    Self::effective_session_expiry(session_lifetime_ms, auth);
 
                 // Spawn the connection task with TLS stream
                 let (reader, writer) = tokio::io::split(tls_stream);
@@ -1109,18 +1116,15 @@ impl BrokerConnection {
         } else if let Some(auth) = config.auth.as_ref().filter(|a| a.requires_sasl()) {
             // SASL without TLS
             let mut stream = stream;
-            let session_lifetime_ms = Self::perform_sasl_handshake(
+            connection.session_expiry = Self::perform_sasl_handshake(
                 &mut stream,
                 auth,
                 address,
                 &config.client_id,
-                request_timeout,
                 handshake_deadline,
                 &config.msk_iam_clock_offset_secs,
             )
             .await?;
-
-            connection.session_expiry = Self::effective_session_expiry(session_lifetime_ms, auth);
 
             config.connection_metrics.record_connect();
             Self::spawn_plain_connection_task(stream, loop_params, alive_clone);
@@ -1130,7 +1134,7 @@ impl BrokerConnection {
         }
 
         // Fetch API versions
-        connection.fetch_api_versions().await?;
+        connection.fetch_api_versions(cluster, node).await?;
 
         Ok(connection)
     }
@@ -1144,28 +1148,25 @@ impl BrokerConnection {
     /// For multi-step mechanisms (SCRAM-SHA-*), the challenge-response
     /// loop is handled automatically.
     ///
-    /// Returns the session lifetime in milliseconds reported by the broker
-    /// (KIP-368). A value of `0` means the broker does not enforce
-    /// session expiry.
-    #[allow(clippy::too_many_arguments)]
+    /// Compute the replacement point while the resolved token is still available.
     async fn perform_sasl_handshake<S>(
         stream: &mut S,
         auth: &AuthConfig,
         address: &str,
         client_id: &str,
-        request_timeout: Duration,
         deadline: tokio::time::Instant,
         msk_iam_clock_offset_secs: &Arc<AtomicI64>,
-    ) -> Result<i64>
+    ) -> Result<Option<Instant>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         // For MSK IAM with a credential provider, resolve fresh credentials
         // before creating the authenticator.
         let resolved_msk_iam;
-        let auth = if let Some(resolved) = timeout(request_timeout, auth.resolve_msk_iam_provider())
-            .await
-            .map_err(|_| KrafkaError::timeout("MSK IAM credential provider"))??
+        let auth = if let Some(resolved) =
+            tokio::time::timeout_at(deadline, auth.resolve_msk_iam_provider())
+                .await
+                .map_err(|_| KrafkaError::timeout("MSK IAM credential provider"))??
         {
             debug!("Resolved MSK IAM credentials from provider for {address}");
             resolved_msk_iam = resolved;
@@ -1176,10 +1177,10 @@ impl BrokerConnection {
 
         // For OAUTHBEARER with a provider, resolve a fresh token before
         // creating the authenticator (which is synchronous).
-        // Apply the request timeout so a hung provider cannot stall reconnect loops.
+        // Provider calls share the remaining handshake budget.
         let resolved_auth;
         let auth = if let Some(resolved) =
-            timeout(request_timeout, auth.resolve_provider_to_token())
+            tokio::time::timeout_at(deadline, auth.resolve_provider_to_token())
                 .await
                 .map_err(|_| KrafkaError::timeout("OAUTHBEARER token provider"))??
         {
@@ -1190,6 +1191,15 @@ impl BrokerConnection {
             auth
         };
 
+        if auth
+            .oauthbearer_token
+            .as_ref()
+            .is_some_and(|t| t.is_expired())
+        {
+            return Err(KrafkaError::auth(
+                "OAUTHBEARER token expired before authentication",
+            ));
+        }
         let mut authenticator = SaslAuthenticator::new(auth)?
             .ok_or_else(|| KrafkaError::auth("Failed to create SASL authenticator"))?;
 
@@ -1226,14 +1236,14 @@ impl BrokerConnection {
         let handshake_response = SaslHandshakeResponse::decode_v0(&mut response_buf)?;
         if !handshake_response.is_ok() {
             return Err(KrafkaError::auth(format!(
-                "SASL handshake failed: {:?}. Broker supports: {:?}",
-                handshake_response.error_code, handshake_response.enabled_mechanisms
+                "SASL handshake failed for {mechanism_name}: {:?}",
+                handshake_response.error_code
             )));
         }
 
         debug!(
-            "SASL handshake accepted mechanism {mechanism_name}, broker supports: {:?}",
-            handshake_response.enabled_mechanisms
+            mechanism_count = handshake_response.enabled_mechanisms.len(),
+            "SASL handshake accepted mechanism {mechanism_name}"
         );
 
         // Step 2: SaslAuthenticate - initial response. Each request in the
@@ -1279,15 +1289,15 @@ impl BrokerConnection {
                         Self::clamp_msk_iam_clock_offset_secs(prev.saturating_add(nudge));
                     msk_iam_clock_offset_secs.store(adjusted, Ordering::Relaxed);
                     warn!(
-                        "MSK IAM auth failed with possible clock skew ({}); \
+                        "MSK IAM auth failed with possible clock skew; \
                          adjusted clock offset to {}s for next attempt",
-                        err_msg, adjusted,
+                        adjusted,
                     );
                 }
             }
             return Err(KrafkaError::auth(format!(
-                "SASL authentication failed: {:?} - {}",
-                auth_response.error_code, err_msg
+                "SASL authentication failed for {mechanism_name}: {:?}",
+                auth_response.error_code
             )));
         }
 
@@ -1342,9 +1352,8 @@ impl BrokerConnection {
                                 .await?;
                         if !resp.error_code.is_ok() {
                             return Err(KrafkaError::auth(format!(
-                                "SASL authentication step failed: {:?} - {}",
-                                resp.error_code,
-                                resp.error_message.unwrap_or_default()
+                                "SASL authentication step failed for {mechanism_name}: {:?}",
+                                resp.error_code
                             )));
                         }
 
@@ -1366,7 +1375,7 @@ impl BrokerConnection {
             debug!("Broker reported session lifetime of {session_lifetime_ms}ms for {address}");
         }
 
-        Ok(session_lifetime_ms)
+        Self::effective_session_expiry(session_lifetime_ms, auth)
     }
 
     /// Send a SaslAuthenticate v1 request on a raw stream.
@@ -1778,6 +1787,7 @@ impl BrokerConnection {
         // The next command to write, held while the connection is muted, and
         // when it started waiting.
         let mut parked: Option<(ConnectionCommand, Instant)> = None;
+        let mut throttle_wait = None;
 
         loop {
             if close_mode == CloseMode::WhenIdle && pending.is_empty() && parked.is_none() {
@@ -1866,6 +1876,7 @@ impl BrokerConnection {
                 continue;
             };
             if cmd.is_abandoned() {
+                throttle_wait = None;
                 trace!(
                     broker = broker_address,
                     "Dropping a request whose caller has gone"
@@ -1874,9 +1885,11 @@ impl BrokerConnection {
             }
             let now = Instant::now();
             if *throttle_until.lock() > now {
+                throttle_wait.get_or_insert_with(|| metrics.throttled.enter());
                 parked = Some((cmd, waiting_since));
                 continue;
             }
+            throttle_wait = None;
             let waited = now.saturating_duration_since(waiting_since);
             if waited >= Duration::from_millis(1) {
                 metrics.record_throttle_delay(waited);
@@ -2199,14 +2212,16 @@ impl BrokerConnection {
     /// protocol precisely so the fallback is decodable) whose `api_keys` names
     /// the range it does support, giving us the right version in one retry
     /// rather than a blind walk down.
-    async fn fetch_api_versions(&self) -> Result<()> {
+    async fn fetch_api_versions(&self, cluster: Option<String>, node: i32) -> Result<()> {
         /// Bounds the fallback walk: highest → broker-advertised max → v0.
         /// Purely defensive — a broker that keeps answering UNSUPPORTED_VERSION
         /// for a version it just advertised is broken, and must not spin here.
         const MAX_ATTEMPTS: usize = 3;
 
-        let request =
+        let mut request =
             ApiVersionsRequest::new().with_client_software("krafka", env!("CARGO_PKG_VERSION"));
+        request.node_id = node;
+        request.cluster_id = cluster.map(|id| crate::protocol::KafkaString(Some(id)));
 
         let mut attempt_version = crate::protocol::versions::API_VERSIONS_MAX;
         let mut attempts = 0usize;
@@ -2269,8 +2284,8 @@ impl BrokerConnection {
         };
 
         if response.error_code != 0 {
-            return Err(KrafkaError::protocol_kind(
-                ProtocolErrorKind::Other,
+            return Err(KrafkaError::broker(
+                ErrorCode::from_i16(response.error_code),
                 format!("ApiVersions error: {}", response.error_code),
             ));
         }
@@ -2369,6 +2384,7 @@ impl BrokerConnection {
     /// Returns the delay that was applied, if any.
     pub async fn await_throttle(&self) -> Option<Duration> {
         let remaining = self.throttle_remaining()?;
+        let _waiting = self.config.connection_metrics.throttled.enter();
         debug!(
             delay_ms = remaining.as_millis() as u64,
             broker = %self.address,
@@ -2449,6 +2465,30 @@ impl BrokerConnection {
 
     /// Shared submission path; `budget` is the request's timeout from write.
     async fn send_inner(
+        &self,
+        api_key: ApiKey,
+        api_version: i16,
+        budget: Duration,
+        request_body: impl FnOnce(&mut BytesMut) -> Result<()>,
+    ) -> Result<Bytes> {
+        use tracing::Instrument;
+        let span = crate::tracing_ext::request_span(
+            api_key,
+            &self.address,
+            self.config.cluster.get().map(String::as_str),
+        );
+        let request = self.request_response(api_key, api_version, budget, request_body);
+        if span.is_disabled() {
+            return request.await;
+        }
+        let result = request.instrument(span.clone()).await;
+        if let Err(error) = &result {
+            crate::tracing_ext::record_error(&span, error);
+        }
+        result
+    }
+
+    async fn request_response(
         &self,
         api_key: ApiKey,
         api_version: i16,
@@ -2604,56 +2644,47 @@ impl BrokerConnection {
         }
         // Randomised window: 85 % base + up to 10 % jitter = 85-95 % of lifetime.
         // Mirrors Java client's pctWindowFactor (0.85) + jitter (0.10).
-        const MIN_REAUTH_MS: u64 = 100;
-        let base_factor: f64 = 0.85;
-        let jitter_range: f64 = 0.10;
-        let jitter: f64 = crate::util::with_rng(rand::Rng::random::<f64>) * jitter_range;
-        let factor = base_factor + jitter;
-        let computed_reauth_ms = (session_lifetime_ms as f64 * factor) as u64;
-        let reauth_ms = computed_reauth_ms.max(MIN_REAUTH_MS);
-        if computed_reauth_ms < MIN_REAUTH_MS {
-            warn!(
-                session_lifetime_ms,
-                computed_reauth_ms,
-                reauth_ms,
-                "broker reported unusually small SASL session lifetime; clamping reauthentication delay"
-            );
-        }
-        Some(Instant::now() + Duration::from_millis(reauth_ms))
+        let fraction = crate::util::with_rng(|rng| rand::Rng::random_range(rng, 850..950u64));
+        // Preserve sub-millisecond precision even for a one-millisecond session.
+        // Never allow a peer-supplied duration to overflow the monotonic clock.
+        let delay = Duration::from_millis(session_lifetime_ms as u64);
+        let delay = (delay / 1000) * fraction as u32;
+        let now = Instant::now();
+        Some(now.checked_add(delay).unwrap_or(now))
     }
 
-    /// Compute session expiry, falling back to an OAuthBearer token lifetime
-    /// when the broker does not report `session_lifetime_ms` (KIP-368).
-    ///
-    /// The token's `lifetime_ms` is an epoch-millisecond timestamp. We convert
-    /// it to a remaining duration before passing it through the standard
-    /// jittered-window logic.
-    fn effective_session_expiry(session_lifetime_ms: i64, auth: &AuthConfig) -> Option<Instant> {
-        if session_lifetime_ms > 0 {
-            return Self::compute_session_expiry(session_lifetime_ms);
-        }
-
-        // Fall back to OAuthBearer token lifetime if available.
-        if let Some(token) = auth.oauthbearer_token.as_ref()
-            && let Some(expiry_epoch_ms) = token.lifetime_ms()
+    /// The broker and the token can impose independent limits.
+    fn effective_session_expiry(
+        session_lifetime_ms: i64,
+        auth: &AuthConfig,
+    ) -> Result<Option<Instant>> {
+        let mut limit = session_lifetime_ms;
+        if let Some(expiry) = auth
+            .oauthbearer_token
+            .as_ref()
+            .and_then(|token| token.lifetime_ms())
         {
-            let now_epoch_ms = std::time::SystemTime::now()
+            let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
+                .map_err(|_| KrafkaError::auth("system clock predates Unix epoch"))?
                 .as_millis() as i64;
-            let remaining_ms = expiry_epoch_ms.saturating_sub(now_epoch_ms);
-            if remaining_ms > 0 {
-                return Self::compute_session_expiry(remaining_ms);
+            let remaining = expiry.saturating_sub(now);
+            if remaining <= 0 {
+                return Err(KrafkaError::auth(
+                    "OAUTHBEARER token expired during authentication",
+                ));
+            }
+            if limit <= 0 || remaining < limit {
+                limit = remaining;
             }
         }
-
-        None
+        Ok(Self::compute_session_expiry(limit))
     }
 
     /// Whether the SASL session is approaching expiry and the connection
     /// should be replaced (KIP-368).
     ///
-    /// Returns `false` when no session lifetime was reported by the broker.
+    /// Returns `false` when neither the broker nor the credential supplied a lifetime.
     #[inline]
     pub fn needs_reauthentication(&self) -> bool {
         self.session_expiry
@@ -2810,6 +2841,42 @@ impl BrokerConnection {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn identity_rejection_never_downgrades_or_writes() {
+        use bytes::BufMut;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut frame = vec![0; socket.read_u32().await.unwrap() as usize];
+            socket.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame[..4], &[0, 18, 0, 5]);
+            assert!(frame.ends_with(&[2, b'c', 0, 0, 0, 7, 0]));
+            let mut reply = BytesMut::new();
+            reply.put_slice(&frame[4..8]);
+            let mut body = mock_api_versions_body(5);
+            body[..2].copy_from_slice(&ErrorCode::InconsistentClusterId.to_i16().to_be_bytes());
+            reply.extend_from_slice(&body);
+            socket.write_u32(reply.len() as u32).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
+            assert_eq!(socket.read(&mut [0u8; 1]).await.unwrap(), 0);
+        });
+        let config = ConnectionConfig::builder().build().unwrap();
+        let result = BrokerConnection::connect_to(&addr, config, Some("c".into()), 7).await;
+        assert!(matches!(
+            result,
+            Err(KrafkaError::Broker {
+                code: ErrorCode::InconsistentClusterId,
+                ..
+            })
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     /// Build an `ApiVersionsResponse` body (after the correlation ID) that
     /// advertises no APIs, shaped for `api_version`.
@@ -2968,13 +3035,20 @@ mod tests {
         session_lifetime_ms: i64,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> (String, Vec<u8>) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_socket, mechanism, bytes) = mock_sasl_exchange(stream, session_lifetime_ms).await;
+        let _ = shutdown_rx.await;
+        (mechanism, bytes)
+    }
+
+    async fn mock_sasl_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        mut stream: S,
+        session_lifetime_ms: i64,
+    ) -> (S, String, Vec<u8>) {
         use bytes::BufMut;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (mut stream, _) = listener.accept().await.unwrap();
-
         // Helper: read a length-prefixed Kafka frame
-        async fn read_frame(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        async fn read_frame(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
             let mut len_buf = [0u8; 4];
             stream.read_exact(&mut len_buf).await.unwrap();
             let len = i32::from_be_bytes(len_buf) as usize;
@@ -2984,7 +3058,7 @@ mod tests {
         }
 
         // Helper: write a length-prefixed Kafka frame
-        async fn write_frame(stream: &mut tokio::net::TcpStream, data: &[u8]) {
+        async fn write_frame(stream: &mut (impl tokio::io::AsyncWrite + Unpin), data: &[u8]) {
             let len = data.len() as i32;
             stream.write_all(&len.to_be_bytes()).await.unwrap();
             stream.write_all(data).await.unwrap();
@@ -3037,7 +3111,13 @@ mod tests {
         resp.put_i32(correlation_id);
         resp.put_i16(0); // error_code = NONE
         resp.put_i16(-1_i16); // error_message = null (KafkaString)
-        resp.put_i32(0); // auth_bytes = empty (KafkaBytes, 0 length)
+        if mechanism == "AWS_MSK_IAM" {
+            let response = br#"{"version":"2020_10_22","request-id":"test-id"}"#;
+            resp.put_i32(response.len() as i32);
+            resp.put_slice(response);
+        } else {
+            resp.put_i32(0);
+        }
         resp.put_i64(session_lifetime_ms); // session_lifetime_ms (v1)
         write_frame(&mut stream, &resp).await;
 
@@ -3053,9 +3133,143 @@ mod tests {
         resp.put_slice(&mock_api_versions_body(api_version));
         write_frame(&mut stream, &resp).await;
 
-        let _ = shutdown_rx.await;
+        (stream, mechanism, auth_bytes)
+    }
 
-        (mechanism, auth_bytes)
+    // Run the real SDK in a child so neither ambient credentials nor a
+    // concurrent test can influence provider selection.
+    #[cfg(feature = "aws-msk")]
+    #[tokio::test]
+    async fn eks_pod_identity_rotates_msk_session_credentials() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        const CHILD: &str = "KRAFKA_TEST_POD_IDENTITY";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                use crate::network::pool::ConnectionPool;
+                use rustls::pki_types::pem::PemObject;
+                use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+                let certs =
+                    CertificateDer::pem_slice_iter(include_bytes!("../auth/testdata/server.pem"))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .unwrap();
+                let key =
+                    PrivateKeyDer::from_pem_slice(include_bytes!("../auth/testdata/server.key"))
+                        .unwrap();
+                let tls = rustls::ServerConfig::builder_with_provider(
+                    crate::auth::tls::resolve_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let auth = AuthConfig::from_env().unwrap();
+                let pool =
+                    ConnectionPool::new(ConnectionConfig::builder().auth(auth).build().unwrap());
+                // Only accept one SASL exchange per TLS socket. Renewing in place would
+                // expose a changed STS session principal to Kafka's KIP-368 check.
+                let mut previous = None;
+                for i in 1..=2 {
+                    let (dial, accepted) = tokio::join!(pool.get_connection(&addr), async {
+                        let stream = acceptor
+                            .accept(listener.accept().await.unwrap().0)
+                            .await
+                            .unwrap();
+                        mock_sasl_exchange(stream, 200).await
+                    });
+                    let connection = dial.unwrap();
+                    let (socket, mechanism, bytes) = accepted;
+                    assert_eq!(mechanism, "AWS_MSK_IAM");
+                    if let Some((old, _)) = &previous {
+                        assert!(!Arc::ptr_eq(old, &connection));
+                    }
+                    previous = Some((connection, socket));
+                    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let host = "127.0.0.1";
+                    assert_eq!(payload["host"], host);
+                    assert_eq!(payload["x-amz-security-token"], format!("session-{i}+/="));
+                    let scope = payload["x-amz-credential"].as_str().unwrap();
+                    assert!(scope.starts_with(&format!("ASIAPOD{i}/")));
+                    assert!(scope.ends_with("/us-east-1/kafka-cluster/aws4_request"));
+                    assert_eq!(payload["x-amz-signature"].as_str().unwrap().len(), 64);
+                    let wire = String::from_utf8_lossy(&bytes);
+                    assert!(!wire.contains("projected-") && !wire.contains("secret-key"));
+                    if i == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(210)).await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("krafka-pod-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, "projected-1").unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "network::connection::tests::eks_pod_identity_rotates_msk_session_credentials",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("AWS_REGION", "us-east-1")
+            .env("KAFKA_SECURITY_PROTOCOL", "SASL_SSL")
+            .env("KAFKA_SASL_MECHANISM", "AWS_MSK_IAM")
+            .env(
+                "KAFKA_SSL_CA_LOCATION",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/auth/testdata/ca.pem"),
+            )
+            .env("HOME", &dir)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("http://{addr}/v1/credentials"),
+            )
+            .env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", &file);
+        let child = tokio::task::spawn_blocking(move || command.output().unwrap());
+        let serve = async {
+            for i in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "GET /v1/credentials HTTP/1.1"
+                );
+                let mut authorized = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    authorized |=
+                        line.eq_ignore_ascii_case(&format!("authorization: projected-{i}"));
+                }
+                assert!(authorized);
+                std::fs::write(dir.join("next"), "projected-2").unwrap();
+                std::fs::rename(dir.join("next"), &file).unwrap();
+                let body = serde_json::json!({"RoleArn": format!("arn:aws:sts::123456789012:assumed-role/reader/eks-cluster-pod-{i}"), "AccessKeyId":format!("ASIAPOD{i}"),"SecretAccessKey":"secret-key","Token":format!("session-{i}+/="),"Expiration":"2099-01-01T00:00:00Z"}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), serve).await;
+        drop(listener);
+        let result = child.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.status.success(), "{result:?}");
+        served.unwrap();
     }
 
     #[tokio::test]
@@ -3117,7 +3331,14 @@ mod tests {
         let config = ConnectionConfig::builder()
             .client_id("test-client")
             .auth(crate::auth::AuthConfig::sasl_oauthbearer_provider(
-                || async { Ok(OAuthBearerToken::new("provider-jwt-token")) },
+                || async {
+                    let expiry = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64
+                        + 60000;
+                    Ok(OAuthBearerToken::new("provider-jwt-token").with_lifetime_ms(expiry))
+                },
             ))
             .build()
             .unwrap();
@@ -3131,6 +3352,11 @@ mod tests {
 
         let conn = conn.unwrap();
         assert!(conn.is_alive());
+        assert!(
+            conn.session_expiry().is_some_and(
+                |t| t > Instant::now() && t <= Instant::now() + Duration::from_secs(57)
+            )
+        );
 
         conn.close().await;
         let _ = shutdown_tx.send(());
@@ -3150,7 +3376,7 @@ mod tests {
         let config = ConnectionConfig::builder()
             .client_id("test-client")
             .connect_timeout(Duration::from_millis(50))
-            .request_timeout(Duration::from_millis(100))
+            .request_timeout(Duration::from_secs(2))
             .auth(crate::auth::AuthConfig::sasl_oauthbearer_provider(
                 || async {
                     // Simulate a hung OAuth server
@@ -3173,7 +3399,12 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let result = BrokerConnection::connect(&addr_str, config).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            BrokerConnection::connect(&addr_str, config),
+        )
+        .await
+        .expect("connect deadline must cover provider calls");
         assert!(
             result.is_err(),
             "Connection should fail when provider times out"
@@ -3344,7 +3575,7 @@ mod tests {
             resp.put_i32(correlation_id);
             resp.put_i16(58); // error_code = SASL_AUTHENTICATION_FAILED
             // error_message: "Authentication failed"
-            let msg = b"Authentication failed";
+            let msg = b"Authentication failed for wrongpass";
             resp.put_i16(msg.len() as i16);
             resp.put_slice(msg);
             resp.put_i32(0); // empty auth_bytes
@@ -3370,6 +3601,8 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("Expected error"),
         };
+        assert!(!err.is_retriable());
+        assert!(!format!("{err:?} {err}").contains("wrongpass"));
         assert!(
             err.to_string().contains("authentication failed")
                 || err.to_string().contains("Authentication failed"),
@@ -3772,6 +4005,35 @@ mod tests {
             any_different,
             "20 calls should produce at least one different expiry (randomised jitter)"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_precedes_even_a_short_broker_session() {
+        for ms in [1, 10, 50, 100] {
+            assert!(
+                BrokerConnection::compute_session_expiry(ms).unwrap()
+                    < Instant::now() + Duration::from_millis(ms as u64)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn earlier_credential_or_broker_deadline_wins() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let auth = AuthConfig::sasl_oauthbearer_token(
+            crate::auth::OAuthBearerToken::new("jwt").with_lifetime_ms(now_ms + 60_000),
+        );
+        for (broker_ms, min, max) in [(10_000, 8, 10), (600_000, 50, 57), (0, 50, 57)] {
+            let expiry = BrokerConnection::effective_session_expiry(broker_ms, &auth)
+                .unwrap()
+                .unwrap();
+            let delay = expiry - Instant::now();
+            assert!((Duration::from_secs(min)..=Duration::from_secs(max)).contains(&delay));
+        }
+        assert!(BrokerConnection::compute_session_expiry(i64::MAX).is_some());
     }
 
     #[test]
@@ -4205,7 +4467,7 @@ mod tests {
     ///
     /// Reverted-line control: without the mute check before the write, the
     /// request reaches the server inside the mute and the first assertion fails.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_a_muted_connection_writes_nothing_until_the_mute_ends() {
         use tokio::io::AsyncReadExt;
         let request_timeout = Duration::from_millis(200);
@@ -4221,12 +4483,14 @@ mod tests {
                 .is_err(),
             "nothing may be written while muted"
         );
+        assert_eq!(t.metrics.snapshot().throttled.active, 1);
         // Written after the mute; answered within its own budget, which the
         // 400 ms mute (longer than that budget) did not consume.
         read4(&mut t.server).await;
         answer(&mut t.server, 1).await;
         rx.await.unwrap().expect("succeeds after the mute");
         assert_eq!(t.metrics.snapshot().throttle_delays, 1);
+        assert_eq!(t.metrics.snapshot().throttled, Default::default());
     }
 
     /// A throttle carried by a response mutes the connection for the next
@@ -4470,7 +4734,6 @@ mod tests {
             &auth,
             "broker:9092",
             "client",
-            Duration::from_secs(1),
             tokio::time::Instant::now() + Duration::from_secs(1),
             &Arc::new(AtomicI64::new(0)),
         )
@@ -4500,7 +4763,6 @@ mod tests {
                 &auth,
                 "broker:9092",
                 &client_id,
-                Duration::from_secs(1),
                 tokio::time::Instant::now() + Duration::from_millis(100),
                 &Arc::new(AtomicI64::new(0)),
             ),

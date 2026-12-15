@@ -64,7 +64,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::debug;
 use zeroize::Zeroizing;
 
 use crate::error::{KrafkaError, Result};
@@ -259,10 +259,8 @@ pub struct OidcTokenProvider {
 impl std::fmt::Debug for OidcTokenProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OidcTokenProvider")
-            .field("token_endpoint", &self.token_endpoint)
             .field("credentials", &self.credentials)
             .field("client_id", &self.client_id)
-            .field("scope", &self.scope)
             .field("form_parameters", &self.form_parameters.len())
             .field("sasl_extensions", &self.sasl_extensions.len())
             .finish()
@@ -350,7 +348,7 @@ impl OidcTokenProvider {
                 auth_header.as_ref().map(|h| h.as_str()),
             )
             .await
-            .map_err(|e| self.endpoint_error(e))?;
+            .map_err(Self::endpoint_error)?;
 
         if !(200..300).contains(&response.status) {
             // RFC 6749 §5.2 error bodies are small JSON objects naming the
@@ -359,24 +357,23 @@ impl OidcTokenProvider {
             // half a dozen settings is wrong.
             let detail = describe_oauth_error(&response.body);
             return Err(KrafkaError::auth(format!(
-                "token endpoint {} returned HTTP {}{detail}",
-                self.token_endpoint, response.status
+                "token endpoint returned HTTP {}{detail}",
+                response.status
             )));
         }
 
         let mut parsed: TokenResponse = serde_json::from_slice(&response.body).map_err(|e| {
             KrafkaError::auth(format!(
-                "token endpoint {} returned a body that is not a valid OAuth token \
-                 response: {e}",
-                self.token_endpoint
+                "invalid OAuth token response at line {}, column {}",
+                e.line(),
+                e.column()
             ))
         })?;
 
         if parsed.access_token.is_empty() {
-            return Err(KrafkaError::auth(format!(
-                "token endpoint {} returned an empty access_token",
-                self.token_endpoint
-            )));
+            return Err(KrafkaError::auth(
+                "token endpoint returned an empty access_token",
+            ));
         }
 
         // Moves the buffer out without copying; the token zeroizes it on drop.
@@ -391,20 +388,15 @@ impl OidcTokenProvider {
                 let expiry_ms = i64::try_from(now_ms)
                     .ok()
                     .and_then(|now| seconds.checked_mul(1000).and_then(|d| now.checked_add(d)));
-                match expiry_ms {
-                    Some(ms) => token = token.with_lifetime_ms(ms),
-                    None => warn!(
-                        expires_in = seconds,
-                        "token endpoint reported an expires_in that overflows i64 \
-                         milliseconds; treating the token as having no known expiry"
-                    ),
-                }
+                token = token.with_lifetime_ms(expiry_ms.ok_or_else(|| {
+                    KrafkaError::auth("token endpoint returned an out-of-range expires_in")
+                })?);
             }
-            Some(seconds) => warn!(
-                expires_in = seconds,
-                "token endpoint reported a non-positive expires_in; treating the token \
-                 as having no known expiry"
-            ),
+            Some(_) => {
+                return Err(KrafkaError::auth(
+                    "token endpoint returned a non-positive expires_in",
+                ));
+            }
             None => debug!(
                 "token endpoint returned no expires_in; the token will be re-fetched on \
                  the provider store's unknown-expiry schedule"
@@ -425,12 +417,11 @@ impl OidcTokenProvider {
 }
 
 impl OidcTokenProvider {
-    /// Name the endpoint in a transport or TLS failure; the HTTP client's own
-    /// message names only the host.
-    fn endpoint_error(&self, error: KrafkaError) -> KrafkaError {
+    /// Keep URL paths and query parameters out of diagnostics.
+    fn endpoint_error(error: KrafkaError) -> KrafkaError {
         match error {
             KrafkaError::Auth { message, source } => KrafkaError::Auth {
-                message: format!("token endpoint {}: {message}", self.token_endpoint),
+                message: format!("token endpoint: {message}"),
                 source,
             },
             other => other,
@@ -446,7 +437,6 @@ impl CredentialProvider<OAuthBearerToken> for OidcTokenProvider {
 
 /// Builder for [`OidcTokenProvider`].
 #[must_use = "builders do nothing until .build() is called"]
-#[derive(Debug)]
 pub struct OidcTokenProviderBuilder {
     token_endpoint: String,
     credentials: Option<ClientCredentials>,
@@ -458,6 +448,14 @@ pub struct OidcTokenProviderBuilder {
     /// Trust store for the token endpoint; only its CA and native-roots
     /// settings are set.
     trust: TlsConfig,
+}
+
+impl std::fmt::Debug for OidcTokenProviderBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcTokenProviderBuilder")
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OidcTokenProviderBuilder {
@@ -592,18 +590,14 @@ impl OidcTokenProviderBuilder {
             return Err(KrafkaError::config("OIDC token_endpoint must not be empty"));
         }
         if self.token_endpoint.starts_with("http://") {
-            return Err(KrafkaError::config(format!(
-                "OIDC token endpoint {} uses plain HTTP; the request carries a client \
-                 credential and the response carries an access token, so https is \
-                 required",
-                self.token_endpoint
-            )));
+            return Err(KrafkaError::config(
+                "OIDC token endpoint uses plain HTTP, https is required",
+            ));
         }
         if !self.token_endpoint.starts_with("https://") {
-            return Err(KrafkaError::config(format!(
-                "OIDC token endpoint {} is not an absolute https URL",
-                self.token_endpoint
-            )));
+            return Err(KrafkaError::config(
+                "OIDC token endpoint is not an absolute https URL",
+            ));
         }
         let credentials = self.credentials.ok_or_else(|| {
             KrafkaError::config(
@@ -643,25 +637,23 @@ fn zeroizing_string<'de, D: serde::Deserializer<'de>>(
     <String as serde::Deserialize>::deserialize(deserializer).map(Zeroizing::new)
 }
 
-/// Extract the RFC 6749 §5.2 `error` / `error_description` from a failure body.
-///
-/// Returns a leading-space-prefixed fragment ready to append to a message, or
-/// an empty string when the body is not a recognisable OAuth error.
+/// Allow only defined RFC 6749 §5.2 codes. Descriptions can echo credentials.
 fn describe_oauth_error(body: &[u8]) -> String {
     #[derive(serde::Deserialize)]
     struct OAuthError {
-        error: Option<String>,
-        error_description: Option<String>,
+        error: String,
     }
-
     let Ok(parsed) = serde_json::from_slice::<OAuthError>(body) else {
         return String::new();
     };
-    match (parsed.error, parsed.error_description) {
-        (Some(code), Some(description)) => format!(" — {code}: {description}"),
-        (Some(code), None) => format!(" — {code}"),
-        (None, Some(description)) => format!(" — {description}"),
-        (None, None) => String::new(),
+    match parsed.error.as_str() {
+        code @ ("invalid_request"
+        | "invalid_client"
+        | "invalid_grant"
+        | "unauthorized_client"
+        | "unsupported_grant_type"
+        | "invalid_scope") => format!(" — {code}"),
+        _ => String::new(),
     }
 }
 
@@ -994,11 +986,9 @@ mod tests {
     #[test]
     fn oauth_error_body_is_surfaced() {
         let body = br#"{"error":"invalid_client","error_description":"unknown client id"}"#;
-        assert_eq!(
-            describe_oauth_error(body),
-            " — invalid_client: unknown client id"
-        );
+        assert_eq!(describe_oauth_error(body), " — invalid_client");
 
+        assert_eq!(describe_oauth_error(br#"{"error":"reflected-token"}"#), "");
         let code_only = br#"{"error":"invalid_scope"}"#;
         assert_eq!(describe_oauth_error(code_only), " — invalid_scope");
     }
@@ -1091,6 +1081,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_invalid_expiry_never_becomes_an_unknown_lifetime() {
+        for seconds in [0, -1, i64::MAX] {
+            let body = format!(r#"{{"access_token":"sensitive","expires_in":{seconds}}}"#);
+            let endpoint = token_endpoint(ok_response(&body)).await;
+            let error = OidcTokenProvider::builder(&endpoint)
+                .credentials(ClientCredentials::secret("id", "secret"))
+                .ca_cert(testdata("ca.pem"))
+                .build()
+                .unwrap()
+                .fetch_token()
+                .await
+                .unwrap_err();
+            assert!(matches!(error, KrafkaError::Auth { .. }));
+            assert!(error.to_string().contains("expires_in"));
+            assert!(!format!("{error:?}").contains("sensitive"));
+        }
+    }
+
+    #[tokio::test]
     async fn an_endpoint_behind_a_private_ca_is_reachable_with_that_ca() {
         let endpoint =
             token_endpoint(ok_response(r#"{"access_token":"tok-1","expires_in":60}"#)).await;
@@ -1150,7 +1159,7 @@ mod tests {
             .await
             .expect_err("an unknown issuer must be rejected")
             .to_string();
-        assert!(err.contains(&endpoint), "got: {err}");
+        assert!(!err.contains(&endpoint), "got: {err}");
         assert!(err.contains("UnknownIssuer"), "got: {err}");
     }
 

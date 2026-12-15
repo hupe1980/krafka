@@ -30,7 +30,7 @@ pub enum KrafkaError {
     Compression { message: String },
     Serialization { message: String },
     /// A consumed record could not be deserialized.
-    RecordDeserialization { topic: String, partition: i32, offset: i64, part: &'static str, message: String },
+    RecordDeserialization { topic: String, partition: i32, offset: i64, part: &'static str, source: Box<KrafkaError> },
     /// The client was closed. Fatal.
     Closed { message: String },
     /// A blocking consumer call was interrupted by `wakeup()`.
@@ -71,14 +71,18 @@ Errors keep their cause: `std::error::Error::source()` walks from a
 | `Broker { code }` | The broker answered with an error code; `is_retriable()` and `is_fatal()` follow the code | by code |
 | `Protocol { kind }` | Encoding or decoding failed; see [ProtocolErrorKind](#protocolerrorkind) | by kind |
 | `Config` | An invalid builder setting, named in the message | — |
-| `Serialization` / `RecordDeserialization` | A serializer or deserializer failed | — |
+| `Serialization` | Encoding or decoding failed | — |
+| `RecordDeserialization` | A decoder failed at a particular topic, partition, offset and field | retriable if its source is |
 
 ### What to do next
 
-Three predicates decide what to do without matching on variants:
+Use these predicates to classify a failure without parsing its message.
 
 | Predicate | Meaning |
 |-----------|---------|
+| `is_unsupported_version()` | The broker rejected the API version or there was no common version. |
+| `is_authentication_error()` | Authentication failed, including certificate rejection. |
+| `is_authorization_error()` | The broker refused permission for a resource. |
 | `is_retriable()` | The same operation may succeed if tried again. |
 | `requires_abort()` | The open transaction must be aborted; the producer stays usable. |
 | `is_fatal()` | The client cannot continue; build a new one. |
@@ -86,6 +90,18 @@ Three predicates decide what to do without matching on variants:
 `requires_abort()` and `is_fatal()` are never both true. A connection reset
 during a TLS handshake is `Network` (retriable); a certificate the client or
 broker rejects is `Auth` (fatal).
+
+## Authentication and renewal
+
+An explicit credential denial or untrusted certificate yields `Auth`.
+Check the role, token, mechanism and trust roots before retrying. A connection
+deadline can expire during credential retrieval and yield `Timeout`. A socket
+closed during setup can also indicate a TLS listener reached with plaintext.
+An EOF alone cannot identify the cause. Check the listener and port first.
+
+Krafka omits broker rejection text and arbitrary OIDC descriptions. Keep secrets
+out of custom provider errors and their sources too. For MSK on EKS, check
+[credential precedence and session rotation](@/docs/authentication.md#eks-pod-identity).
 
 ## Kafka Error Codes
 
@@ -234,25 +250,32 @@ async fn process_record(record: &ConsumerRecord) -> krafka::Result<()> {
     Ok(())
 }
 
-async fn consume_safely(consumer: &Consumer) -> krafka::Result<()> {
+async fn consume_safely(
+    consumer: &Consumer,
+    may_skip: impl Fn(&KrafkaError) -> bool,
+) -> krafka::Result<()> {
+    let mut retries = 0;
     loop {
         match consumer.poll(Duration::from_secs(1)).await {
             Ok(records) => {
+                retries = 0;
                 for record in records {
-                    if let Err(e) = process_record(&record).await {
-                        eprintln!("Failed to process record: {}", e);
-                        // Decide: skip, retry, or dead-letter
-                    }
+                    process_record(&record).await?;
                 }
             }
             // wakeup() from another task: stop cleanly.
             Err(KrafkaError::Wakeup) => return Ok(()),
-            // A record that cannot be deserialized: skip past it.
-            Err(KrafkaError::RecordDeserialization { topic, partition, offset, .. }) => {
-                consumer.seek(&topic, partition, offset + 1).await?;
-            }
             Err(e) if e.is_retriable() => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if retries >= 3 {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(100 << retries)).await;
+                retries += 1;
+            }
+            Err(KrafkaError::RecordDeserialization { topic, partition, offset, source, .. })
+                if may_skip(&source) => {
+                consumer.seek(&topic, partition, offset.saturating_add(1)).await?;
+                retries = 0;
             }
             Err(e) => return Err(e),
         }
@@ -260,10 +283,20 @@ async fn consume_safely(consumer: &Consumer) -> krafka::Result<()> {
 }
 ```
 
+Use `|_| false` unless your decoder can positively identify malformed input
+and your application accepts discarding it. A permanent failure can also
+mean missing permissions. If retention matters, confirm durable quarantine
+before seeking. Seeking changes the local position. Commit only after
+handling the preceding records.
+
+Run `cargo run --example recovery --features test-broker` to exercise these
+decisions offline, including an unacknowledged append and a failed transaction.
+
 ## Producer Error Handling
 
-A send error is final for that record: the producer has already retried
-until `delivery_timeout`. Decide by kind:
+A send can fail immediately or exhaust its delivery budget. When
+`possibly_written` is true, sending again can create a duplicate. Preserve
+the original error so callers can distinguish this case.
 
 ```rust,compile
 use krafka::Record;
@@ -280,15 +313,9 @@ async fn send_critical_message(producer: &Producer, record: Record) -> krafka::R
             // The record is larger than the topic accepts; resending cannot help.
             Err(KrafkaError::config("record exceeds the topic's max.message.bytes"))
         }
-        Err(KrafkaError::DeliveryTimeout { possibly_written, .. }) => {
-            // possibly_written == false: never reached the broker, safe to resend.
-            // possibly_written == true: a resend may duplicate it.
-            Err(KrafkaError::timeout(format!(
-                "send not acknowledged (possibly written: {possibly_written})"
-            )))
-        }
-        Err(e) if e.is_fatal() => {
-            // Closed, fenced or not authorized: build a new producer.
+        Err(e @ KrafkaError::DeliveryTimeout { possibly_written: true, .. }) => {
+            // Preserve the unknown outcome for reconciliation by event ID.
+            eprintln!("delivery unknown, reconcile before resending");
             Err(e)
         }
         Err(e) => Err(e),

@@ -61,6 +61,8 @@ pub struct DeletableGroupResult {
     pub group_id: String,
     /// Error code.
     pub error_code: ErrorCode,
+    /// Per-group diagnostic (v3+).
+    pub error_message: Option<String>,
 }
 
 impl DeleteGroupsResponse {
@@ -76,6 +78,7 @@ impl DeleteGroupsResponse {
             results.push(DeletableGroupResult {
                 group_id,
                 error_code,
+                error_message: None,
             });
         }
 
@@ -87,6 +90,9 @@ impl DeleteGroupsResponse {
 
     /// Decode from version 2 (flexible encoding).
     pub fn decode_v2(buf: &mut impl Buf) -> Result<Self> {
+        Self::decode_flexible(buf, false)
+    }
+    fn decode_flexible(buf: &mut impl Buf, messages: bool) -> Result<Self> {
         let throttle_time_ms = i32::decode(buf)?;
         let result_count =
             check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
@@ -95,10 +101,16 @@ impl DeleteGroupsResponse {
         for _ in 0..result_count {
             let group_id = non_nullable_string("group_id", KafkaString::decode_compact(buf)?.0)?;
             let error_code = ErrorCode::from_i16(i16::decode(buf)?);
+            let error_message = if messages {
+                KafkaString::decode_compact(buf)?.0
+            } else {
+                None
+            };
             let _ = TaggedFields::decode(buf)?;
             results.push(DeletableGroupResult {
                 group_id,
                 error_code,
+                error_message,
             });
         }
 
@@ -115,7 +127,7 @@ impl VersionedEncode for DeleteGroupsRequest {
     fn encode_versioned(&self, version: i16, buf: &mut impl BufMut) -> Result<()> {
         match version {
             0 | 1 => self.encode_v0(buf)?,
-            2 => self.encode_v2(buf)?,
+            2..=3 => self.encode_v2(buf)?,
             _ => return unsupported_encode!("DeleteGroupsRequest", version),
         }
         Ok(())
@@ -127,6 +139,7 @@ impl VersionedDecode for DeleteGroupsResponse {
         match version {
             0 | 1 => Self::decode_v0(buf),
             2 => Self::decode_v2(buf),
+            3 => Self::decode_flexible(buf, true),
             _ => unsupported_decode!("DeleteGroupsResponse", version),
         }
     }
@@ -228,4 +241,17 @@ mod tests {
         assert_eq!(resp.results[0].group_id, "mygroup");
         assert!(resp.results[0].error_code.is_ok());
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_groups_v3_preserves_each_message() {
+    let mut bytes = &[
+        0, 0, 0, 0, 3, 2, b'a', 0, 0, 0, 0, 2, b'b', 0, 134, 4, b'b', b'a', b'd', 0, 0,
+    ][..];
+    let reply = DeleteGroupsResponse::decode_versioned(3, &mut bytes).unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(reply.results[0].error_message, None);
+    assert_eq!(reply.results[1].error_code, ErrorCode::GroupDeletionFailed);
+    assert_eq!(reply.results[1].error_message.as_deref(), Some("bad"));
 }

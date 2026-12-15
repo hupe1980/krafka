@@ -6,7 +6,8 @@
 //! until at least `batch_size` bytes were routed to it, then switch to a
 //! different partition chosen at random. With `partitioner_rack_aware` and a
 //! `client_rack`, a switch only chooses partitions whose leader is in that
-//! rack (KIP-1123), falling back to all partitions when none is.
+//! rack (KIP-1123), falling back to all routable partitions when none is.
+//! A lost leader ends a sticky run early. Keys always use the full count.
 //!
 //! A custom partitioner gets neither the byte accounting nor the racks, as in
 //! Java; its answer is range-checked before the record is queued.
@@ -220,104 +221,93 @@ impl BuiltInPartitioner {
             return partition_for_key(key, partition_count);
         }
 
-        let mut sticky = self.sticky.lock();
-        if !sticky.contains_key(topic) && sticky.len() >= Self::MAX_TRACKED_TOPICS {
-            let evict = sticky.keys().next().cloned();
-            if let Some(evict) = evict {
-                sticky.remove(&evict);
-            }
-        }
-        let entry = sticky.entry(Arc::clone(topic)).or_insert_with(|| Sticky {
-            partition: self.choose(metadata, topic, partition_count, None),
-            bytes: 0,
-        });
-        // The topic shrank (or the state is stale): choose again.
-        if entry.partition as usize >= partition_count {
-            *entry = Sticky {
-                partition: self.choose(metadata, topic, partition_count, None),
-                bytes: 0,
+        metadata.with_routing(topic, |info, brokers| {
+            let leader = |id| {
+                info.and_then(|t| t.leader(id))
+                    .and_then(|id| brokers.get(&id))
             };
-        }
-        let chosen = entry.partition;
-        entry.bytes += record_size;
-        if entry.bytes >= self.batch_size {
-            *entry = Sticky {
-                partition: self.choose(metadata, topic, partition_count, Some(chosen)),
-                bytes: 0,
+            let choose = |avoid| {
+                let all = || pick_other(partition_count, avoid);
+                if info.is_none() {
+                    return all();
+                }
+                // The usual healthy, rack-independent switch costs one draw.
+                if self.rack.is_none() {
+                    let pick = all();
+                    if leader(pick).is_some() {
+                        return pick;
+                    }
+                }
+                choose_routable(partition_count, avoid, self.rack.as_deref(), leader)
+                    .unwrap_or_else(all)
             };
-        }
-        chosen
-    }
-
-    /// A partition chosen uniformly at random, other than `avoid` when there
-    /// is another, among the partitions led in the client's rack if any are.
-    fn choose(
-        &self,
-        metadata: &ClusterMetadata,
-        topic: &str,
-        partition_count: usize,
-        avoid: Option<PartitionId>,
-    ) -> PartitionId {
-        let in_rack = self
-            .rack
-            .as_deref()
-            .map(|rack| partitions_led_in_rack(metadata, topic, rack, partition_count))
-            .filter(|candidates| !candidates.is_empty());
-        match in_rack {
-            Some(candidates) => pick_other(&candidates, avoid),
-            None => {
-                let all: Vec<PartitionId> = (0..partition_count)
-                    .map(|p| PartitionId::try_from(p).unwrap_or(PartitionId::MAX))
-                    .collect();
-                pick_other(&all, avoid)
+            let mut sticky = self.sticky.lock();
+            if !sticky.contains_key(topic) && sticky.len() >= Self::MAX_TRACKED_TOPICS {
+                let evict = sticky.keys().next().cloned();
+                if let Some(evict) = evict {
+                    sticky.remove(&evict);
+                }
             }
-        }
-    }
-}
-
-/// Partitions of `topic` whose current leader advertises `rack`. A leader
-/// that advertises no rack, or no known leader, does not count.
-fn partitions_led_in_rack(
-    metadata: &ClusterMetadata,
-    topic: &str,
-    rack: &str,
-    partition_count: usize,
-) -> Vec<PartitionId> {
-    let Some(info) = metadata.topic_arc(topic) else {
-        return Vec::new();
-    };
-    let mut candidates: Vec<PartitionId> = info
-        .partitions_iter()
-        .filter(|p| p.leader >= 0 && (p.partition as usize) < partition_count)
-        .filter(|p| {
-            metadata
-                .broker(p.leader)
-                .is_some_and(|broker| broker.rack() == Some(rack))
+            let entry = sticky.entry(Arc::clone(topic)).or_insert_with(|| Sticky {
+                partition: choose(None),
+                bytes: 0,
+            });
+            if entry.partition as usize >= partition_count
+                || (info.is_some() && leader(entry.partition).is_none())
+            {
+                entry.partition = choose(None);
+                entry.bytes = 0;
+            }
+            let chosen = entry.partition;
+            entry.bytes = entry.bytes.saturating_add(record_size);
+            if entry.bytes >= self.batch_size {
+                entry.partition = choose(Some(chosen));
+                entry.bytes = 0;
+            }
+            chosen
         })
-        .map(|p| p.partition)
-        .collect();
-    candidates.sort_unstable();
-    candidates
+    }
 }
 
-/// A uniformly random element of `candidates`, other than `avoid` when
-/// `candidates` has another.
-fn pick_other(candidates: &[PartitionId], avoid: Option<PartitionId>) -> PartitionId {
-    let others: Vec<PartitionId> = candidates
-        .iter()
-        .copied()
-        .filter(|p| Some(*p) != avoid)
-        .collect();
-    let pool = if others.is_empty() {
-        candidates
-    } else {
-        &others
-    };
-    match pool.len() {
-        0 => 0,
-        1 => pool[0],
-        n => pool[crate::util::with_rng(|rng| rand::Rng::random_range(rng, 0..n))],
+/// Prefer local leaders, then avoid the previous partition within that tier.
+/// Reservoir sampling keeps ties uniform in one pass and constant space.
+/// Visit partition IDs in order so the seeded simulation is reproducible.
+fn choose_routable<'a>(
+    count: usize,
+    avoid: Option<PartitionId>,
+    rack: Option<&str>,
+    leader: impl Fn(PartitionId) -> Option<&'a crate::metadata::BrokerInfo>,
+) -> Option<PartitionId> {
+    crate::util::with_rng(|rng| {
+        let mut best = None;
+        let mut ties = 0usize;
+        for id in 0..count as PartitionId {
+            let Some(broker) = leader(id) else { continue };
+            let rank = (rack.is_some() && broker.rack() == rack, Some(id) != avoid);
+            let current = best.map(|(r, _)| r);
+            if Some(rank) > current {
+                best = Some((rank, id));
+                ties = 1;
+            } else if Some(rank) == current {
+                ties += 1;
+                if rand::Rng::random_range(rng, 0..ties) == 0 {
+                    best = Some((rank, id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    })
+}
+
+/// Draw uniformly from the dense range, skipping one slot when possible.
+fn pick_other(count: usize, avoid: Option<PartitionId>) -> PartitionId {
+    if count <= 1 {
+        return 0;
     }
+    let skip = avoid.filter(|&p| (p as usize) < count);
+    let n = count - usize::from(skip.is_some());
+    let pick = crate::util::with_rng(|rng| rand::Rng::random_range(rng, 0..n)) as PartitionId;
+    pick + i32::from(skip.is_some_and(|id| pick >= id))
 }
 
 #[cfg(test)]
@@ -390,6 +380,65 @@ mod tests {
             .collect();
 
         assert_eq!(partitions, vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn routing_follows_live_leaders_without_remapping_keys() {
+        let b = crate::testing::FakeBroker::start_cluster(3).await.unwrap();
+        b.create_topic("t", 3);
+        b.set_broker_rack(0, Some("local"));
+        b.set_broker_rack(1, Some("remote"));
+        let m = ClusterMetadata::new(
+            vec![b.bootstrap_servers().split(',').next().unwrap().to_string()],
+            crate::network::ConnectionPool::start(crate::network::ConnectionConfig::default()),
+            std::time::Duration::from_secs(60),
+        );
+        let t: Arc<str> = Arc::from("t");
+        let p = BuiltInPartitioner::new(100, Some("local".into()));
+        let route = |key: Option<&[u8]>| p.partition(&m, &t, key, 1, 3);
+        for (partition, leader) in [(0, 0), (1, 1), (2, 2)] {
+            assert!(b.set_leader("t", partition, leader));
+        }
+        m.force_refresh(Some(&["t"])).await.unwrap();
+        let key = route(Some(b"fixed"));
+        assert_eq!(route(None), 0);
+        assert!(b.set_leader("t", 0, -1));
+        assert!(b.set_leader("t", 2, 0));
+        m.force_refresh(Some(&["t"])).await.unwrap();
+        assert_eq!(
+            route(None),
+            2,
+            "abandon a leaderless sticky partition immediately"
+        );
+        assert_eq!(route(Some(b"fixed")), key);
+        b.set_broker_rack(0, None);
+        m.force_refresh(Some(&["t"])).await.unwrap();
+        let spread = BuiltInPartitioner::new(1, Some("missing".into()));
+        let mut counts = [0; 3];
+        for _ in 0..1000 {
+            counts[spread.partition(&m, &t, None, 1, 3) as usize] += 1;
+        }
+        assert_eq!(counts, [0, 500, 500]);
+        assert_eq!(route(Some(b"fixed")), key);
+    }
+
+    /// Kafka clients 4.4.0 Utils.toPositive(Utils.murmur2(key)) % count,
+    /// concatenated as big-endian Java ints. Includes all four tail lengths.
+    #[test]
+    fn ten_thousand_java_partitions() {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for i in 0..10000usize {
+            let key: Vec<_> = (0..i % 129)
+                .map(|j| (i * 31 + j * 17 + (i >> 8)) as u8)
+                .collect();
+            digest.update(partition_for_key(&key, 1 + i % 257).to_be_bytes());
+        }
+        assert_eq!(
+            format!("{:x}", bytes::Bytes::copy_from_slice(&digest.finalize())),
+            "08dba651c598bfac562bb6237567edfec7a2e05787fdf75dbd23ed87edba3c03"
+        );
     }
 
     fn metadata() -> ClusterMetadata {
@@ -490,9 +539,9 @@ mod tests {
     #[test]
     fn pick_other_avoids_the_partition_just_left() {
         for _ in 0..100 {
-            assert_eq!(pick_other(&[3, 5], Some(3)), 5);
+            assert_eq!(pick_other(2, Some(0)), 1);
         }
-        assert_eq!(pick_other(&[3], Some(3)), 3);
+        assert_eq!(pick_other(1, Some(0)), 0);
     }
 
     /// Cross-validate murmur2 against the Java Kafka client's `Utils.murmur2` test vectors.

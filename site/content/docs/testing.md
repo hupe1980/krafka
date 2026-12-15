@@ -22,6 +22,13 @@ cargo add --dev krafka --features test-broker
 `krafka::testing` is **unstable and outside semver**: the fake broker follows
 the client's internals, and any release may change it.
 
+## Run the round trip
+
+From a krafka checkout, run `cargo run --locked --example fake_broker --features test-broker`.
+It publishes an order, reads offset 0, commits offset 1, closes the consumer,
+then tests a lost acknowledgement. The program checks the broker log and exits
+within 30 seconds after compilation. Add `--offline` if Cargo already has the dependencies.
+
 ## A first test
 
 ```rust,compile
@@ -206,7 +213,15 @@ the rest at the top level.
 `set_throttle(api, duration)` reports a `throttle_time_ms` on every response to
 that API (KIP-219); the response is still sent at once.
 `require_sasl_plain(username, password)` makes every broker demand SASL/PLAIN
-with those credentials.
+with those credentials. `set_sasl_session_lifetime(duration)` makes subsequent
+PLAIN handshakes advertise a lifetime. An expired socket closes on its next
+request. Pass `Duration::ZERO` to disable the limit for new connections.
+
+For MSK IAM, run `cargo test --all-features --lib eks_pod_identity`. A local
+agent exchanges two projected tokens. A local TLS listener observes two
+signed handshakes on separate sockets. This requires neither AWS credentials
+nor a cluster. See [EKS Pod Identity](@/docs/authentication.md#eks-pod-identity)
+for the managed deployment checks.
 
 ## Moving the cluster around
 
@@ -281,6 +296,19 @@ assert_eq!(broker.last_stable_offset("orders", 0), Some(0));
 
 producer.commit().await?;
 ```
+
+### Replay an aborted transform
+
+From a checkout, run `just sim-replay atomic_transform 1`. The seed chooses
+which input to abort and which commit response to lose. A new group reader
+resumes from the committed next offset after each attempt. The producer
+restarts with the same transactional ID after abort. A separate
+`read_committed` reader checks the ordered output IDs. The aborted attempt
+is visible in the raw log only.
+
+The replay covers TV1, TV2 and the ordinary transaction path under TV3
+with `unstable-protocol` enabled. It does not exercise prepared transaction
+recovery. Change the seed to move the faults to different input records.
 
 ### Choosing the transaction protocol
 
@@ -495,8 +523,10 @@ controller routing, KIP-714 telemetry, the full transaction protocol, and
   acquired record and a per-record delivery count. Acknowledging a record the
   member does not hold is `INVALID_RECORD_STATE`. `Accept`, `Reject` and `Gap`
   archive the record, `Release` returns it with a higher delivery count,
-  `Renew` keeps it, and records a member holds come back when it leaves or
-  closes its session. v2's record-limit acquire mode (KIP-1206) acquires
+  and `Renew` restarts its 30-second lock. The broker checks expiry on the
+  next fetch or acknowledgement. Leaving or closing a session releases
+  outstanding records immediately. Acknowledgement ranges within a partition
+  must be ordered and disjoint. Invalid batches leave that partition unchanged. v2's record-limit acquire mode (KIP-1206) acquires
   exactly `max_records`. `ShareGroupDescribe` v1 reports the members, their
   subscriptions and assignments.
 
@@ -507,9 +537,9 @@ needs `StreamsGroupHeartbeat` and an application topology.
 ## What it does not implement
 
 
-- **Acquisition-lock expiry.** A share record returns to the pool when it is
-  released or when its holder leaves — never on a timer. Tests must not be read
-  as validating lock timeouts or `group.share.delivery.attempts`.
+- **Share delivery limits and background expiry.** The fake checks deadlines
+  on access. An idle long poll can wait until its fetch deadline. Use Kafka
+  to test timer wakeups and delivery-count limits.
 - **Multi-member classic rebalancing.** The classic protocol's coordinator side
   is modelled far more shallowly than KIP-848's.
 - **Transaction timeouts.** `transaction.timeout.ms` is validated but no timer
@@ -548,7 +578,7 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 // One Kafka broker; the container is stopped and removed when the handle drops.
 async fn start_kafka() -> ContainerAsync<GenericImage> {
-    GenericImage::new("apache/kafka", "4.3.1")
+    GenericImage::new("apache/kafka", "4.4.0")
         .with_exposed_port(ContainerPort::Tcp(9092))
         .with_wait_for(WaitFor::message_on_stdout("Kafka Server started"))
         .with_mapped_port(9092, ContainerPort::Tcp(9092))
@@ -579,9 +609,9 @@ let records = consumer.poll(Duration::from_secs(10)).await?;
 assert_eq!(records[0].value_str(), Some("order 1001 created"));
 ```
 
-As of 2026-10-09 this uses `testcontainers` 0.27
+This example uses `testcontainers` 0.27
 ([crates.io](https://crates.io/crates/testcontainers)) and the
-`apache/kafka:4.3.1` image ([Docker Hub](https://hub.docker.com/r/apache/kafka)).
+`apache/kafka:4.4.0` image ([Docker Hub](https://hub.docker.com/r/apache/kafka)).
 The fixed host port allows one such container per machine at a time; to run
 several, give each its own port and set `KAFKA_ADVERTISED_LISTENERS` to match,
 which with this image means supplying the full KRaft configuration through
@@ -602,16 +632,18 @@ For contributors. `just ci` is the local gate; each of its recipes is a job in
 | Gate | What it checks | Blocks merge |
 |---|---|---|
 | `just test` | Unit tests, doc tests and the fake-broker integration tests | yes |
-| `just sim` | The deterministic simulation (`tests/simulation.rs`): seeded faults on an in-memory cluster with a paused clock, judged against six invariants (no lost acknowledged write, no duplicate, no aborted read, no partial commit, flush/close completeness, at-least-once). `xtask/determinism.py` keeps the library inside what a seed controls | yes |
+| `just sim` | The deterministic simulation (`tests/simulation.rs`): seeded faults on an in-memory cluster with a paused clock, judged against eight invariants (acknowledged writes, duplicates, aborted reads, partial commits, flush/close completeness, at-least-once delivery, matching topics and atomic transforms). `xtask/determinism.py` keeps the library inside what a seed controls | yes |
 | `just sim-replay <workload> <seed>` | Replays one seed and prints its trace | — |
 | `just sim-long` | 5 000 seeds per workload, then the planted defects in `tests/plants/` (`xtask/plants.py`), each of which must be caught | local only |
 | `just cancel-safety` | Every data-path method has a well-formed `# Cancel safety` section; `tests/cancel_safety.rs` tests each claim by dropping the future at every pending poll | yes |
 | `just no-c` | The default build compiles no C beyond `ring` and links no system library | yes |
 | `just fuzz` | The fuzz targets, 60 s each per pull request | yes |
 | `just semver-check`, `just minimal-versions`, `just cross-build` | API compatibility (an undeclared break warns on a pull request and fails on `main`), minimal dependency versions, musl and windows-gnu builds | yes |
-| `just integration`, `just integration-matrix` | Apache Kafka in Docker (`apache/kafka-native:3.9.0` by default), every supported minor 3.9 → 4.3 | yes |
-| `just integration-sasl`, `just integration-sasl-matrix` | PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER over `SASL_PLAINTEXT` and `SASL_SSL`, Kafka 3.9.0 and 4.3.1. AWS MSK IAM is covered by unit tests only | yes |
+| `just integration`, `just integration-matrix` | Apache Kafka in Docker (`apache/kafka-native:3.9.0` by default), every supported minor 3.9 → 4.4 | yes |
+| `just integration-sasl`, `just integration-sasl-matrix` | PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER over `SASL_PLAINTEXT` and `SASL_SSL`, Kafka 3.9.0 and 4.4.0. MSK IAM uses a separate loopback fixture | yes |
 | `just integration-redpanda` | The Redpanda release pinned in `tests/redpanda/Dockerfile`; `REDPANDA_VERSION=latest` runs the current one | pinned: yes; `latest`: local only |
+| `just broker-record` | Refresh the [broker operation matrix](@/docs/protocol.md#tested-broker-operations) across the pinned Docker listeners. Run `just claims-check` to validate it offline. | recording is local, probes run in CI |
 | `just mutants`, `just mutants-diff origin/main` | cargo-mutants over sequence arithmetic, the in-flight barrier, varint codecs and fetch sessions; `mutants-diff` for a branch's changes. `--re <fn>` scopes a run to one function | local only |
+| `just client-cost` | Scheduled client workload with independent broker verification | local Unix |
 | `just bench-check` | Send- and consume-path regression against a saved baseline | local only |
 | `just ci-job-parity` | Every workflow job is inside `CI` or declared non-blocking | yes |

@@ -6,12 +6,28 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.95-blue.svg)](https://github.com/rust-lang/rust/releases/tag/1.95.0)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-An async Apache Kafka client in Rust for Tokio. Produce records, run
-transactions, read from consumer groups or share groups, and administer a cluster.
+krafka is an async Apache Kafka client for Rust and Tokio. It supports Kafka
+3.9+, transactions, consumer groups, share groups and cluster administration.
 Protocol support is checked against
-<!-- generated:kips:kafka-ref -->Apache Kafka 4.3<!-- /generated -->.
+<!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 ## 🚀 Quick start
+
+From a checkout, run a complete round trip against the in-process test broker.
+It needs no Docker, credentials or Kafka installation.
+
+```sh
+cargo run --locked --example fake_broker --features test-broker
+```
+
+Look for `received order 1001 created at offset 0, committed next offset 1`.
+The [example](examples/fake_broker.rs) also drops an acknowledgement and
+checks that the retried order appears only once. Keep `test-broker` in your
+development dependencies.
+
+### Connect to a real cluster
+
+Start Kafka on `localhost:9092` and create the `orders` topic. In your application run
 
 ```sh
 cargo add krafka
@@ -25,9 +41,16 @@ let kafka = Kafka::builder("localhost:9092").connect().await?;
 let producer = kafka.producer().build().await?;
 producer.send(Record::new("orders", "hello").key("k")).await?;
 
-let consumer = kafka.consumer("my-group").build().await?;
+let consumer = kafka.consumer("my-group")
+    .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
+    .enable_auto_commit(false).build().await?;
 consumer.subscribe(["orders"]).await?;
-while let Some(rec) = consumer.recv().await? { println!("{rec:?}"); }
+if let Some(rec) = consumer.recv().await? {
+    println!("{rec:?}");
+    consumer.commit().await?;
+}
+consumer.close().await?;
+producer.close().await?;
 ```
 
 `Kafka` holds every connection setting — bootstrap servers, client id, TLS and
@@ -64,38 +87,45 @@ configuration.
 in-process fake Kafka cluster with fault injection; see
 [Testing](#-testing-against-a-fake-broker).
 
+For typed records, call `consumer.typed(Ok, decode_value)` to keep byte keys and
+decode values before offsets advance. The [Avro example](examples/schemreg/)
+pairs it with `TypedProducer` and schemreg 0.9.0. It covers prefix and header
+framing, async decoding after polling and replay through the typed hook.
+
 ### What is in the box
 
 | | |
 |---|---|
-| **Clients** | `Producer` (`send` waits, `enqueue` pipelines) and `TypedProducer<K, V>` · `TransactionalProducer` with KIP-447 offset commits and two-phase `prepare`/`complete` · `Consumer`, classic and KIP-848 groups · `ShareConsumer` (KIP-932 share groups) · `AdminClient` |
+| **Clients** | `Producer` (`send` waits, `enqueue` pipelines) and `TypedProducer<K, V>` · `TransactionalProducer` with KIP-447 offset commits and two-phase `prepare`/`complete` · `Consumer` and `TypedConsumer` (sync or async decoding), classic and KIP-848 groups · `ShareConsumer` (KIP-932 share groups) · `AdminClient` |
 | **Security** | rustls TLS and mTLS from files or in-memory PEM, with certificate reload (KIP-1288) · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER · built-in OIDC provider (`client_credentials`, RFC 7523 client assertions) · AWS MSK IAM · every mechanism composes with TLS through `with_tls` |
 | **Observability** | `metrics()` on every client and on `Kafka` returns one `Metrics` snapshot; `prometheus_text()` renders it · spans through `tracing` on OpenTelemetry messaging conventions · KIP-714 client telemetry to brokers that subscribe · producer and consumer interceptors |
 | **Transport** | Set once on the `Kafka` builder: TCP keepalive, response ceiling, in-flight cap, idle eviction, connection cap · a separate coordination connection per group member · KIP-227 incremental fetch sessions · SOCKS5 |
 | **Testing** | `krafka::testing::FakeBroker`: real clients over a real or in-memory socket, fault injection per request, the full transaction protocol, both group protocols and share groups *(`test-broker`; unstable, outside semver)* |
 
 > **Broker versions:** Apache Kafka **3.9+**. KIP-848 groups need 4.0, share
-> groups 4.2; a cluster without a feature fails with an error naming the
-> feature and the setting that avoids it. The Docker suite runs against every
-> supported minor (`just integration-matrix`). **Redpanda** works: versions are
-> negotiated and transactions use transaction version 1 there
-> (`just integration-redpanda`).
+> groups 4.2. The [broker matrix](https://hupe1980.github.io/krafka/docs/protocol/#tested-broker-operations)
+> shows measured operations by image and listener, including Redpanda.
+> Run `just broker-record` to reproduce it with Docker. The
+> [EKS Pod Identity check](https://hupe1980.github.io/krafka/docs/authentication/#eks-pod-identity)
+> runs locally with the AWS SDK and a TLS fixture, without an AWS account.
 
 ## 📦 Cargo features
 
+<!-- generated:kips:readme-features -->
 | Feature | Default | What it adds |
 |---|---|---|
-| `ring` | **yes** | rustls crypto backend on `ring` (compiles C with `cc`). |
-| `rustls-aws-lc-rs` | no | rustls crypto backend on `aws-lc-rs`; offers post-quantum `X25519MLKEM768` first. Needs CMake. |
-| `zstd` | no | Zstd *encoding* (`zrip`, pure Rust). Zstd decoding is always available. |
-| `aws-msk` | no | MSK IAM with the AWS SDK credential chain (pulls `aws-lc-sys`, needs CMake). |
-| `oauth-oidc` | no | Built-in OIDC token provider for OAUTHBEARER. No cryptography dependency. |
-| `native-tls-roots` | no | The platform's root certificates. |
-| `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`). |
-| `unstable-protocol` | no | Protocol versions Kafka marks unstable; outside semver. |
-| `test-broker` | no | `krafka::testing`, the in-process fake broker; outside semver. |
+| `zstd` | no | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
+| `aws-msk` | no | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `native-tls-roots` | no | Platform root certificates for rustls. |
+| `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys. |
+| `unstable-protocol` | no | Unstable Kafka API versions. Outside semver. |
+| `test-broker` | no | In-process fake Kafka cluster for tests. Outside semver. |
+| `ring` | **yes** | rustls with `ring`. Requires a C compiler. |
+| `rustls-aws-lc-rs` | no | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
+<!-- /generated -->
 
-Always compiled in: gzip, Snappy and LZ4, the share consumer, SOCKS5 and
+Always compiled in: pure-Rust Zstd decoding (`zrip`), gzip, Snappy, LZ4, share groups, SOCKS5 and
 KIP-714 telemetry. The two TLS backends are additive; with both, `aws-lc-rs`
 wins, and a process-default rustls provider overrides either.
 `default-features = false` also drops `ring`, so name a backend:
@@ -227,12 +257,22 @@ let _ = AuthConfig::sasl_oauthbearer("your-jwt-token");
 let _ = AuthConfig::aws_msk_iam("access_key", "secret_key", "us-east-1");
 ```
 
+For **MSK on EKS**, enable `aws-msk` and use
+`AuthConfig::aws_msk_iam_default_chain("us-east-1")` with the cluster region.
+Each replacement TLS connection resolves credentials again. See
+[EKS Pod Identity and session rotation](https://hupe1980.github.io/krafka/docs/authentication/#eks-pod-identity).
+
 Certificates rotate with `kafka.refresh_tls().await?` or on a timer with
 `tls_reload_interval`; a reload that fails keeps the previous material.
 Recipes for Azure Event Hubs, Google Managed Kafka, Amazon MSK and Confluent
 Cloud are in [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/).
 
 ## 📈 Observability
+
+To investigate a stall, compare `snapshot.producer.admission` with
+`snapshot.producer.producing`, or `snapshot.consumer.fetching` with
+`snapshot.consumer.decoding`. Each reports active work and continuous busy
+time. Enable `krafka::network=debug` to see which broker handled a request.
 
 ```rust,compile
 use krafka::Kafka;
@@ -279,10 +319,19 @@ transaction protocol, and runs on Tokio's paused clock with
 the semver promise. The [Testing guide](https://hupe1980.github.io/krafka/docs/testing/)
 shows how to test your own code with it and with testcontainers.
 
+To replay a consume-transform-produce failure, run
+`just sim-replay atomic_transform 1`. The simulation restarts a worker after
+an abort, drops a commit reply and verifies both group offsets and visible
+output. Share-group tests can advance Tokio time to expire a 30-second lock.
+
+The default producer moves keyless traffic away from a lost leader as soon
+as metadata reflects the change. Keys retain Java-compatible placement across
+all partitions.
+
 ## 📐 Scope
 
 krafka speaks the **client** side of the Kafka protocol, tracked against
-<!-- generated:kips:kafka-ref -->Apache Kafka 4.3<!-- /generated -->.
+<!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
 **KIPs named in this documentation:** 60 implemented · 7 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071, KIP-1242). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
@@ -293,21 +342,21 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 
 <!-- generated:kips:not-implemented -->
 - **SASL/GSSAPI (Kerberos) authentication** (GSSAPI) — No mature pure-Rust GSSAPI implementation exists, and linking system Kerberos libraries would add a C dependency for every user.
-- **Schema registry client** (schema-registry) — A schema registry is a separate service with its own protocol; krafka provides the serdes::Serializer and Deserializer hooks instead.
+- **Schema registry client** (schema-registry) — Use a registry client with the Serializer and TypedDeserializer hooks.
 - **Async runtimes other than Tokio** (runtime-agnostic) — krafka is built on Tokio and does not abstract over the async runtime.
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
-- **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The broker-reported session lifetime is honoured by replacing a pooled connection before it expires; in-band re-authentication of a live connection is not implemented.
+- **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
 - **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
-- **KIP-1242 Detection and handling of misrouted connections**, partly — ApiVersions v5 is encoded behind unstable-protocol, but the ClusterId and NodeId fields are never populated and REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
+- **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
 - `SaslAuthenticate` is implemented below Kafka's ceiling — pinned at v1: v2 only adds flexible encoding, and the pre-auth reader is deliberately version-pinned so an unauthenticated peer cannot steer it
-- Not spoken by a client (broker-, controller- and KRaft-internal): `LeaderAndIsr`, `StopReplica`, `UpdateMetadata`, `ControlledShutdown`, `Vote`, `BeginQuorumEpoch`, `EndQuorumEpoch`, `AlterPartition`, `Envelope`, `FetchSnapshot`, `BrokerRegistration`, `BrokerHeartbeat`, `UnregisterBroker`, `AllocateProducerIds`, `ControllerRegistration`, `AssignReplicasToDirs`, `UpdateRaftVoter`, `InitializeShareGroupState`, `ReadShareGroupState`, `WriteShareGroupState`, `DeleteShareGroupState`, `ReadShareGroupStateSummary`
+- Not spoken by a client (broker-, controller- and KRaft-internal): `LeaderAndIsr`, `StopReplica`, `UpdateMetadata`, `ControlledShutdown`, `Vote`, `BeginQuorumEpoch`, `EndQuorumEpoch`, `AlterPartition`, `Envelope`, `FetchSnapshot`, `BrokerRegistration`, `BrokerHeartbeat`, `UnregisterBroker`, `AllocateProducerIds`, `ControllerRegistration`, `AssignReplicasToDirs`, `UpdateRaftVoter`, `InitializeShareGroupState`, `ReadShareGroupState`, `WriteShareGroupState`, `DeleteShareGroupState`, `ReadShareGroupStateSummary`, `StreamsGroupTopologyDescriptionUpdate`
 <!-- /generated -->
 
 </details>
@@ -315,12 +364,13 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 ## 🎮 Examples
 
 Each example has a header comment saying what it shows and how to run it.
-Every one reads `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`) except
-`fake_broker`, which needs no broker.
+Broker examples use `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`).
+`fake_broker`, `producer_page` and `recovery` run locally without Kafka.
 
 | Example | What it shows | Run |
 |---|---|---|
 | [`producer`](examples/producer.rs) | `send`, then `enqueue` with the delivery handles awaited later | `cargo run --example producer` |
+| [`producer_page`](examples/producer_page/main.rs) | Keep the unsent suffix and inspect each accepted outcome after a partial failure | `cargo run --example producer_page --features test-broker` |
 | [`consumer`](examples/consumer.rs) | a group member that commits after each batch, then reports lag | `cargo run --example consumer` |
 | [`share_consumer`](examples/share_consumer.rs) | KIP-932: ack or reject each record, check the commit results (Kafka 4.2+) | `cargo run --example share_consumer` |
 | [`exactly_once`](examples/exactly_once.rs) | consume-transform-produce with `send_offsets`; abort and seek back on failure | `cargo run --example exactly_once` |
@@ -328,9 +378,10 @@ Every one reads `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`) except
 | [`metrics`](examples/metrics.rs) | read `Metrics` fields and print Prometheus text | `cargo run --example metrics` |
 | [`tracing`](examples/tracing.rs) | print the clients' spans with `tracing-subscriber` | `cargo run --example tracing` |
 | [`authentication`](examples/authentication.rs) | TLS and SASL from environment variables (`AuthConfig::from_env`) | `cargo run --example authentication` |
+| [`recovery`](examples/recovery.rs) | retry a decode, skip malformed input, reconcile a timeout and abort a transaction | `cargo run --example recovery --features test-broker` |
 | [`fake_broker`](examples/fake_broker.rs) | test your own code against `FakeBroker` under injected faults | `cargo run --example fake_broker --features test-broker` |
 | [`oauth_oidc`](examples/oauth_oidc.rs) | the OIDC token provider with a client secret or an assertion file | `cargo run --example oauth_oidc --features oauth-oidc` |
-| [`msk_iam`](examples/msk_iam.rs) | MSK IAM with the AWS SDK default credential chain | `cargo run --example msk_iam --features aws-msk` |
+| [`msk_iam`](examples/msk_iam.rs) | MSK IAM with the AWS SDK chain including EKS Pod Identity | `cargo run --example msk_iam --features aws-msk` |
 
 ## 📚 Documentation
 
@@ -343,7 +394,7 @@ Release history: **[CHANGELOG.md](CHANGELOG.md)**
 | [Getting Started](https://hupe1980.github.io/krafka/docs/getting-started/) | [Producer](https://hupe1980.github.io/krafka/docs/producer/) | [Authentication](https://hupe1980.github.io/krafka/docs/authentication/) | [Metrics](https://hupe1980.github.io/krafka/docs/metrics/) | [Protocol Support](https://hupe1980.github.io/krafka/docs/protocol/) |
 | [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/) | [Consumer](https://hupe1980.github.io/krafka/docs/consumer/) | [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/) | [Performance](https://hupe1980.github.io/krafka/docs/performance/) | [Architecture](https://hupe1980.github.io/krafka/docs/architecture/) |
 | [Configuration](https://hupe1980.github.io/krafka/docs/configuration/) | [Share Consumer](https://hupe1980.github.io/krafka/docs/share-consumer/) | [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/) | [Testing](https://hupe1980.github.io/krafka/docs/testing/) | [Project and Support](https://hupe1980.github.io/krafka/docs/governance/) |
-| [Upgrading to 0.27](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
+| [Upgrading to 0.34](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
 | [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | | | | |
 
 krafka is pre-1.0: a **minor** release may carry breaking changes, and each
@@ -358,8 +409,14 @@ just              # list every recipe
 just ci           # everything CI runs, except the Docker-backed suites
 just ci-full      # ci + supply-chain audit + Docker integration suites
 just pre-commit   # fmt, clippy, check
+just client-cost  # scheduled sends and consumer replay on loopback (Unix)
 just t <pattern>  # one test by name, with output
 ```
+
+For a performance change, run `just client-cost matrix` and inspect the JSONL
+file under `target/`. Each producer run reconciles 500 acknowledgements with
+the broker log. The [performance guide](https://hupe1980.github.io/krafka/docs/performance/#benchmarking)
+explains queue delay, allocation counts and the identical-build noise check.
 
 `just ci` includes the API-surface and boundary checks
 (`tests/builder_surface.rs`, `private_interfaces` denied), `protocol-parity`,

@@ -158,8 +158,7 @@ let config = AuthConfig::sasl_oauthbearer_token(OAuthBearerToken::new("your-jwt-
 
 #### Automatic Token Refresh via Provider
 
-A token provider is called for every new broker connection, reconnections
-included, so each connection gets a current token. A provider is anything that
+Connections share a token cache with proactive refresh. A provider is anything that
 implements `CredentialProvider<OAuthBearerToken>`: an async closure, or your
 own type.
 
@@ -174,7 +173,7 @@ async fn fetch_access_token() -> krafka::Result<String> {
 }
 
 let config = AuthConfig::sasl_oauthbearer_provider(|| async {
-    // Called on every new broker connection
+    // Called on a cache miss or refresh
     let jwt = fetch_access_token().await?;
     Ok(OAuthBearerToken::new(jwt))
 });
@@ -221,8 +220,8 @@ use krafka::auth::{AuthConfig, OAuthBearerToken, TlsConfig};
 let config = AuthConfig::sasl_oauthbearer_provider(|| async { Ok(OAuthBearerToken::new("fresh-jwt")) }).with_tls(TlsConfig::new());
 ```
 
-The provider is called once per broker connection and may cache tokens
-itself. Each call is bounded by the request timeout (default 30 s).
+A foreground fetch uses the remaining connection deadline. Background refresh
+uses the configured connection timeout.
 
 If `OAuthBearerToken::with_lifetime_ms()` is set, krafka rejects a token that
 is expired or within 30 seconds of expiry before the SASL handshake. Return
@@ -316,11 +315,12 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
 
 - **`https` is required.** A plain-`http` token endpoint is rejected at build
   time.
-- **Errors name the cause.** RFC 6749 §5.2 bodies are parsed, so a failure reads
-  `invalid_client: unknown client id` rather than `HTTP 400`.
+- **Errors include the HTTP status and known RFC 6749 §5.2 codes** such as
+  `invalid_client`. Free-form descriptions may contain secrets and are omitted.
 - **`expires_in` drives refresh.** The token store caches until the token nears
   expiry; a response without `expires_in` falls back to the bounded
-  unknown-expiry schedule rather than being cached forever.
+  unknown-expiry schedule. An explicit non-positive or overflowing duration
+  fails authentication.
 - **The response is capped at 1 MiB while it is read.** A larger body fails the
   fetch after at most that much has been read.
 - **Secrets are redacted in `Debug`.** That includes the protocol layer:
@@ -381,8 +381,7 @@ rustls::crypto::aws_lc_rs::default_provider()
 
 ### Key exchange and post-quantum
 
-The groups krafka offers in the TLS 1.3 ClientHello, in order (rustls 0.23.45,
-read 2026-10-08):
+The TLS 1.3 ClientHello offers these groups in preference order.
 
 | Backend | Groups offered | Post-quantum |
 |---|---|---|
@@ -671,22 +670,52 @@ instance profile, EKS web identity) then fail SigV4 verification at connect.
 
 ### From the AWS SDK Default Chain
 
-For production deployments on EC2, ECS, Lambda, or EKS, use the AWS SDK default chain:
+Enable `aws-msk` and pass the cluster region. The provider resolves
+credentials for each new TLS connection. Calling
+`AwsMskIamCredentials::from_default_chain(...).await` yourself gives you a
+single snapshot that cannot follow rotation.
 
 ```rust,compile
-use krafka::auth::{AuthConfig, AwsMskIamCredentials};
+use krafka::auth::AuthConfig;
 
-// Requires the `aws-msk` feature:
-//   cargo add krafka --features aws-msk
-
-// Loads from (in order):
-// 1. Environment variables
-// 2. Shared credentials file (~/.aws/credentials)
-// 3. IAM role for EC2/ECS/Lambda
-// 4. Web identity token (for EKS)
-let creds = AwsMskIamCredentials::from_default_chain("us-east-1").await?;
-let config = AuthConfig::aws_msk_iam_with_credentials(creds);
+let config = AuthConfig::aws_msk_iam_default_chain("us-east-1");
 ```
+
+### EKS Pod Identity
+
+1. Install the EKS Pod Identity Agent on the nodes and associate the pod's
+   namespace and service account with an IAM role. Grant the role
+   `kafka-cluster:Connect` and permissions for the topics and groups it uses.
+2. Use the MSK IAM bootstrap DNS names and the cluster's region. Allow the
+   pod to reach the brokers and the local agent. Exclude the agent address
+   from proxies where applicable.
+3. With `aws-msk`, use the constructor above or `Kafka::builder_from_env()`
+   with `KAFKA_SECURITY_PROTOCOL=SASL_SSL`, `KAFKA_SASL_MECHANISM=AWS_MSK_IAM`,
+   `AWS_REGION` and `KAFKA_BOOTSTRAP_SERVERS`. Run the `msk_iam` example
+   inside the pod to check topic listing. That operation also needs topic
+   describe permission.
+
+[EKS injects](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html)
+`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
+The SDK uses that file to authenticate to the agent. Only the resulting STS
+session token is part of the signed MSK request. Never copy the projected
+token to `AWS_SESSION_TOKEN`. Environment credentials, shared profiles and
+web identity (IRSA) take precedence over container credentials. Remove
+unintended sources and restrict pod access to node metadata. Set
+`AWS_EC2_METADATA_DISABLED=true` to disable the SDK's EC2 fallback.
+
+**Does the role session name have to stay fixed?** Kafka compares principals
+during reauthentication on an existing socket.
+[EKS can generate a different STS session name](https://docs.aws.amazon.com/eks/latest/APIReference/API_auth_AssumeRoleForPodIdentity.html)
+and [AWS documents the resulting failure](https://github.com/aws/aws-msk-iam-auth#failure-during-re-authentication-due-to-session-name-change-eks-pod-identityother-credential-providers).
+Krafka replaces a connection due for renewal on its next checkout. Each
+new socket authenticates independently. No extra AssumeRole step or fixed
+session name is needed for this path. Keep the intended role and permissions
+consistent across renewals. A session name is separate from the Kafka group ID.
+
+Local tests use the real Rust SDK with a loopback agent and TLS broker fixture.
+They cover rotation and signing. They cannot verify a cluster's IAM policies,
+DNS, routing or managed broker behavior.
 
 ### With Explicit Credentials (Development Only)
 
@@ -747,7 +776,7 @@ The implementation uses AWS Signature v4 signing:
 
 - **Service Name**: `kafka-cluster`
 - **Action**: `kafka-cluster:Connect`  
-- **Payload Format**: JSON with signed headers
+- **Payload Format**: JSON with a presigned query, signing only `host`. Success requires a version `2020_10_22` reply with a nonempty `request-id`.
 - **TLS Required**: Always uses SASL_SSL (TLS is mandatory)
 - **Region-Aware**: Credentials are scoped to AWS region
 - **Clock Skew**: Authentication uses the system clock. On recognized SigV4
@@ -796,6 +825,7 @@ let tls = TlsConfig::new().with_alpn_protocols(vec![b"kafka".to_vec()]);
 | `sasl_oauthbearer_provider(provider)` | SASL_PLAINTEXT | OAUTHBEARER |
 | `aws_msk_iam(key, secret, region)` | SASL_SSL | AWS_MSK_IAM |
 | `aws_msk_iam_with_credentials(creds)` | SASL_SSL | AWS_MSK_IAM |
+| `aws_msk_iam_default_chain(region)` (`aws-msk`) | SASL_SSL | AWS_MSK_IAM |
 | `aws_msk_iam_provider(provider)` | SASL_SSL | AWS_MSK_IAM |
 
 Plus one method that applies to all of them:
@@ -821,7 +851,8 @@ environment variables.
 | `KAFKA_SSL_KEY_PASSWORD` | passphrase for an encrypted client key; requires the key and the `tls-encrypted-keys` feature |
 | `KAFKA_SSL_SNI_HOSTNAME` | SNI override |
 
-`AWS_MSK_IAM` takes its credentials from `AwsMskIamCredentials::from_env()`.
+With `aws-msk`, `AWS_MSK_IAM` uses the SDK chain and the region from
+`AWS_REGION` or `AWS_DEFAULT_REGION`. Without it, static environment keys are required.
 Setting only one half of the client-certificate pair, or a key passphrase
 without a key, is an error. No environment variable disables certificate
 verification; that takes `TlsConfig::insecure()` in code.
@@ -856,13 +887,16 @@ Clients that need different credentials use different handles.
 
 ## Session Reauthentication (KIP-368)
 
-When a broker reports a session lifetime in `SaslAuthenticate` v1
-([KIP-368](https://cwiki.apache.org/confluence/display/KAFKA/KIP-368%3A+Allow+SASL+Connections+to+Periodically+Re-Authenticate)),
-krafka sets a deadline at a random point between 85 % and 95 % of it. The pool
-replaces a connection past its deadline on the next lookup with a new one that
-authenticates again; the old one closes once its pending requests complete.
-The connection is replaced, not re-authenticated in place. No configuration is
-needed, and it applies to every SASL mechanism.
+Krafka uses the shorter of the positive lifetime in `SaslAuthenticate` v1
+([KIP-368](https://cwiki.apache.org/confluence/display/KAFKA/KIP-368%3A+Allow+SASL+Connections+to+Periodically+Re-Authenticate))
+and the remaining lifetime of a resolved OAuth token. Either limit can
+apply on its own. Without either limit there is no scheduled replacement.
+
+The pool chooses a renewal point between 85% and 95% of that interval.
+At the next checkout after that point it opens a new connection and lets
+pending requests on the old socket drain. An idle client can therefore
+go past the deadline without dialing. This applies to data and coordination
+connections. Krafka does not run a second SASL exchange on the same socket.
 
 ## Security Best Practices
 

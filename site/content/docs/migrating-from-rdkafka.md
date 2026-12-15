@@ -7,16 +7,8 @@ weight = 24
 slug_id = "migrating-from-rdkafka"
 +++
 
-This guide maps an application written against
-[`rdkafka`](https://crates.io/crates/rdkafka) 0.39.0 (the latest release on
-crates.io as of 2026-10-08) to krafka. `rdkafka` 0.39.0 builds `rdkafka-sys`
-4.10.0, which bundles librdkafka 2.12.1; the librdkafka defaults quoted below
-come from that version's
-[CONFIGURATION.md](https://github.com/confluentinc/librdkafka/blob/v2.12.1/CONFIGURATION.md)
-and are unchanged in librdkafka 2.16.0, the latest release as of 2026-10-09
-([CONFIGURATION.md at v2.16.0](https://github.com/confluentinc/librdkafka/blob/v2.16.0/CONFIGURATION.md)).
-
-The shape of the change:
+This guide maps [rdkafka 0.39](https://crates.io/crates/rdkafka/0.39.0)
+to krafka. The comparison uses the [librdkafka 2.12.1 defaults](https://github.com/confluentinc/librdkafka/blob/v2.12.1/CONFIGURATION.md).
 
 - `ClientConfig` with string keys becomes typed setters. Connection settings go
   on `Kafka::builder(bootstrap)`; role settings go on `kafka.producer()`,
@@ -32,8 +24,7 @@ The shape of the change:
 ## Property mapping
 
 "Same" in the default column means the krafka default equals the librdkafka
-one. Where they differ, both are given, librdkafka's as of 2.12.1/2.16.0
-(2026-10-09, sources above).
+one. Where they differ, the table lists both values.
 
 ### Global properties
 

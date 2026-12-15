@@ -471,3 +471,18 @@ async fn redpanda_consumer_close_does_not_wedge_shared_connection() {
     producer.close().await.unwrap();
     drop(client);
 }
+
+#[path = "support/broker_contract.rs"]
+mod broker_contract;
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn broker_contract_plaintext() {
+    let (image, tag) = image_ref();
+    broker_contract::check(
+        krafka::Kafka::builder(redpanda()),
+        &format!("{image}:{tag}"),
+        "plaintext",
+    )
+    .await;
+}

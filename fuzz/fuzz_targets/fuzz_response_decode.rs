@@ -73,6 +73,7 @@ fn decode(api: ApiKey, version: i16, buf: &mut Bytes) {
         ExpireDelegationToken => ExpireDelegationTokenResponse,
         DescribeDelegationToken => DescribeDelegationTokenResponse,
         DeleteGroups => DeleteGroupsResponse,
+        UnregisterController => UnregisterControllerResponse,
         ElectLeaders => ElectLeadersResponse,
         IncrementalAlterConfigs => IncrementalAlterConfigsResponse,
         AlterPartitionReassignments => AlterPartitionReassignmentsResponse,

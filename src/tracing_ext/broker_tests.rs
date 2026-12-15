@@ -132,8 +132,12 @@ fn field<'a>(span: &'a Recorded, name: &str) -> Option<&'a str> {
     span.fields.get(name).map(String::as_str)
 }
 
-/// Names semantic conventions v1.44.0 deprecated, and what replaced the key.
+/// Names semantic conventions v1.45.0 deprecated, and what replaced the key.
 const DEPRECATED: &[&str] = &[
+    "messaging.system",
+    "messaging.kafka.offset",
+    "messaging.kafka.message.tombstone",
+    "messaging.kafka.cluster.id",
     "messaging.operation",
     "messaging.kafka.destination.partition",
     "messaging.kafka.message.offset",
@@ -154,9 +158,16 @@ fn assert_clean(spans: &[Recorded], key: &str) {
         for (name, value) in &span.fields {
             assert!(!DEPRECATED.contains(&name.as_str()), "{name} on {span:?}");
             assert!(
-                ["otel.", "messaging.", "error.", "krafka."]
-                    .iter()
-                    .any(|ns| name.starts_with(ns)),
+                [
+                    "otel.",
+                    "messaging.",
+                    "error.",
+                    "krafka.",
+                    "server.",
+                    "kafka."
+                ]
+                .iter()
+                .any(|ns| name.starts_with(ns)),
                 "un-namespaced {name} on {span:?}"
             );
             assert!(!value.contains(key), "key bytes in {name} on {span:?}");
@@ -165,7 +176,7 @@ fn assert_clean(spans: &[Recorded], key: &str) {
     }
 }
 
-/// One `send` span per record, kind producer, v1.44.0
+/// One `send` span per record, kind producer, v1.45.0
 /// attributes, ended at the acknowledgement; no key, no hash.
 ///
 /// Reverted-line controls: without the span in `SendObligation::on_send`
@@ -195,24 +206,21 @@ async fn a_send_records_one_producer_span_per_record() {
         .expect("the keyed record's span");
     assert_eq!(field(span, "otel.name"), Some("send orders"));
     assert_eq!(field(span, "otel.kind"), Some("producer"));
-    assert_eq!(field(span, "messaging.system"), Some("kafka"));
+    assert_eq!(field(span, "messaging.system.name"), Some("kafka"));
     assert_eq!(field(span, "messaging.operation.name"), Some("send"));
     assert_eq!(field(span, "messaging.operation.type"), Some("send"));
     assert_eq!(field(span, "messaging.destination.name"), Some("orders"));
     assert_eq!(field(span, "messaging.destination.partition.id"), Some("0"));
     assert_eq!(
-        field(span, "messaging.kafka.offset"),
+        field(span, "kafka.offset"),
         Some(metadata.offset.to_string().as_str())
     );
     assert_eq!(field(span, "messaging.client.id"), Some("svc"));
     assert_eq!(field(span, "error.type"), None);
-    assert_eq!(field(span, "messaging.kafka.message.tombstone"), None);
+    assert_eq!(field(span, "kafka.message.tombstone"), None);
     assert!(span.closed, "the span ends at the acknowledgement");
     let tombstone = spans.iter().find(|s| !std::ptr::eq(*s, span)).unwrap();
-    assert_eq!(
-        field(tombstone, "messaging.kafka.message.tombstone"),
-        Some("true")
-    );
+    assert_eq!(field(tombstone, "kafka.message.tombstone"), Some("true"));
     assert_clean(&recorder.all(), key);
     producer.close().await.unwrap();
 }

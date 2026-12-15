@@ -210,7 +210,7 @@ impl ScramClient {
                 .find_map(|p| p.strip_prefix("e="))
         }) {
             self.state = ScramState::Failed;
-            return Err(KrafkaError::auth(format!("SCRAM server error: {error}")));
+            return Err(server_error(error));
         }
 
         // Parse server-first-message
@@ -358,7 +358,7 @@ impl ScramClient {
         // Check for error
         if let Some(error) = server_final_str.strip_prefix("e=") {
             self.state = ScramState::Failed;
-            return Err(KrafkaError::auth(format!("SCRAM server error: {error}")));
+            return Err(server_error(error));
         }
 
         // Parse server signature
@@ -502,6 +502,24 @@ fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.ct_eq(b).into()
+}
+
+// RFC 5802 §7 reserves extension values. A peer can put credentials in them.
+fn server_error(code: &str) -> KrafkaError {
+    match code {
+        "invalid-encoding"
+        | "extensions-not-supported"
+        | "invalid-proof"
+        | "channel-bindings-dont-match"
+        | "server-does-support-channel-binding"
+        | "channel-binding-not-supported"
+        | "unsupported-channel-binding-type"
+        | "unknown-user"
+        | "invalid-username-encoding"
+        | "no-resources"
+        | "other-error" => KrafkaError::auth(format!("SCRAM server error: {code}")),
+        _ => KrafkaError::auth("SCRAM server error"),
+    }
 }
 
 #[cfg(test)]

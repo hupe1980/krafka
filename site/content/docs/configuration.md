@@ -41,16 +41,16 @@ table.
 <!-- generated:kips:features -->
 | Feature | Default | Gates API versions | Description |
 |---------|---------|--------------------|-------------|
-| `zstd` | no | — | Zstd compression on the producer via `zrip` (pure Rust). Zstd decompression is always on. |
-| `aws-msk` | no | — | AWS MSK IAM authentication with the SDK credential chain; compiles C and needs CMake (`aws-lc-sys`). |
-| `oauth-oidc` | no | — | Built-in OIDC token provider for SASL/OAUTHBEARER: the `client_credentials` grant (KIP-768) and RFC 7523 client assertions (KIP-1258). Adds no cryptography dependency. |
-| `native-tls-roots` | no | — | Load platform-native root certificates via `rustls-native-certs`. |
-| `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate. |
-| `unstable-protocol` | no | `ApiVersions` v5, `InitProducerId` v6 | Protocol versions Kafka marks `latestVersionUnstable`; a released broker advertises them only with `unstable.api.versions.enable=true`. No semver promise. |
-| `test-broker` | no | — | In-process fake Kafka broker (`krafka::testing`) for testing your own code against a real client. Not for production builds; no semver promise. |
-| `internal` | no | — | Tooling only: exposes `krafka::__private` to krafka's own benches and fuzz targets. Not a user feature; no semver promise. |
-| `ring` | **yes** | — | rustls crypto backend using `ring`. |
-| `rustls-aws-lc-rs` | no | — | rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C and needs CMake (`aws-lc-sys`). |
+| `zstd` | no | — | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
+| `aws-msk` | no | — | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | — | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `native-tls-roots` | no | — | Platform root certificates for rustls. |
+| `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys. |
+| `unstable-protocol` | no | `InitProducerId` v6 | Unstable Kafka API versions. Outside semver. |
+| `test-broker` | no | — | In-process fake Kafka cluster for tests. Outside semver. |
+| `internal` | no | — | Private benchmark and fuzzing APIs. Outside semver. |
+| `ring` | **yes** | — | rustls with `ring`. Requires a C compiler. |
+| `rustls-aws-lc-rs` | no | — | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
 <!-- /generated -->
 
 ## Connection Configuration (`Kafka::builder`)
@@ -60,7 +60,7 @@ table.
 | `bootstrap_servers` | String | Required | The argument of `Kafka::builder`: comma-separated `host:port` pairs |
 | `client_id` | String | `"krafka"` | Client identifier sent with every request of every client (`client.id`) |
 | `security` | `AuthConfig` | plaintext | TLS and SASL; see [Authentication](@/docs/authentication.md) |
-| `request_timeout` | Duration | `30s` | How long one request may wait for its response (`request.timeout.ms`); a consumer's `JoinGroup` and `SyncGroup` wait up to the rebalance timeout instead. Must be ≥ `connect_timeout` |
+| `request_timeout` | Duration | `30s` | Initial discovery shares one budget across all seeds. This also bounds each request (`request.timeout.ms`). A consumer's `JoinGroup` and `SyncGroup` wait up to the rebalance timeout instead. Must be ≥ `connect_timeout` |
 | `connect_timeout` | Duration | `10s` | Budget for one connection attempt to one broker: TCP, then the TLS and SASL handshakes. The floor on `request_timeout` |
 | `metadata_max_age` | Duration | `5m` | Max age before a metadata refresh (`metadata.max.age.ms`) |
 | `metadata_topic_cache_ttl` | `Option<Duration>` | `Some(5m)` | How long a topic entry may sit **idle** before a partial refresh evicts it (`metadata.max.idle.ms`). Any use resets the timer. `None` disables eviction |
@@ -70,6 +70,17 @@ table.
 | `proxy` | `ProxyConfig` | direct | SOCKS5 route for every connection; see [SOCKS5 Proxy](#socks5-proxy) |
 
 The transport settings below are connection settings too.
+
+### Choosing a client ID
+
+Use a stable service name such as `orders.eu-1` that meets your broker's
+naming and quota policy. The handle forwards the supplied ID unchanged to
+every client it builds. Use a separate handle when two workloads require
+different client IDs. Keep credentials and personal information out of
+this field because brokers can expose it in group descriptions and logs.
+
+The consumer group ID controls membership and offset storage. Changing
+`client_id` does not move offsets to another group or change the IAM role.
 
 ### Transport
 
@@ -146,7 +157,7 @@ Acks::All     // -1: Wait for all in-sync replicas
 
 Every codec decodes in every build (zstd through the pure-Rust `zrip`).
 Gzip, Snappy and LZ4 also encode in every build; zstd *encoding* is opt-in
-through the `zstd` feature, also pure Rust through `zrip`.
+through the `zstd` feature, which compiles the C zstd library through `zstd-sys`.
 Use `Compression::is_available()` to check whether a codec can encode;
 `build()` rejects a codec that cannot.
 
@@ -216,7 +227,7 @@ partitions and commits nothing.
 | `initial_offsets` | `(TopicPartition, Offset)` pairs | — | Start offsets used before `auto_offset_reset` |
 | `rebalance_listener` | `impl ConsumerRebalanceListener` | none | Assignment-change callbacks |
 | `interceptor` | `impl ConsumerInterceptor` | none | Append an interceptor to the chain |
-| `key_deserializer` / `value_deserializer` | `impl Deserializer` | none | Decode keys/values before they are returned |
+| `key_deserializer` / `value_deserializer` | `impl Deserializer` | none | Transform bytes before typed decoding. For domain values use [Consumer::typed](@/docs/consumer.md#typed-keys-and-values) |
 | `metrics_push` | bool | `true` | Push metrics to brokers that subscribe to them (KIP-714, `enable.metrics.push`) |
 
 ### AutoOffsetReset Values

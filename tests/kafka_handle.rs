@@ -19,7 +19,7 @@ const T: Duration = Duration::from_secs(2);
 
 fn sasl_kafka(broker: &FakeBroker, password: &str) -> krafka::KafkaBuilder {
     Kafka::builder(broker.bootstrap_servers())
-        .client_id("orders")
+        .client_id("Orders.EU_01-prod")
         .security(AuthConfig::sasl_plain("alice", password))
         .request_timeout(T)
         .connect_timeout(T)
@@ -28,7 +28,7 @@ fn sasl_kafka(broker: &FakeBroker, password: &str) -> krafka::KafkaBuilder {
 /// US1: a producer, a consumer, a share consumer and an admin client built
 /// from one handle all authenticate with the handle's SASL settings and send
 /// its client id. Every connection that carries a request authenticated
-/// first, and every request carries `client_id = "orders"`.
+/// first, and every request carries `client_id = "Orders.EU_01-prod"`.
 #[tokio::test]
 async fn every_client_uses_the_handles_security_and_client_id() {
     let broker = FakeBroker::start().await.unwrap();
@@ -73,7 +73,7 @@ async fn every_client_uses_the_handles_security_and_client_id() {
     for request in &requests {
         assert_eq!(
             request.client_id.as_deref(),
-            Some("orders"),
+            Some("Orders.EU_01-prod"),
             "{:?} carried another client id",
             request.api_key
         );

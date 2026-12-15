@@ -853,6 +853,14 @@ impl FakeBroker {
         });
     }
 
+    /// Advertise a SASL lifetime on subsequent PLAIN handshakes and close
+    /// expired sockets on their next request. Zero disables expiration.
+    pub fn set_sasl_session_lifetime(&self, lifetime: Duration) {
+        self.shared.mutate(|s| {
+            s.sasl_session_lifetime_ms = i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX);
+        });
+    }
+
     /// Switch producer-state enforcement on partition leaders on or off.
     ///
     /// On by default, as on every broker: duplicates of any of a producer's
@@ -1272,6 +1280,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut authenticated = false;
+    let mut session_end = None;
     loop {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf).await {
@@ -1338,7 +1347,13 @@ where
             at: shared.started.elapsed(),
         });
 
-        let sasl_plain = shared.cluster.lock().sasl_plain.clone();
+        if session_end.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Ok(());
+        }
+        let (sasl_plain, lifetime) = {
+            let state = shared.cluster.lock();
+            (state.sasl_plain.clone(), state.sasl_session_lifetime_ms)
+        };
         if let Some(credentials) = sasl_plain {
             let mut body = BytesMut::new();
             match api_key {
@@ -1350,7 +1365,11 @@ where
                 }
                 ApiKey::SaslAuthenticate => {
                     authenticated =
-                        handlers::sasl_authenticate(&mut frame, &credentials, &mut body)?;
+                        handlers::sasl_authenticate(&mut frame, &credentials, lifetime, &mut body)?;
+                    if authenticated && lifetime > 0 {
+                        session_end = tokio::time::Instant::now()
+                            .checked_add(Duration::from_millis(lifetime as u64));
+                    }
                     write_response(&mut stream, &header, &body).await?;
                     continue;
                 }

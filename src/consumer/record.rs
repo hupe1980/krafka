@@ -11,7 +11,7 @@ use crate::{Headers, Offset, PartitionId, Timestamp};
 #[non_exhaustive]
 #[must_use = "contains data consumed from Kafka"]
 #[derive(Debug, Clone)]
-pub struct ConsumerRecord {
+pub struct ConsumerRecord<K = Bytes, V = Bytes> {
     /// Topic name, shared by every record of the topic in one fetch.
     pub topic: Arc<str>,
     /// Partition.
@@ -24,9 +24,9 @@ pub struct ConsumerRecord {
     /// log-append time.
     pub timestamp_type: TimestampType,
     /// Record key.
-    pub key: Option<Bytes>,
+    pub key: Option<K>,
     /// Record value.
-    pub value: Option<Bytes>,
+    pub value: Option<V>,
     /// Headers in wire order, duplicates and null values kept — the same type
     /// a produced [`Record`](crate::Record) carries. A key that is not valid
     /// UTF-8 is decoded lossily (U+FFFD), as Java's `Header.key()` does.
@@ -61,29 +61,44 @@ impl ConsumerRecord {
         }
     }
 
-    /// Returns `true` if this record is a tombstone (delete marker): a key
-    /// and no value. Log compaction removes older records for that key.
-    #[inline]
-    pub fn is_tombstone(&self) -> bool {
-        self.key.is_some() && self.value.is_none()
+    pub(super) fn with_fields<K, V>(
+        self,
+        key: Option<K>,
+        value: Option<V>,
+    ) -> ConsumerRecord<K, V> {
+        ConsumerRecord {
+            topic: self.topic,
+            partition: self.partition,
+            offset: self.offset,
+            timestamp: self.timestamp,
+            timestamp_type: self.timestamp_type,
+            key,
+            value,
+            headers: self.headers,
+            leader_epoch: self.leader_epoch,
+            delivery_count: self.delivery_count,
+        }
     }
+}
 
+impl<V> ConsumerRecord<Bytes, V> {
     /// Serialized key size in bytes, or `None` if the key is absent.
     #[inline]
     pub fn serialized_key_size(&self) -> Option<usize> {
         self.key.as_ref().map(|k| k.len())
     }
 
-    /// Serialized value size in bytes, or `None` if the value is absent.
-    #[inline]
-    pub fn serialized_value_size(&self) -> Option<usize> {
-        self.value.as_ref().map(|v| v.len())
-    }
-
     /// Get the key as a string if present.
     #[inline]
     pub fn key_str(&self) -> Option<&str> {
         self.key.as_ref().and_then(|k| std::str::from_utf8(k).ok())
+    }
+}
+impl<K> ConsumerRecord<K, Bytes> {
+    /// Serialized value size in bytes, or `None` if the value is absent.
+    #[inline]
+    pub fn serialized_value_size(&self) -> Option<usize> {
+        self.value.as_ref().map(|v| v.len())
     }
 
     /// Get the value as a string if present.
@@ -92,6 +107,14 @@ impl ConsumerRecord {
         self.value
             .as_ref()
             .and_then(|v| std::str::from_utf8(v).ok())
+    }
+}
+impl<K, V> ConsumerRecord<K, V> {
+    /// Returns `true` if this record is a tombstone (delete marker): a key
+    /// and no value. Log compaction removes older records for that key.
+    #[inline]
+    pub fn is_tombstone(&self) -> bool {
+        self.key.is_some() && self.value.is_none()
     }
 
     /// The first header named `key`: `Some(Some(value))`, `Some(None)` for a

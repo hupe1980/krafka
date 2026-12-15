@@ -59,10 +59,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOWLIST = {
     # std / core
     "unwrap", "expect", "unwrap_err", "unwrap_or", "unwrap_or_else",
-    "unwrap_or_default", "map_err", "map", "and_then", "ok_or_else", "clone",
+    "unwrap_or_default", "map_err", "map", "and_then", "ok", "ok_or_else", "clone",
     "to_string", "into", "iter", "collect", "push", "insert", "get", "len",
     "await", "as_str", "as_ref", "parse", "join", "spawn", "lock", "read",
-    "write", "send", "recv", "next", "filter", "for_each", "unwrap_or_err",
+    "write", "send", "recv", "next", "filter", "filter_map", "for_each", "unwrap_or_err",
     "as_millis", "as_secs", "duration_since", "tick", "extend", "is_empty",
     "as_deref", "unwrap_or_default", "from_utf8_lossy", "retain", "contains",
     # tokio / futures
@@ -140,7 +140,11 @@ def main() -> int:
             if m.group(1) not in defined:
                 failures.append((rel, m.group(1), text[: m.start()].count("\n") + 1))
 
+        # Only the runnable cookbook adapter uses the schemreg builder.
+        external = {"registry", "schema", "try_encode_ser", "try_encode_ser_with_header"}
         for m in re.finditer(r"^\s*\.(\w+)\(", text, re.M):
+            if doc.name == "cookbook.md" and m.group(1) in external:
+                continue
             if m.group(1) not in defined:
                 failures.append((rel, m.group(1), text[: m.start()].count("\n") + 1))
 

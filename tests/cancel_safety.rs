@@ -743,6 +743,76 @@ async fn consumer_recv() {
     .await;
 }
 
+// Force a cancellation point inside each field conversion, after fetch.
+struct YieldingDecoder;
+
+impl krafka::serdes::TypedDeserializer for YieldingDecoder {
+    type Output = bytes::Bytes;
+
+    async fn deserialize(
+        &self,
+        _: &str,
+        _: &krafka::Headers,
+        bytes: bytes::Bytes,
+        _: bool,
+    ) -> krafka::Result<bytes::Bytes> {
+        tokio::task::yield_now().await;
+        Ok(bytes)
+    }
+}
+
+struct TypedCase {
+    broker: FakeBroker,
+    reader: krafka::consumer::TypedConsumer<YieldingDecoder, YieldingDecoder>,
+}
+
+async fn typed_setup() -> TypedCase {
+    let Consume { broker, consumer } = assigned().await;
+    TypedCase {
+        broker,
+        reader: consumer.typed(YieldingDecoder, YieldingDecoder),
+    }
+}
+
+impl TypedCase {
+    async fn finish(self, records: Vec<ConsumerRecord>) {
+        consume_finish(
+            Consume {
+                broker: self.broker,
+                consumer: self.reader.into_inner(),
+            },
+            records,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_poll_and_recv() {
+    drop_at_every_poll(
+        "TypedConsumer::poll",
+        typed_setup,
+        |s| Box::pin(s.reader.poll(Duration::from_secs(5))),
+        async |state, out| {
+            state
+                .finish(out.map(Result::unwrap).unwrap_or_default())
+                .await
+        },
+    )
+    .await;
+    drop_at_every_poll(
+        "TypedConsumer::recv",
+        typed_setup,
+        |s| Box::pin(s.reader.recv()),
+        async |state, out| {
+            state
+                .finish(out.map(|r| r.unwrap().unwrap()).into_iter().collect())
+                .await
+        },
+    )
+    .await;
+}
+
 /// `ConsumerStream` is cancel safe.
 #[tokio::test(start_paused = true)]
 async fn consumer_stream() {

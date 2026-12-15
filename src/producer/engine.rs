@@ -1372,6 +1372,7 @@ async fn produce(
         return RequestDone { broker, results };
     }
 
+    let producing = context.metrics.producing.enter();
     let response = connection
         .send_request(ApiKey::Produce, version, |buf| {
             buf.put_slice(&body);
@@ -1379,6 +1380,7 @@ async fn produce(
         })
         .await
         .and_then(|mut bytes| ProduceResponse::decode_versioned(version, &mut bytes));
+    drop(producing);
     let response = match response {
         Ok(response) => response,
         Err(error) => {

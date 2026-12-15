@@ -251,3 +251,215 @@ async fn a_stale_pattern_evaluation_does_not_overwrite_a_newer_subscribe() {
         vec!["x".to_string()]
     );
 }
+
+#[tokio::test]
+async fn typed_fields_preserve_headers_metadata_and_nulls() {
+    struct Key;
+    impl crate::serdes::TypedDeserializer for Key {
+        type Output = u8;
+        async fn deserialize(
+            &self,
+            topic: &str,
+            headers: &crate::Headers,
+            bytes: Bytes,
+            is_key: bool,
+        ) -> Result<u8> {
+            assert!(is_key);
+            assert_eq!(topic, "orders");
+            assert_eq!(headers.len(), 2);
+            Ok(bytes[0])
+        }
+    }
+
+    let consumer = test_consumer();
+    buffer_records(&consumer, 2);
+    {
+        let delivery = consumer.state.lock().take_delivery(2).unwrap();
+        let mut guard = DeliveryGuard::new(&consumer.state, delivery);
+        let r = &mut guard.records_mut()[0];
+        r.key = Some(Bytes::from_static(&[42]));
+        r.value = None;
+        r.headers.push(("id".into(), None));
+        r.headers
+            .push(("id".into(), Some(Bytes::from_static(b"v"))));
+        r.timestamp = 123;
+        r.leader_epoch = Some(8);
+    }
+    let typed = consumer.typed(Key, |v: Bytes| Ok(v[0] + 1));
+    let batch = typed.poll(Duration::ZERO).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    let r = &batch[0];
+    assert!(r.is_tombstone());
+    assert_eq!(
+        (r.key, r.timestamp, r.leader_epoch),
+        (Some(42), 123, Some(8))
+    );
+    assert_eq!(
+        r.headers_by_key("id"),
+        vec![None, Some(&Bytes::from_static(b"v"))]
+    );
+    assert_eq!((batch[1].key, batch[1].value), (None, Some(2)));
+    assert_eq!(position(&typed.into_inner()), Some(2));
+}
+
+#[tokio::test]
+async fn typed_retry_replays_original_bytes_and_counts_only_delivered_records() {
+    let mut consumer = test_consumer();
+    consumer.value_deserializer = Some(Arc::new(FailAt {
+        fail_at: 99,
+        calls: Arc::default(),
+    }));
+    buffer_records(&consumer, 3);
+    let cold = AtomicBool::new(true);
+    let typed = consumer.typed(Ok, |v: Bytes| {
+        assert_eq!(&v[..2], b"d:");
+        assert_eq!(v.len(), 3);
+        if v[2] == 1 && cold.load(Ordering::Relaxed) {
+            return Err(KrafkaError::timeout("schema lookup"));
+        }
+        Ok(v[2])
+    });
+    let batch = typed.poll(Duration::ZERO).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].value, Some(0));
+    let error = typed.recv().await.unwrap_err();
+    assert_eq!(
+        typed.consumer().metrics().consumer.decoding,
+        Default::default()
+    );
+    assert!(error.is_retriable());
+    assert!(
+        matches!(error, KrafkaError::RecordDeserialization {topic, partition:0, offset:1, part:"value",source} if topic=="orders" && matches!(*source,KrafkaError::Timeout{..}))
+    );
+    assert_eq!(position(typed.consumer()), Some(1));
+    assert_eq!(typed.consumer().metrics.records_received.get(), 1);
+    cold.store(false, Ordering::Relaxed);
+    assert_eq!(typed.recv().await.unwrap().unwrap().value, Some(1));
+    assert_eq!(typed.recv().await.unwrap().unwrap().value, Some(2));
+    assert_eq!(position(typed.consumer()), Some(3));
+}
+
+struct PausedDecode(Arc<tokio::sync::Notify>);
+
+impl crate::serdes::TypedDeserializer for PausedDecode {
+    type Output = Bytes;
+    async fn deserialize(
+        &self,
+        _: &str,
+        _: &crate::Headers,
+        bytes: Bytes,
+        _: bool,
+    ) -> Result<Bytes> {
+        self.0.notified().await;
+        Ok(bytes)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_wakeup_restores_bytes_and_close_interrupts_lookup() {
+    let consumer = test_consumer();
+    buffer_records(&consumer, 2);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let typed = consumer.typed(Ok, PausedDecode(ready.clone()));
+    let mut call = Box::pin(typed.recv());
+    fn assert_send(_: &impl Send) {}
+    assert_send(&call);
+    assert!(futures::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_millis(45)).await;
+    let busy = typed.consumer().metrics().consumer;
+    assert_eq!(busy.decoding.active, 1);
+    assert_eq!(busy.decoding.busy_for, Duration::from_millis(45));
+    assert_eq!(busy.fetching.active, 0);
+    typed.consumer().wakeup();
+    assert!(matches!(
+        futures::poll!(&mut call),
+        std::task::Poll::Ready(Err(KrafkaError::Wakeup))
+    ));
+    assert_eq!(position(typed.consumer()), Some(0));
+    assert_eq!(
+        typed.consumer().metrics().consumer.decoding,
+        Default::default()
+    );
+    ready.notify_one();
+    assert_eq!(typed.recv().await.unwrap().unwrap().value.unwrap()[0], 0);
+    let mut call = Box::pin(typed.recv());
+    assert!(futures::poll!(&mut call).is_pending());
+    typed.consumer().close().await.unwrap();
+    assert!(matches!(
+        futures::poll!(&mut call),
+        std::task::Poll::Ready(Ok(None))
+    ));
+    assert_eq!(
+        typed.consumer().metrics().consumer.decoding,
+        Default::default()
+    );
+}
+
+#[tokio::test]
+async fn typed_seek_discards_a_stale_decode() {
+    let consumer = test_consumer();
+    buffer_records(&consumer, 1);
+    let value = Bytes::from(vec![99]);
+    {
+        let mut state = consumer.state.lock();
+        let other = ("orders".to_string(), 1);
+        state.add_partitions([other.clone()]);
+        state.seek(&other, 0).unwrap();
+        let target = state.fetch_targets(Instant::now()).remove(0);
+        let record = ConsumerRecord::new("orders", 1, 0, None, Some(value.clone()));
+        assert!(state.install_fetch(
+            &target,
+            CompletedFetch {
+                records: [record].into(),
+                next_offset: 1,
+                next_epoch: None,
+                undecoded: None,
+            }
+        ));
+    }
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let typed = consumer.typed(Ok, PausedDecode(ready.clone()));
+    let mut call = Box::pin(typed.deliver(2));
+    assert!(futures::poll!(&mut call).is_pending());
+    typed.consumer().seek("orders", 0, 42).await.unwrap();
+    ready.notify_one();
+    assert!(futures::poll!(&mut call).is_pending());
+    ready.notify_one();
+    assert!(call.await.unwrap().is_empty());
+    assert_eq!(position(typed.consumer()), Some(42));
+    assert_eq!(typed.consumer().metrics.records_received.get(), 0);
+    // Never zip the second partition's metadata with the stale value.
+    assert_eq!(typed.consumer().position("orders", 1).await, Some(0));
+    ready.notify_one();
+    let remaining = typed.recv().await.unwrap().unwrap();
+    assert_eq!((remaining.partition, remaining.offset), (1, 0));
+    let payload = remaining.value.unwrap();
+    assert_eq!(payload, value);
+    assert_eq!(
+        payload.as_ptr(),
+        value.as_ptr(),
+        "identity must share bytes"
+    );
+}
+
+#[tokio::test]
+async fn typed_identity_preserves_all_500_payload_views() {
+    let c = test_consumer();
+    buffer_records(&c, 500);
+    let original = {
+        let delivery = c.state.lock().take_delivery(500).unwrap();
+        let mut guard = DeliveryGuard::new(&c.state, delivery);
+        guard
+            .records_mut()
+            .iter()
+            .map(|r| r.value.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let batch = c.typed(Ok, Ok).poll(Duration::ZERO).await.unwrap();
+    assert_eq!(batch.len(), 500);
+    for (record, expected) in batch.iter().zip(original) {
+        let actual = record.value.as_ref().unwrap();
+        assert_eq!(*actual, expected);
+        assert_eq!(actual.as_ptr(), expected.as_ptr());
+    }
+}

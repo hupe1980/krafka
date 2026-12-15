@@ -44,7 +44,7 @@ CI must not depend on GitHub being reachable, so the schema facts are vendored
 in `kafka_protocol_snapshot.json` and this script reads them offline. Refresh
 the snapshot deliberately:
 
-    python3 xtask/protocol_parity.py --refresh --ref 4.3
+    python3 xtask/protocol_parity.py --refresh --ref 4.4.0
 
 which rewrites the snapshot; the resulting diff is then a reviewable commit that
 says exactly what Kafka changed. Running the check afterwards reports what
@@ -121,6 +121,7 @@ DELIBERATE_GAPS: dict[str, str] = {
     # fabricated topology would corrupt the metadata every real member of the
     # group shares. `StreamsGroupDescribe` (key 89) is implemented: it is
     # observational and is what an operator actually needs.
+    "StreamsGroupTopologyDescriptionUpdate": ("Streams runtime publishes topology descriptions."),
     "StreamsGroupHeartbeat": (
         "KIP-1071 Streams *runtime* protocol; the request carries the application "
         "topology, which a client with no Streams layer cannot truthfully send"
@@ -382,7 +383,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--ref",
-        default="4.3",
+        default="4.4.0",
         help="apache/kafka git ref to snapshot (default: %(default)s)",
     )
     args = parser.parse_args()

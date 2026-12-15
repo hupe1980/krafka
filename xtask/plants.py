@@ -65,6 +65,7 @@ class Plant:
 
 
 PLANTS = {
+    "abort-offset": Plant("simulation", "atomic_transform", "[atomic transform]", "0..4"),
     "p1": Plant("simulation", "idempotent_producer", "[lost acknowledged write]"),
     "p3": Plant("simulation", "concurrent_producer", "[flush/close completeness]"),
     "t1": Plant("simulation", "transactions_tv2", "[partial commit]"),
@@ -160,9 +161,10 @@ def run_plant(name: str, target_dir: Path, seeds: str) -> str | None:
         first = failing[0]
         env.pop("KRAFKA_SIM_SEEDS")
         env["KRAFKA_SIM_SEED"] = first
-        replay = cargo_test(copy, env, plant)
-        if violations(replay.stdout + replay.stderr, first) != violations(output, first):
-            return f"seed {first} does not replay to the same violations"
+        for _ in range(10 if name == "abort-offset" else 1):
+            replay = cargo_test(copy, env, plant)
+            if violations(replay.stdout + replay.stderr, first) != violations(output, first):
+                return f"seed {first} does not replay to the same violations"
         print(
             f"✓ {name}: {plant.test} reports {plant.expect} for seeds {', '.join(failing)}; "
             f"seed {first} replays"

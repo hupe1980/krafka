@@ -1,10 +1,15 @@
 //! AWS MSK IAM authentication with the AWS SDK credential chain.
 //!
-//! `AuthConfig::aws_msk_iam_provider` calls the provider for every new broker
+//! `AuthConfig::aws_msk_iam_default_chain` calls the provider for every new broker
 //! connection, so temporary credentials (an EC2 instance profile, an ECS task
 //! role, EKS IRSA or pod identity, SSO) are picked up as they rotate.
 //! `AwsMskIamCredentials::from_default_chain` resolves them the way the AWS
-//! SDK does; it needs the `aws-msk` feature. MSK IAM always uses TLS.
+//! SDK does. Enable `aws-msk`. MSK IAM always uses TLS.
+//!
+//! On EKS use a service account associated with a Pod Identity role. Let the
+//! SDK use the injected agent settings. Static keys or IRSA take precedence.
+//! A new TLS socket authenticates independently, so a rotated STS session
+//! name does not change the principal on an existing socket.
 //!
 //! | Variable | Meaning |
 //! |---|---|
@@ -19,17 +24,14 @@
 //! ```
 
 use krafka::Kafka;
-use krafka::auth::{AuthConfig, AwsMskIamCredentials};
+use krafka::auth::AuthConfig;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = std::env::var("KAFKA_BOOTSTRAP_SERVERS")?;
     let region = std::env::var("AWS_REGION")?;
 
-    let security = AuthConfig::aws_msk_iam_provider(move || {
-        let region = region.clone();
-        async move { AwsMskIamCredentials::from_default_chain(region).await }
-    });
+    let security = AuthConfig::aws_msk_iam_default_chain(region);
     let kafka = Kafka::builder(bootstrap)
         .client_id("krafka-msk-iam-example")
         .security(security)

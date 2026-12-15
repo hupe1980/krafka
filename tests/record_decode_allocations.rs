@@ -5,7 +5,7 @@
 //!   block per record, and a decoded value is a view into the fetched buffer.
 //! - Reading a 16 MiB response frame reserves the frame once.
 //!
-//! Run: `cargo test --test record_decode_allocations -- --nocapture`
+//! Run: `cargo test --features internal --test record_decode_allocations -- --nocapture`
 #![cfg(feature = "internal")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
@@ -94,10 +94,22 @@ fn uncompressed_decode_allocates_less_than_once_per_record_and_shares_the_buffer
     );
 
     let base = encoded.as_ptr() as usize;
-    let v = batch.records[0].value.as_ref().unwrap().as_ptr() as usize;
+    for record in &batch.records {
+        let value = record.value.as_ref().unwrap();
+        let ptr = value.as_ptr() as usize;
+        assert!(
+            ptr >= base && ptr + value.len() <= base + encoded.len(),
+            "payload was copied"
+        );
+    }
+    let (_, copies, _) = measure(|| {
+        for record in &batch.records {
+            std::hint::black_box(Bytes::copy_from_slice(record.value.as_ref().unwrap()));
+        }
+    });
     assert!(
-        v >= base && v < base + encoded.len(),
-        "a decoded value is a view into the fetched buffer"
+        copies >= N,
+        "the allocation counter missed the planted payload copies"
     );
 }
 

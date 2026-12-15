@@ -42,6 +42,8 @@ pub struct StreamsGroupDescribeRequest {
     pub group_ids: Vec<String>,
     /// Whether to include the authorized-operations bitfield.
     pub include_authorized_operations: bool,
+    /// Request the full graph on Kafka 4.4+.
+    pub include_topology_description: bool,
 }
 
 impl StreamsGroupDescribeRequest {
@@ -51,6 +53,7 @@ impl StreamsGroupDescribeRequest {
         Self {
             group_ids,
             include_authorized_operations: false,
+            include_topology_description: false,
         }
     }
 
@@ -63,11 +66,17 @@ impl StreamsGroupDescribeRequest {
 
     /// Encode for version 0.
     pub fn encode_v0(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.encode(buf, false)
+    }
+    fn encode(&self, buf: &mut impl BufMut, v1: bool) -> Result<()> {
         encode_compact_array_len(self.group_ids.len(), buf)?;
         for id in &self.group_ids {
             KafkaString::new(id).try_encode_compact(buf)?;
         }
         buf.put_u8(u8::from(self.include_authorized_operations));
+        if v1 {
+            buf.put_u8(u8::from(self.include_topology_description));
+        }
         TaggedFields::default().try_encode(buf)?;
         Ok(())
     }
@@ -215,6 +224,112 @@ pub struct StreamsGroupMember {
     pub is_classic: bool,
 }
 
+/// Full topology graph returned by the Kafka 4.4 description plugin.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StreamsTopologyDescription {
+    /// Omitted by the caller or unavailable on this protocol version.
+    NotRequested,
+    /// The group has no recorded description.
+    NotStored,
+    /// The broker failed to load the graph.
+    Error,
+    /// A complete description, including any global state stores.
+    Available {
+        /// Subtopology IDs and their processing nodes.
+        subtopologies: Vec<(String, Vec<StreamsNode>)>,
+        /// Source and processor nodes for each global store.
+        global_stores: Vec<(StreamsNode, StreamsNode)>,
+    },
+}
+
+/// A node in a Streams topology description.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StreamsNode {
+    /// Unique node name.
+    pub name: String,
+    /// Kafka node type (1 source, 2 processor, 3 sink).
+    pub node_type: i8,
+    /// Statically known source topics.
+    pub source_topics: Vec<String>,
+    /// Static sink topic, when available.
+    pub sink_topic: Option<String>,
+    /// State stores accessed by this processor.
+    pub stores: Vec<String>,
+    /// Names of downstream nodes.
+    pub successors: Vec<String>,
+}
+
+fn read_nodes_count(buf: &mut impl Buf, min_size: usize) -> Result<usize> {
+    let count = check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
+    if count > buf.remaining() / min_size {
+        return Err(KrafkaError::protocol_kind(
+            ProtocolErrorKind::TruncatedFrame,
+            "Streams description count exceeds frame",
+        ));
+    }
+    Ok(count)
+}
+
+fn read_node(buf: &mut impl Buf) -> Result<StreamsNode> {
+    let node = StreamsNode {
+        name: read_compact_string(buf, "node name")?,
+        node_type: i8::decode(buf)?,
+        source_topics: read_compact_string_array(buf, "source topics")?,
+        sink_topic: KafkaString::decode_compact(buf)?.0,
+        stores: read_compact_string_array(buf, "stores")?,
+        successors: read_compact_string_array(buf, "successors")?,
+    };
+    TaggedFields::decode(buf)?;
+    Ok(node)
+}
+
+fn read_description(buf: &mut impl Buf) -> Result<StreamsTopologyDescription> {
+    use StreamsTopologyDescription as Description;
+    if !read_presence(buf, "TopologyDescription")? {
+        return match i8::decode(buf)? {
+            0 => Ok(Description::NotRequested),
+            1 => Ok(Description::NotStored),
+            2 => Ok(Description::Error),
+            _ => Err(KrafkaError::protocol_kind(
+                ProtocolErrorKind::Malformed,
+                "missing topology description or unknown status",
+            )),
+        };
+    }
+    // Minimum encoded sizes include the tag count for each struct.
+    let count = read_nodes_count(buf, 3)?;
+    let mut subtopologies = Vec::with_capacity(decode_capacity(count, buf.remaining()));
+    for _ in 0..count {
+        let id = read_compact_string(buf, "subtopology ID")?;
+        let n = read_nodes_count(buf, 7)?;
+        let mut nodes = Vec::with_capacity(decode_capacity(n, buf.remaining()));
+        for _ in 0..n {
+            nodes.push(read_node(buf)?);
+        }
+        TaggedFields::decode(buf)?;
+        subtopologies.push((id, nodes));
+    }
+    let count = read_nodes_count(buf, 15)?;
+    let mut global_stores = Vec::with_capacity(decode_capacity(count, buf.remaining()));
+    for _ in 0..count {
+        global_stores.push((read_node(buf)?, read_node(buf)?));
+        TaggedFields::decode(buf)?;
+    }
+    TaggedFields::decode(buf)?;
+    if i8::decode(buf)? != 3 {
+        return Err(KrafkaError::protocol_kind(
+            ProtocolErrorKind::Malformed,
+            "unexpected topology description",
+        ));
+    }
+    Ok(Description::Available {
+        subtopologies,
+        global_stores,
+    })
+}
+
 /// One described Streams group.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -241,6 +356,10 @@ pub struct DescribedStreamsGroup {
     /// `i32::MIN` is the broker's "not requested" sentinel, which is what you
     /// get unless the request set `include_authorized_operations`.
     pub authorized_operations: i32,
+    /// Full processor graph, including global stores (Kafka 4.4+).
+    pub topology_description: StreamsTopologyDescription,
+    /// Assignor for the next assignment, when reported.
+    pub assignor_name: Option<String>,
 }
 
 /// Response to a [`StreamsGroupDescribeRequest`].
@@ -266,7 +385,7 @@ fn read_presence(buf: &mut impl Buf, what: &'static str) -> Result<bool> {
         ));
     }
     let presence = buf.get_i8();
-    if presence < 0 {
+    if presence == -1 {
         return Ok(false);
     }
     if presence != 1 {
@@ -474,6 +593,9 @@ fn read_member(buf: &mut impl Buf) -> Result<StreamsGroupMember> {
 impl StreamsGroupDescribeResponse {
     /// Decode from version 0.
     pub fn decode_v0(buf: &mut impl Buf) -> Result<Self> {
+        Self::decode(buf, false)
+    }
+    fn decode(buf: &mut impl Buf, v1: bool) -> Result<Self> {
         let throttle_time_ms = i32::decode(buf)?;
         let group_count =
             check_compact_array_len(crate::util::varint::decode_unsigned_varint(buf)?)?;
@@ -496,6 +618,11 @@ impl StreamsGroupDescribeResponse {
             }
 
             let authorized_operations = i32::decode(buf)?;
+            let (topology_description, assignor_name) = if v1 {
+                (read_description(buf)?, KafkaString::decode_compact(buf)?.0)
+            } else {
+                (StreamsTopologyDescription::NotRequested, None)
+            };
             let _ = TaggedFields::decode(buf)?;
 
             groups.push(DescribedStreamsGroup {
@@ -508,6 +635,8 @@ impl StreamsGroupDescribeResponse {
                 topology,
                 members,
                 authorized_operations,
+                topology_description,
+                assignor_name,
             });
         }
 
@@ -523,6 +652,7 @@ impl VersionedEncode for StreamsGroupDescribeRequest {
     fn encode_versioned(&self, version: i16, buf: &mut impl BufMut) -> Result<()> {
         match version {
             0 => self.encode_v0(buf),
+            1 => self.encode(buf, true),
             _ => unsupported_encode!("StreamsGroupDescribeRequest", version),
         }
     }
@@ -532,7 +662,40 @@ impl VersionedDecode for StreamsGroupDescribeResponse {
     fn decode_versioned(version: i16, buf: &mut impl Buf) -> Result<Self> {
         match version {
             0 => Self::decode_v0(buf),
+            1 => Self::decode(buf, true),
             _ => unsupported_decode!("StreamsGroupDescribeResponse", version),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    #[test]
+    fn topology_counts_cannot_exceed_the_frame() {
+        // One present graph, one subtopology, an empty ID, 99 nodes.
+        assert_eq!(
+            read_description(&mut &[1, 2, 1, 100, 0, 1, 0, 3][..])
+                .unwrap_err()
+                .protocol_error_kind(),
+            Some(ProtocolErrorKind::TruncatedFrame)
+        );
+        assert!(read_description(&mut &[255, 3][..]).is_err());
+        assert!(read_description(&mut &[1, 1, 1, 0, 0][..]).is_err());
+    }
+
+    #[test]
+    fn streams_v1_graph_and_assignor() {
+        let mut bytes = &[
+            0, 0, 0, 0, 2, 0, 0, 0, 2, b'g', 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 0, 0, 1, 2,
+            2, b's', 2, 2, b'n', 1, 2, 2, b't', 0, 1, 1, 0, 0, 1, 0, 3, 2, b'a', 0, 0,
+        ][..];
+        let response = StreamsGroupDescribeResponse::decode_versioned(1, &mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(response.groups[0].assignor_name.as_deref(), Some("a"));
+        assert!(
+            matches!(&response.groups[0].topology_description,StreamsTopologyDescription::Available{subtopologies,..} if subtopologies[0].1[0].source_topics==["t"])
+        );
     }
 }

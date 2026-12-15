@@ -575,10 +575,9 @@ pub struct ConsumerGroupMemberState {
 /// Records a member holds are released when it leaves the group or closes its
 /// share session.
 ///
-/// What is **not** modelled: acquisition-lock *expiry* (an acquired record
-/// comes back when its holder leaves, never on a timer) and
-/// `group.share.delivery.attempts` limits. Tests must not be read as
-/// validating those.
+/// Acquisition locks expire on the next fetch or acknowledgement for that
+/// partition. Delivery attempt limits and background timeout notifications
+/// are outside this model.
 #[derive(Debug, Clone, Default)]
 pub struct ShareGroupState {
     /// Epoch of the group as a whole, bumped when membership or subscriptions
@@ -700,8 +699,9 @@ pub struct SharePartitionState {
     /// Share-partition start offset (SPSO): nothing below this is ever
     /// delivered again.
     pub start_offset: i64,
-    /// Records currently acquired, mapped to the member holding each.
-    pub acquired: BTreeMap<i64, String>,
+    /// Offset to (holding member, expiry). Expired entries are removed on
+    /// the next acquisition or acknowledgement for the partition.
+    pub acquired: BTreeMap<i64, (String, tokio::time::Instant)>,
     /// Records at or above [`Self::start_offset`] that are acknowledged and
     /// will not be delivered again. The start offset advances over them as
     /// soon as they are contiguous with it.
@@ -748,12 +748,18 @@ impl ShareGroupState {
     /// member leaves or closes its share session.
     pub(crate) fn release_member(&mut self, member_id: &str) {
         for partition in self.partitions.values_mut() {
-            partition.acquired.retain(|_, holder| holder != member_id);
+            partition
+                .acquired
+                .retain(|_, (holder, _)| holder != member_id);
         }
     }
 }
 
 impl SharePartitionState {
+    pub(crate) fn expire(&mut self, now: tokio::time::Instant) {
+        self.acquired.retain(|_, (_, deadline)| *deadline > now);
+    }
+
     /// Whether `offset` can be handed out: at or above the start offset, and
     /// neither acquired nor archived.
     pub(crate) fn is_available(&self, offset: i64) -> bool {
@@ -763,8 +769,14 @@ impl SharePartitionState {
     }
 
     /// Hand `offset` to `member_id`, returning its new delivery count.
-    pub(crate) fn acquire(&mut self, offset: i64, member_id: &str) -> i16 {
-        self.acquired.insert(offset, member_id.to_string());
+    pub(crate) fn acquire(
+        &mut self,
+        offset: i64,
+        member_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> i16 {
+        self.acquired
+            .insert(offset, (member_id.to_string(), deadline));
         let count = self.delivery_counts.entry(offset).or_insert(0);
         *count = count.saturating_add(1);
         *count
@@ -776,7 +788,7 @@ impl SharePartitionState {
         (first..=last).all(|offset| {
             self.acquired
                 .get(&offset)
-                .is_some_and(|holder| holder == member_id)
+                .is_some_and(|(holder, _)| holder == member_id)
         })
     }
 
@@ -784,7 +796,12 @@ impl SharePartitionState {
     ///
     /// `acknowledge_type` is the KIP-932 wire value: 0 = GAP, 1 = ACCEPT,
     /// 2 = RELEASE, 3 = REJECT, 4 = RENEW (KIP-1222).
-    pub(crate) fn acknowledge(&mut self, offset: i64, acknowledge_type: i8) {
+    pub(crate) fn acknowledge(
+        &mut self,
+        offset: i64,
+        acknowledge_type: i8,
+        deadline: tokio::time::Instant,
+    ) {
         if let Some(ack) = ShareAckType::from_wire(acknowledge_type) {
             self.acknowledgements.entry(offset).or_default().push(ack);
         }
@@ -800,8 +817,11 @@ impl SharePartitionState {
             2 => {
                 self.acquired.remove(&offset);
             }
-            // RENEW extends the acquisition lock. There is no lock timer here,
-            // so the record simply stays acquired.
+            4 => {
+                if let Some((_, expires)) = self.acquired.get_mut(&offset) {
+                    *expires = deadline;
+                }
+            }
             _ => {}
         }
     }
@@ -937,6 +957,8 @@ pub struct ClusterState {
     /// Every `ConsumerGroupHeartbeat` that reached its coordinator, in
     /// arrival order.
     pub consumer_group_heartbeats: Vec<ConsumerGroupHeartbeatSeen>,
+    /// Session duration advertised on successful authentication.
+    pub sasl_session_lifetime_ms: i64,
     /// SASL/PLAIN `(username, password)` every connection must authenticate
     /// with before any request but `ApiVersions`, or `None` for no SASL.
     pub sasl_plain: Option<(String, String)>,
@@ -1036,6 +1058,7 @@ impl ClusterState {
             list_offsets_lookups: Vec::new(),
             leave_group_members: Vec::new(),
             consumer_group_heartbeats: Vec::new(),
+            sasl_session_lifetime_ms: 0,
             sasl_plain: None,
             telemetry: None,
             telemetry_pushes: Vec::new(),

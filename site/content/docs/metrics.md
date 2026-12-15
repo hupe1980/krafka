@@ -57,6 +57,36 @@ the snapshot is exported to.
 client built from the handle and counts the shared pool's connections once.
 A dropped client's counters leave the sum. Its `client_id` is `None`.
 
+## Investigating a stall
+
+Read two snapshots a few seconds apart. Each activity reports `active` and
+`busy_for`. The timer starts when the first operation enters and resets
+when the last leaves. Overlapping calls can keep it running while records
+are flowing. Compare completed record counts before diagnosing a stall.
+Across clients, counts add and the longest current interval wins.
+
+| Snapshot field | Work in progress |
+|---|---|
+| `producer.admission` | Sends waiting to enter the buffer, including routing and capacity waits |
+| `producer.producing` | Produce requests awaiting replies, excluding fire-and-forget sends |
+| `consumer.polling` | Poll rounds, including those inside receive calls |
+| `consumer.fetching` | Fetches, including connection setup and share fetches |
+| `consumer.decoding` | Consumer transforms and typed decoders, including asynchronous lookups |
+| `connections.throttled` | Waits for broker quota delays to expire |
+
+For an assigned consumer, compare `assigned_partitions` and `paused_partitions`.
+Equal positive counts mean all assignments are paused. Zero assignments can
+be normal during a rebalance. Zero active polls means no poll at that instant.
+Sample again before inferring inactivity. A long fetch can be a healthy long
+poll. Check the broker wait setting and lag. A busy decoder with flat delivery
+counts is a reason to check lookup deadlines and [retry policy](@/docs/errors.md#handling-poll-errors).
+
+Prometheus exposes each row as two gauges. Join the field names with
+underscores, use singular `connection`, then add `krafka_` and the suffix
+`_active` or `_busy_ms`. For example, watch `krafka_consumer_decoding_active`
+and `krafka_consumer_decoding_busy_ms`. Push metric suffixes use the phase
+name followed by `.active` or `.busy.ms`. These gauges add no record labels.
+
 ## Prometheus
 
 `prometheus_text()` renders a snapshot in the Prometheus text exposition
@@ -192,7 +222,7 @@ rate(krafka_oauth_token_fetch_failures_total[5m]) > 0
 ## Spans
 
 The clients emit spans through `tracing`, following OpenTelemetry semantic
-conventions **v1.44.0** (`krafka::OTEL_SEMCONV_VERSION`). The messaging
+conventions **v1.45.0** (`krafka::OTEL_SEMCONV_VERSION`). The messaging
 conventions are still marked *Development* there; krafka follows one named
 version and moves to a newer one as a breaking change.
 
@@ -206,14 +236,24 @@ version and moves to a newer one as a breaking change.
 `send` is under the target `krafka::producer`, the others under
 `krafka::consumer`.
 
+Once metadata identifies the cluster, send, poll and commit spans carry
+`kafka.cluster.id`. A single poll may contact several brokers. Enable
+`krafka::network=debug` for one `request` span per request expecting a reply.
+Its name is `Kafka {api}` and its fields include `krafka.api`, the known
+cluster ID and the target `server.address` and `server.port` when available.
+Bootstrap requests can precede cluster discovery. A successful response at
+the transport layer can still contain a partition error. Check the logical
+operation's outcome too. Treat broker addresses as infrastructure metadata
+when deciding who can access traces.
+
 The topic is left out of a `poll` or `commit` name when more than one topic
 applies. There is no `process` span: krafka hands records to the application
 and does not run its processing.
 
-Attributes: `messaging.system` (`kafka`), `messaging.operation.name`,
+Attributes: `messaging.system.name` (`kafka`), `messaging.operation.name`,
 `messaging.operation.type`, `messaging.destination.name`,
-`messaging.destination.partition.id` (a string), `messaging.kafka.offset`
-(once acknowledged), `messaging.kafka.message.tombstone` (tombstones only),
+`messaging.destination.partition.id` (a string), `kafka.offset`
+(once acknowledged), `kafka.message.tombstone` (tombstones only),
 `messaging.consumer.group.name`, `messaging.client.id`,
 `messaging.batch.message_count` (records a `poll` returned), and `error.type`
 with `otel.status_code = error` on failure. `error.type` is the Kafka error

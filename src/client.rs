@@ -378,6 +378,7 @@ impl KafkaBuilder {
 
     /// How long one request may wait for its response. Default: 30 s.
     ///
+    /// Initial cluster discovery shares one request timeout across all seeds.
     /// Must be at least [`connect_timeout`](Self::connect_timeout): a
     /// request's clock covers establishing the connection it is sent over.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
@@ -385,7 +386,7 @@ impl KafkaBuilder {
         self
     }
 
-    /// How long establishing a TCP connection to one broker may take.
+    /// Time to establish one broker connection, including TLS and SASL.
     /// Default: 10 s.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
@@ -567,7 +568,11 @@ impl KafkaBuilder {
             Some(ttl) => metadata.with_topic_cache_ttl(ttl),
             None => metadata.with_topic_cache_ttl_disabled(),
         });
-        metadata.refresh().await?;
+        // Each wave of seeds can spend a full connection timeout. Share one
+        // request budget across all waves and the first Metadata response.
+        tokio::time::timeout(self.request_timeout, metadata.refresh())
+            .await
+            .map_err(|_| KrafkaError::timeout("initial cluster discovery"))??;
 
         info!(
             bootstrap_servers = %self.bootstrap_servers,

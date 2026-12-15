@@ -1,0 +1,11 @@
+--- a/src/testing/state.rs
++++ b/src/testing/state.rs
+@@ -1292,7 +1292,7 @@
+                 p.append_marker(committed, producer_id, producer_epoch);
+             }
+         }
+-        if committed {
++        if true {
+             for (group_id, offsets) in staged {
+                 let group = self.groups.entry(group_id).or_default();
+                 group.offsets.extend(offsets);

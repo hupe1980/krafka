@@ -437,6 +437,7 @@ impl Consumer {
         targets: &[FetchTarget],
         max_wait: Duration,
     ) -> Result<BrokerFetch> {
+        let _fetching = self.metrics.fetching.enter();
         self.metrics.record_fetch();
         let _timer = self.metrics.fetch_latency.start();
 

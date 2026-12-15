@@ -360,15 +360,19 @@ impl AwsMskIamCredentials {
     ///
     /// Returns error if required environment variables are not set.
     pub fn from_env() -> crate::error::Result<Self> {
-        let region = std::env::var("AWS_REGION")
+        Self::from_env_with_region(Self::region_from_env()?)
+    }
+
+    fn region_from_env() -> crate::Result<String> {
+        std::env::var("AWS_REGION")
             .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .map_err(|_| {
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
                 crate::error::KrafkaError::config(
                     "AWS_REGION or AWS_DEFAULT_REGION environment variable not set",
                 )
-            })?;
-
-        Self::from_env_with_region(region)
+            })
     }
 
     /// Create credentials from environment variables, with the region supplied
@@ -419,9 +423,10 @@ impl AwsMskIamCredentials {
     ///
     /// This loads credentials from (in order):
     /// 1. Environment variables
-    /// 2. Shared credentials file (~/.aws/credentials)
-    /// 3. IAM role for EC2/ECS/Lambda
-    /// 4. Web identity token (for EKS)
+    /// 2. Shared AWS profile
+    /// 3. Web identity (including EKS IRSA)
+    /// 4. Container credentials (EKS Pod Identity or ECS)
+    /// 5. EC2 instance metadata
     ///
     /// Requires the `aws-msk` feature.
     ///
@@ -430,21 +435,43 @@ impl AwsMskIamCredentials {
     /// Returns error if credentials cannot be loaded from any source.
     #[cfg(feature = "aws-msk")]
     pub async fn from_default_chain(region: impl Into<String>) -> crate::error::Result<Self> {
-        use aws_config::BehaviorVersion;
+        DefaultMskProvider::new(region.into()).credentials().await
+    }
+}
+
+// Build the SDK chain once across concurrent dials. Only the provider is
+// shared. The container provider reads the projected token on each request.
+#[cfg(feature = "aws-msk")]
+struct DefaultMskProvider {
+    region: String,
+    chain:
+        tokio::sync::OnceCell<aws_config::default_provider::credentials::DefaultCredentialsChain>,
+}
+
+#[cfg(feature = "aws-msk")]
+impl DefaultMskProvider {
+    fn new(region: String) -> Self {
+        Self {
+            region,
+            chain: tokio::sync::OnceCell::new(),
+        }
+    }
+}
+
+#[cfg(feature = "aws-msk")]
+impl CredentialProvider<AwsMskIamCredentials> for DefaultMskProvider {
+    async fn credentials(&self) -> crate::Result<AwsMskIamCredentials> {
+        use aws_config::default_provider::credentials::DefaultCredentialsChain;
         use aws_credential_types::provider::ProvideCredentials;
-
-        let region_str = region.into();
-        let region = aws_config::Region::new(region_str.clone());
-
-        let config = aws_config::defaults(BehaviorVersion::latest())
-            .region(region)
-            .load()
+        let credentials_provider = self
+            .chain
+            .get_or_init(|| async {
+                DefaultCredentialsChain::builder()
+                    .region(aws_config::Region::new(self.region.clone()))
+                    .build()
+                    .await
+            })
             .await;
-
-        let credentials_provider = config.credentials_provider().ok_or_else(|| {
-            crate::error::KrafkaError::config("No credentials provider available in AWS config")
-        })?;
-
         let credentials = credentials_provider
             .provide_credentials()
             .await
@@ -452,11 +479,11 @@ impl AwsMskIamCredentials {
                 crate::error::KrafkaError::config(format!("Failed to load AWS credentials: {e}"))
             })?;
 
-        Ok(Self {
+        Ok(AwsMskIamCredentials {
             access_key_id: credentials.access_key_id().to_string(),
             secret_access_key: credentials.secret_access_key().to_string(),
             session_token: credentials.session_token().map(|s| s.to_string()),
-            region: region_str,
+            region: self.region.clone(),
         })
     }
 }
@@ -1092,6 +1119,14 @@ impl AuthConfig {
         }
     }
 
+    /// Sign each new TLS connection with the AWS SDK default credential chain.
+    /// On EKS this includes Pod Identity when no earlier provider supplies credentials.
+    /// Pass the MSK cluster region.
+    #[cfg(feature = "aws-msk")]
+    pub fn aws_msk_iam_default_chain(region: impl Into<String>) -> Self {
+        Self::aws_msk_iam_provider(DefaultMskProvider::new(region.into()))
+    }
+
     /// Create an AWS MSK IAM configuration with a credential provider.
     ///
     /// The provider is called on every new broker connection (including
@@ -1167,8 +1202,8 @@ impl AuthConfig {
 
     /// Create a SASL/OAUTHBEARER configuration with an async token provider.
     ///
-    /// The provider is called on every new broker connection (including
-    /// automatic reconnections), so tokens are always fresh.
+    /// Connections share a token cache. A cache miss or proactive refresh
+    /// invokes the provider under the connection timeout.
     ///
     /// # Example
     ///
@@ -1351,10 +1386,9 @@ impl AuthConfig {
     /// | `KAFKA_SASL_PASSWORD` | any string — required for `PLAIN` and both SCRAM mechanisms |
     /// | `KAFKA_SASL_OAUTHBEARER_TOKEN` | a JWT — required for `OAUTHBEARER` |
     ///
-    /// `AWS_MSK_IAM` takes its credentials from
-    /// [`AwsMskIamCredentials::from_env`], i.e. `AWS_ACCESS_KEY_ID`,
-    /// `AWS_SECRET_ACCESS_KEY`, the optional `AWS_SESSION_TOKEN` and
-    /// `AWS_REGION` / `AWS_DEFAULT_REGION`.
+    /// `AWS_MSK_IAM` uses `AWS_REGION` or `AWS_DEFAULT_REGION`. With
+    /// `aws-msk` it resolves the SDK chain on each dial, including EKS Pod
+    /// Identity. Otherwise it reads keys via [`AwsMskIamCredentials::from_env`].
     ///
     /// TLS material is read for every protocol that encrypts (`SSL`,
     /// `SASL_SSL`, and `AWS_MSK_IAM`, which is always TLS):
@@ -1456,6 +1490,11 @@ impl AuthConfig {
                 })?;
                 Ok(Self::sasl_oauthbearer(token))
             }
+            #[cfg(feature = "aws-msk")]
+            "AWS_MSK_IAM" => Ok(Self::aws_msk_iam_default_chain(
+                AwsMskIamCredentials::region_from_env()?,
+            )),
+            #[cfg(not(feature = "aws-msk"))]
             "AWS_MSK_IAM" => Ok(Self::aws_msk_iam_with_credentials(
                 AwsMskIamCredentials::from_env()?,
             )),
