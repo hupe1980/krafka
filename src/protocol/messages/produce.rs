@@ -912,12 +912,6 @@ mod tests {
         assert_eq!(resp.responses[1].partition_responses[0].base_offset, 500);
     }
 
-    // ===================================================================
-    // Round-trip tests for new protocol versions (Backlog 2)
-    // ===================================================================
-
-    // ── Produce v12 (same wire as v11) ──
-
     #[test]
     fn test_produce_response_decode_v12_same_as_v11() {
         let mut buf = BytesMut::new();

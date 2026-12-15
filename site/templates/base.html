@@ -7,7 +7,7 @@
 
 {%- set is_home = current_url is defined and current_url == get_url(path='@/_index.md') -%}
 {%- if is_home -%}
-  {%- set page_title = "krafka — Apache Kafka client for Rust and Tokio" -%}
+  {%- set page_title = section.title -%}
 {%- elif page is defined and page.title -%}
   {%- set page_title = page.title ~ " · krafka Rust Kafka client" -%}
 {%- elif section is defined and section.title -%}
@@ -78,8 +78,7 @@
   "description": {{ descr | json_encode | safe }},
   "url": {{ canonical | json_encode | safe }},
   "isPartOf": { "@type": "WebSite", "name": "krafka", "url": {{ config.base_url | json_encode | safe }} },
-  "author": { "@type": "Organization", "name": {{ config.author | json_encode | safe }} },
-  "proficiencyLevel": "Expert"
+  "author": { "@type": "Organization", "name": {{ config.author | json_encode | safe }} }
 }
 </script>
 <script type="application/ld+json">

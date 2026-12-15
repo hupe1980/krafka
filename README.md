@@ -125,9 +125,11 @@ framing, async decoding after polling and replay through the typed hook.
 | `rustls-aws-lc-rs` | no | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
 <!-- /generated -->
 
-Always compiled in: pure-Rust Zstd decoding (`zrip`), gzip, Snappy, LZ4, share groups, SOCKS5 and
-KIP-714 telemetry. The two TLS backends are additive; with both, `aws-lc-rs`
-wins, and a process-default rustls provider overrides either.
+Every build reads Zstd, gzip, Snappy and LZ4 records. Enable `zstd` only
+to write Zstd records. Share groups, SOCKS5 and KIP-714 telemetry are built in.
+
+With both TLS backends enabled, `aws-lc-rs` takes precedence. A process-default
+rustls provider overrides either backend.
 `default-features = false` also drops `ring`, so name a backend:
 
 ```sh

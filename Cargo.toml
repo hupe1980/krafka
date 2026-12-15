@@ -1,10 +1,10 @@
 [package]
 name = "krafka"
-version = "0.34.0"
+version = "0.34.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
-description = "An async Apache Kafka client in pure Rust: producer, transactions, consumer groups, share groups and admin"
+description = "Async Apache Kafka client for Rust and Tokio with producers, transactions, consumer groups, share groups and admin APIs"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/krafka"
 documentation = "https://docs.rs/krafka"

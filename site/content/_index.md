@@ -1,11 +1,11 @@
 +++
-title = "krafka — a pure-Rust Apache Kafka client"
+title = "krafka — Apache Kafka client for Rust and Tokio"
 description = "Use Apache Kafka from Rust with Tokio. Produce records, manage consumer groups and run transactions without librdkafka. Includes an in-process test broker."
 template = "index.html"
 
 [extra]
 tagline = "Apache Kafka for Rust and Tokio"
-lede = "krafka is an async client for Kafka 3.9+. Produce and consume records, run transactions and test locally without librdkafka."
+lede = "krafka is an async Rust client for Apache Kafka 3.9+. Produce and consume records, run transactions and test locally without librdkafka."
 
 [[extra.pillars]]
 title = "Build requirements"
@@ -33,7 +33,11 @@ a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share g
 
 [[extra.faq]]
 q = "Does krafka support exactly-once processing?"
-a = "Yes. The producer is idempotent by default, and `TransactionalProducer` commits consumer offsets inside a transaction (KIP-447)."
+a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
+
+[[extra.faq]]
+q = "Do I need the zstd feature to read compressed Kafka records?"
+a = "No. Every build decodes Zstd, gzip, Snappy and LZ4. Enable `zstd` only to produce Zstd-compressed records."
 
 [[extra.faq]]
 q = "Can I test krafka code without a Kafka cluster?"
@@ -113,6 +117,5 @@ async fn main() -> krafka::Result<()> {
 - [Test without Kafka](@/docs/testing.md#run-the-round-trip) shows how to verify delivery and committed offsets in process.
 - [Authentication](@/docs/authentication.md) covers TLS, SASL and credential refresh. For managed clusters, see [Cloud platforms](@/docs/cloud.md).
 - [Metrics](@/docs/metrics.md) covers Prometheus output, tracing spans and broker telemetry.
-- [Testing](@/docs/testing.md) shows how to inject broker failures in process.
-- [Protocol support](@/docs/protocol.md) lists supported APIs, broker versions and limits.
+- [Compression](@/docs/configuration.md#compression-values) explains which codecs need a Cargo feature.
 - [Migrating from rdkafka](@/docs/migrating-from-rdkafka.md) maps configuration and client calls.

@@ -1,18 +1,14 @@
 +++
 title = "Configuration"
-description = "Every connection, producer, consumer, admin and transport option, with their defaults."
+description = "Configure Kafka producers and consumers in Rust. Find krafka defaults for acknowledgments, compression, timeouts, retries and transport settings."
 weight = 20
 
 [extra]
 slug_id = "configuration"
 +++
 
-krafka has one place for each setting. **Connection settings** — how the
-process reaches the cluster — live on the `Kafka` builder and apply to every
-client built from that handle. **Role settings** live on the role builders:
-`kafka.producer()`, `kafka.consumer(group)`, `kafka.consumer_without_group()`,
-`kafka.share_consumer(group)`, and on the `AdminClient` that `kafka.admin()`
-returns. Where a setting has a Java client equivalent, its description names it.
+Set shared connection options on `Kafka::builder(bootstrap_servers)`. Configure each producer,
+consumer, share consumer or admin client separately on the same handle.
 
 ```rust,compile
 use krafka::Kafka;
@@ -145,31 +141,18 @@ descriptor cap and the reload interval.
 
 ### Acks Values
 
-```rust
-use krafka::producer::Acks;
-
-Acks::None    // 0: Don't wait for acknowledgment
-Acks::Leader  // 1: Wait for leader acknowledgment
-Acks::All     // -1: Wait for all in-sync replicas
-```
+`Acks::All` (default) waits for all in-sync replicas and is required for
+idempotence. `Acks::Leader` waits for the leader alone. `Acks::None` skips
+broker acknowledgment.
 
 ### Compression Values
 
-Every codec decodes in every build (zstd through the pure-Rust `zrip`).
-Gzip, Snappy and LZ4 also encode in every build; zstd *encoding* is opt-in
-through the `zstd` feature, which compiles the C zstd library through `zstd-sys`.
-Use `Compression::is_available()` to check whether a codec can encode;
-`build()` rejects a codec that cannot.
+**Reading Zstd needs no feature.** Every build decodes Zstd with `zrip`
+and supports gzip, Snappy and LZ4 in both directions.
 
-```rust
-use krafka::Compression;
-
-Compression::None    // No compression
-Compression::Gzip    // Gzip compression
-Compression::Snappy  // Snappy compression
-Compression::Lz4     // LZ4 compression
-Compression::Zstd    // Zstandard compression (encoding needs feature = "zstd")
-```
+To send Zstd records, run `cargo add krafka --features zstd` and set
+`.compression(Compression::Zstd)`. This builds libzstd with a C compiler.
+Use `Compression::is_available()` to check encoding support before `build()`.
 
 ### Producer Builder Example
 

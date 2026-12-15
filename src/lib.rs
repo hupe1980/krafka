@@ -1,17 +1,14 @@
 //! # Krafka
 //!
-//! A pure Rust, async-native Apache Kafka client.
-//!
-//! Producer, transactional producer, consumer, share consumer and admin
-//! clients for Apache Kafka.
+//! An async Apache Kafka client for Rust and Tokio. Produce and consume
+//! records, run transactions, use share groups and administer Kafka clusters.
 //!
 //! ## Features
 //!
-//! - **No C library, no system dependency**: the default build needs a Rust
-//!   toolchain and the C compiler `cc` finds for `ring`, nothing else. Every
-//!   codec decodes in pure Rust; the opt-in `zstd`, `rustls-aws-lc-rs` and
-//!   `aws-msk` features compile more C
-//! - **Async-native**: built on Tokio
+//! - **Build requirements** — Rust and a C compiler for `ring` by default.
+//!   No librdkafka or OpenSSL required.
+//! - **Compression** — every build decodes Zstd, gzip, Snappy and LZ4 in Rust.
+//!   Enable `zstd` to encode Zstd with libzstd.
 //! - **Shared buffers**: decoded record keys, values and header values are slices of
 //!   the fetched response (one allocation per uncompressed batch, for the
 //!   record list), and each response frame is read into one allocation

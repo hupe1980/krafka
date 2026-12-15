@@ -13,10 +13,13 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.34.1] — 2026-12-15
+
 ### Changed
 
-- Decode Zstd record batches with `zrip`. The optional `zstd` producer feature
-  keeps libzstd and its full compression level range. Thanks to [@paddor](https://github.com/hupe1980/krafka/pull/86) for the decoder and benchmark.
+- Speed up Zstd record batch decoding with `zrip`. Producers keep libzstd
+  and its full compression level range. Thanks to @paddor for the decoder
+  and benchmark ([#86](https://github.com/hupe1980/krafka/pull/86)).
 
 ## [0.34.0] — 2026-12-15
 
@@ -1921,7 +1924,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.34.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.34.1...HEAD
+[0.34.1]: https://github.com/hupe1980/krafka/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/hupe1980/krafka/compare/v0.33.1...v0.34.0
 [0.33.1]: https://github.com/hupe1980/krafka/compare/v0.33.0...v0.33.1
 [0.33.0]: https://github.com/hupe1980/krafka/compare/v0.32.1...v0.33.0
