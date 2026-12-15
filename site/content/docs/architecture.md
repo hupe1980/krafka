@@ -140,7 +140,7 @@ feature.
 | Gzip | `flate2` | Best ratio, slowest |
 | Snappy | `snap`, snappy-java stream format (as the Java client writes it); raw snappy also decodes | Good balance |
 | LZ4 | `lz4_flex` | Fastest |
-| Zstd | `ruzstd` (decode), `zstd` (encode, feature) | High ratio, fast decode |
+| Zstd | `zrip` (decode), `zstd` (encode, feature) | High ratio, fast decode |
 
 ## Network Layer
 

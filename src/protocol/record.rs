@@ -1164,43 +1164,15 @@ fn decompress_records(
 /// Decompress zstd with the pure-Rust decoder. A batch may hold several
 /// concatenated frames; all are decoded, bounded by `max` in total.
 fn decompress_zstd(data: &[u8], max: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
     if data.is_empty() {
         return Err(KrafkaError::compression("zstd: missing frame"));
     }
-    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(max));
-    let mut input = data;
-    while !input.is_empty() && out.len() <= max {
-        let start = out.len();
-        // RFC 8878 §3.1.1.1. ruzstd reports zero for both an omitted size
-        // and a declared zero. Either size bits or Single_Segment imply a size.
-        let has_size = input
-            .get(4)
-            .is_some_and(|descriptor| descriptor & 0xe0 != 0);
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut input)
-            .map_err(|e| KrafkaError::compression(format!("zstd: {e}")))?;
-        let budget = ((max - start) as u64).saturating_add(1);
-        decoder
-            .by_ref()
-            .take(budget)
-            .read_to_end(&mut out)
-            .map_err(|e| KrafkaError::compression(format!("zstd: {e}")))?;
-        if out.len() > max {
-            break; // The caller reports the aggregate limit before frame validation.
-        }
-        let frame = decoder.into_frame_decoder();
-        if has_size && frame.content_size() != (out.len() - start) as u64 {
-            return Err(KrafkaError::compression(
-                "zstd: frame content size mismatch",
-            ));
-        }
-        if let Some(expected) = frame.get_checksum_from_data()
-            && frame.get_calculated_checksum() != Some(expected)
-        {
-            return Err(KrafkaError::compression("zstd: frame checksum mismatch"));
-        }
-    }
-    Ok(out)
+    zrip::decompress_with_limit(data, max).map_err(|e| match e {
+        zrip::DecompressError::OutputTooSmall => KrafkaError::compression(format!(
+            "zstd decompressed size exceeds maximum {max} bytes (possible compression bomb)"
+        )),
+        e => KrafkaError::compression(format!("zstd: {e}")),
+    })
 }
 
 /// Read a decoder to the end, stopping one byte past `max` so an oversized
@@ -1858,17 +1830,22 @@ mod tests {
 
     #[test]
     #[cfg(feature = "zstd")]
-    fn test_zstd_decompression_uses_streaming_limit() {
-        // Verify that zstd uses a streaming decoder with size limit
-        // by compressing normal data and ensuring it round-trips correctly
-        let batch = RecordBatchBuilder::new()
-            .compression(Compression::Zstd)
-            .add_record(Some("key"), Some("value"))
-            .build();
-
-        let encoded = batch.encode().unwrap();
-        let decoded = RecordBatch::decode(&mut encoded.clone()).unwrap();
-        assert_eq!(decoded.records.len(), 1);
+    fn zstd_preserves_libzstd_levels_and_batch_limits() {
+        let plain = plain_batch(100, 256);
+        let records = records_of(&plain);
+        for level in [-7, 0, 3, 5, 19, 22] {
+            let frame = Compression::Zstd
+                .compress_with_level(records, Some(level))
+                .unwrap();
+            assert_eq!(frame, zstd::encode_all(records, level).unwrap());
+            let mut batch = repack(&plain, Compression::Zstd, &frame);
+            assert!(matches!(
+                RecordBatch::decode_with_limit(&mut batch.clone(), records.len() - 1),
+                Err(KrafkaError::Compression { .. })
+            ));
+            let decoded = RecordBatch::decode_with_limit(&mut batch, records.len()).unwrap();
+            assert_eq!(decoded.records.len(), 100);
+        }
     }
 
     #[test]
@@ -2232,38 +2209,24 @@ mod tests {
     #[test]
     fn zstd_decodes_in_every_build() {
         let plain = plain_batch(50, 100);
-        let one = ruzstd::encoding::compress_to_vec(
-            records_of(&plain),
-            ruzstd::encoding::CompressionLevel::Fastest,
-        );
+        let one = zrip::compress(records_of(&plain), 1).unwrap();
         let mut batch = repack(&plain, Compression::Zstd, &one);
         assert_eq!(RecordBatch::decode(&mut batch).unwrap().records.len(), 50);
 
         // Two concatenated frames are one record section.
         let records = records_of(&plain);
         let (a, b) = records.split_at(records.len() / 2);
-        let mut two =
-            ruzstd::encoding::compress_to_vec(a, ruzstd::encoding::CompressionLevel::Fastest);
-        two.extend(ruzstd::encoding::compress_to_vec(
-            b,
-            ruzstd::encoding::CompressionLevel::Fastest,
-        ));
+        let mut two = zrip::compress(a, 1).unwrap();
+        two.extend(zrip::compress(b, 1).unwrap());
         let mut batch = repack(&plain, Compression::Zstd, &two);
         assert_eq!(RecordBatch::decode(&mut batch).unwrap().records.len(), 50);
     }
 
     #[test]
     fn zstd_decode_is_bounded() {
-        let frame = ruzstd::encoding::compress_to_vec(
-            &vec![0u8; 1024 * 1024][..],
-            ruzstd::encoding::CompressionLevel::Fastest,
-        );
-        // Decoding stops one byte past the limit instead of inflating it all.
-        assert_eq!(
-            decompress_zstd(&frame, 64 * 1024).unwrap().len(),
-            64 * 1024 + 1
-        );
-        let err = decompress_records(Compression::Zstd, &Bytes::from(frame), 64 * 1024)
+        let frame = Bytes::from_static(JVM_ZSTD);
+        assert!(decompress_zstd(&frame, 64 * 1024).is_err());
+        let err = decompress_records(Compression::Zstd, &frame, 64 * 1024)
             .unwrap_err()
             .to_string();
         assert!(err.contains("exceeds maximum"), "{err}");

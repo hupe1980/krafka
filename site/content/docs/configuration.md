@@ -155,7 +155,7 @@ Acks::All     // -1: Wait for all in-sync replicas
 
 ### Compression Values
 
-Every codec decodes in every build (zstd through the pure-Rust `ruzstd`).
+Every codec decodes in every build (zstd through the pure-Rust `zrip`).
 Gzip, Snappy and LZ4 also encode in every build; zstd *encoding* is opt-in
 through the `zstd` feature, which compiles the C zstd library through `zstd-sys`.
 Use `Compression::is_available()` to check whether a codec can encode;

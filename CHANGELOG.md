@@ -13,6 +13,11 @@ not a complete record.
 
 ## [Unreleased]
 
+### Changed
+
+- Decode Zstd record batches with `zrip`. The optional `zstd` producer feature
+  keeps libzstd and its full compression level range. Thanks to [@paddor](https://github.com/hupe1980/krafka/pull/86) for the decoder and benchmark.
+
 ## [0.34.0] — 2026-12-15
 
 ### Added
