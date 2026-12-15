@@ -462,31 +462,31 @@ reason = "APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group st
 ceiling = ["AlterConfigs", "SaslHandshake", "SaslAuthenticate"]
 
 [feature.ring]
-description = "rustls crypto backend using `ring`."
+description = "rustls with `ring`. Requires a C compiler."
 
 [feature.rustls-aws-lc-rs]
-description = "rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C and needs CMake (`aws-lc-sys`)."
+description = "rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first."
 
 [feature.zstd]
-description = "Zstd compression on the producer via `zstd`, which compiles C (`zstd-sys`). Zstd decompression is pure Rust and always on."
+description = "Producer-side Zstd compression."
 
 [feature.aws-msk]
-description = "AWS MSK IAM authentication with the SDK credential chain; compiles C and needs CMake (`aws-lc-sys`)."
+description = "AWS MSK IAM with the AWS SDK credential chain."
 
 [feature.oauth-oidc]
-description = "Built-in OIDC token provider for SASL/OAUTHBEARER: the `client_credentials` grant (KIP-768) and RFC 7523 client assertions (KIP-1258). Adds no cryptography dependency."
+description = "OIDC client credentials and RFC 7523 assertions for OAUTHBEARER."
 
 [feature.native-tls-roots]
-description = "Load platform-native root certificates via `rustls-native-certs`."
+description = "Platform root certificates for rustls."
 
 [feature.tls-encrypted-keys]
-description = "Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate."
+description = "Passphrase-encrypted PKCS#8 client keys."
 
 [feature.unstable-protocol]
-description = "Protocol versions Kafka marks `latestVersionUnstable`; a released broker advertises them only with `unstable.api.versions.enable=true`. No semver promise."
+description = "Unstable Kafka API versions. Outside semver."
 
 [feature.test-broker]
-description = "In-process fake Kafka broker (`krafka::testing`) for testing your own code against a real client. Not for production builds; no semver promise."
+description = "In-process fake Kafka cluster for tests. Outside semver."
 
 [feature.internal]
-description = "Tooling only: exposes `krafka::__private` to krafka's own benches and fuzz targets. Not a user feature; no semver promise."
+description = "Private benchmark and fuzzing APIs. Outside semver."

@@ -111,19 +111,21 @@ framing, async decoding after polling and replay through the typed hook.
 
 ## 📦 Cargo features
 
+<!-- generated:kips:readme-features -->
 | Feature | Default | What it adds |
 |---|---|---|
-| `ring` | **yes** | rustls crypto backend on `ring` (compiles C with `cc`). |
-| `rustls-aws-lc-rs` | no | rustls crypto backend on `aws-lc-rs`; offers post-quantum `X25519MLKEM768` first. Needs CMake. |
-| `zstd` | no | Zstd *encoding* (`zstd-sys`, compiles C). Zstd decoding is always available. |
-| `aws-msk` | no | MSK IAM with the AWS SDK credential chain (pulls `aws-lc-sys`, needs CMake). |
-| `oauth-oidc` | no | Built-in OIDC token provider for OAUTHBEARER. No cryptography dependency. |
-| `native-tls-roots` | no | The platform's root certificates. |
-| `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`). |
-| `unstable-protocol` | no | Protocol versions Kafka marks unstable; outside semver. |
-| `test-broker` | no | `krafka::testing`, the in-process fake broker; outside semver. |
+| `zstd` | no | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
+| `aws-msk` | no | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `native-tls-roots` | no | Platform root certificates for rustls. |
+| `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys. |
+| `unstable-protocol` | no | Unstable Kafka API versions. Outside semver. |
+| `test-broker` | no | In-process fake Kafka cluster for tests. Outside semver. |
+| `ring` | **yes** | rustls with `ring`. Requires a C compiler. |
+| `rustls-aws-lc-rs` | no | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
+<!-- /generated -->
 
-Always compiled in: gzip, Snappy and LZ4, the share consumer, SOCKS5 and
+Always compiled in: Zstd decoding, gzip, Snappy, LZ4, share groups, SOCKS5 and
 KIP-714 telemetry. The two TLS backends are additive; with both, `aws-lc-rs`
 wins, and a process-default rustls provider overrides either.
 `default-features = false` also drops `ring`, so name a backend:

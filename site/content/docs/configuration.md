@@ -41,16 +41,16 @@ table.
 <!-- generated:kips:features -->
 | Feature | Default | Gates API versions | Description |
 |---------|---------|--------------------|-------------|
-| `zstd` | no | — | Zstd compression on the producer via `zstd`, which compiles C (`zstd-sys`). Zstd decompression is pure Rust and always on. |
-| `aws-msk` | no | — | AWS MSK IAM authentication with the SDK credential chain; compiles C and needs CMake (`aws-lc-sys`). |
-| `oauth-oidc` | no | — | Built-in OIDC token provider for SASL/OAUTHBEARER: the `client_credentials` grant (KIP-768) and RFC 7523 client assertions (KIP-1258). Adds no cryptography dependency. |
-| `native-tls-roots` | no | — | Load platform-native root certificates via `rustls-native-certs`. |
-| `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate. |
-| `unstable-protocol` | no | `InitProducerId` v6 | Protocol versions Kafka marks `latestVersionUnstable`; a released broker advertises them only with `unstable.api.versions.enable=true`. No semver promise. |
-| `test-broker` | no | — | In-process fake Kafka broker (`krafka::testing`) for testing your own code against a real client. Not for production builds; no semver promise. |
-| `internal` | no | — | Tooling only: exposes `krafka::__private` to krafka's own benches and fuzz targets. Not a user feature; no semver promise. |
-| `ring` | **yes** | — | rustls crypto backend using `ring`. |
-| `rustls-aws-lc-rs` | no | — | rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C and needs CMake (`aws-lc-sys`). |
+| `zstd` | no | — | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
+| `aws-msk` | no | — | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | — | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `native-tls-roots` | no | — | Platform root certificates for rustls. |
+| `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys. |
+| `unstable-protocol` | no | `InitProducerId` v6 | Unstable Kafka API versions. Outside semver. |
+| `test-broker` | no | — | In-process fake Kafka cluster for tests. Outside semver. |
+| `internal` | no | — | Private benchmark and fuzzing APIs. Outside semver. |
+| `ring` | **yes** | — | rustls with `ring`. Requires a C compiler. |
+| `rustls-aws-lc-rs` | no | — | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
 <!-- /generated -->
 
 ## Connection Configuration (`Kafka::builder`)

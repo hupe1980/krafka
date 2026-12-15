@@ -55,6 +55,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _bootstrap import ensure_tomllib  # noqa: E402
+from no_c import FEATURE_C, describe  # noqa: E402
 
 ensure_tomllib()
 
@@ -338,13 +339,19 @@ def render(d: dict) -> dict[str, str]:
         "| Feature | Default | Gates API versions | Description |",
         "|---------|---------|--------------------|-------------|",
     ]
+    summary_features = ["", "| Feature | Default | What it adds |", "|---|---|---|"]
     for name in d["features"]:
         if name == "default":
             continue
-        features.append(
-            f"| `{name}` | {'**yes**' if name in defaults else 'no'} | "
-            f"{gated_versions(d, name) or '—'} | {d['features_doc'].get(name, '')} |"
-        )
+        enabled = "**yes**" if name in defaults else "no"
+        description = d["features_doc"][name]
+        requirement = FEATURE_C.get(name)
+        if requirement and requirement[0]:
+            description += f" Requires {describe(requirement)}."
+        features.append(f"| `{name}` | {enabled} | {gated_versions(d, name) or '—'} | {description} |")
+        if name != "internal":
+            summary_features.append(f"| `{name}` | {enabled} | {description} |")
+    summary_features.append("")
     features.append("")
 
     return {
@@ -353,6 +360,7 @@ def render(d: dict) -> dict[str, str]:
         "kip-table": "\n".join(table),
         "not-implemented": "\n".join(gaps),
         "features": "\n".join(features),
+        "readme-features": "\n".join(summary_features),
     }
 
 
@@ -519,6 +527,7 @@ def self_test() -> int:
          lambda r: _kip(r, "KIP-699", ', "test:admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3"', '')),
         ("missing behavioral evidence", "missing integration test",
          lambda r: _kip(r, "KIP-699", 'test:admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3', 'test:admin_metadata::missing_lookup')),
+        ("hand edit in the README features", "README.md", lambda r: _region_body(r, "README.md", "readme-features", "x")),
         ("hand edit in the README KIP summary", "README.md", lambda r: _region_body(r, "README.md", "summary", "x")),
         ("hand edit in the README not-implemented list", "generated:kips:not-implemented",
          lambda r: _region_body(r, "README.md", "not-implemented", "\n- GSSAPI is supported\n")),
