@@ -123,7 +123,7 @@ pub(crate) fn process(
                     timestamp_type: batch.attributes.timestamp_type,
                     key: record.key,
                     value: record.value,
-                    headers: crate::consumer::headers_from_wire(record.headers),
+                    headers: crate::Headers::from_wire(record.headers),
                     leader_epoch: Some(batch.partition_leader_epoch),
                     delivery_count: Some(range.delivery_count),
                     window: 0,

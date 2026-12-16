@@ -468,7 +468,7 @@ impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C
                 .encoder
                 .try_encode_ser_with_header(value, topic, target)
                 .map_err(registry_error)?;
-            headers.push((frame.header_name.into(), Some(frame.header_value)));
+            headers.insert(frame.header_name, Some(frame.header_value));
             Ok(frame.payload)
         } else {
             self.encoder
@@ -496,7 +496,7 @@ async fn decode_order<C: SchemaRegistryClient>(
         payload,
         headers
             .iter()
-            .filter_map(|(name, value)| Some((name, value.as_ref()?))),
+            .filter_map(|(name, value)| Some((name, value?))),
     );
     decoder.decode_de(wire).await
 }

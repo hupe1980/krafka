@@ -562,6 +562,11 @@ impl GroupCoordinator {
         self.poll_tracker.note_poll();
     }
 
+    /// Record that the application polled at `now`.
+    pub(crate) fn note_poll_at(&self, now: tokio::time::Instant) {
+        self.poll_tracker.note_poll_at(now);
+    }
+
     /// Whether the heartbeat task saw the application exceed
     /// `max_poll_interval` and left the group.
     pub(crate) fn poll_interval_exceeded(&self) -> bool {
@@ -742,16 +747,7 @@ impl GroupCoordinator {
         if self.heartbeat.take_rebalance_needed() && !self.is_consumer_protocol() {
             self.request_rejoin("the coordinator started a rebalance");
         }
-        // The subscription changed while the last join was in flight: that
-        // join carried the old topics, so the coordinator must be told again.
-        let stale = self
-            .joined_topics
-            .read()
-            .as_ref()
-            .is_some_and(|joined| *joined != *self.subscribed_topics.read())
-            || (self.is_consumer_protocol()
-                && *self.sent_regex.lock() != *self.subscribed_regex.read());
-        if stale && self.state() == GroupState::Stable {
+        if self.subscription_stale() && self.state() == GroupState::Stable {
             if self.is_consumer_protocol() {
                 self.stop_heartbeat_task();
             }
@@ -761,6 +757,41 @@ impl GroupCoordinator {
             self.inner.read().state,
             GroupState::Unjoined | GroupState::PreparingRebalance
         )
+    }
+
+    /// The subscription changed while the last join was in flight: that join
+    /// carried the old topics, so the coordinator must be told again.
+    fn subscription_stale(&self) -> bool {
+        self.joined_topics
+            .read()
+            .as_ref()
+            .is_some_and(|joined| *joined != *self.subscribed_topics.read())
+            || (self.is_consumer_protocol()
+                && *self.sent_regex.lock() != *self.subscribed_regex.read())
+    }
+
+    /// Whether the poll path has membership work: a rebalance or loss the
+    /// heartbeat signalled, an expired poll interval, a fatal error, and with
+    /// a subscription also an unresolved protocol, a join to start, finish or
+    /// apply, or a stale subscription. Reads every flag without consuming one.
+    pub(crate) fn maintenance_due(&self, has_subscription: bool) -> bool {
+        if self.delivery_interrupted() || self.fatal_error.lock().is_some() {
+            return true;
+        }
+        if !has_subscription {
+            return false;
+        }
+        let Some(protocol) = self.resolved_protocol() else {
+            return true;
+        };
+        self.rejoin_in_flight()
+            || self.pending_rebalance.lock().is_some()
+            || matches!(
+                self.inner.read().state,
+                GroupState::Unjoined | GroupState::PreparingRebalance
+            )
+            || self.subscription_stale()
+            || (protocol == GroupProtocol::Classic && self.subscribed_regex.read().is_some())
     }
 
     /// Record the partitions the consumer owns, for the next JoinGroup.

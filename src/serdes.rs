@@ -115,7 +115,7 @@ where
 ///         headers: &mut Headers,
 ///         value: &u64,
 ///     ) -> krafka::Result<Bytes> {
-///         headers.push(("content-type".into(), Some(Bytes::from_static(b"u64-be"))));
+///         headers.insert("content-type", Some(Bytes::from_static(b"u64-be")));
 ///         Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
 ///     }
 /// }
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn raw_and_utf8_serialize_values_unchanged() {
-        let mut headers = Vec::new();
+        let mut headers = Headers::new();
         let bytes = Bytes::from_static(b"raw");
         assert_eq!(Raw.serialize("t", &mut headers, &bytes).unwrap(), bytes);
         assert_eq!(
@@ -420,7 +420,7 @@ mod tests {
     #[tokio::test]
     async fn json_round_trips_and_reports_bad_input() {
         let codec = Json::<Order>::new();
-        let mut headers = Vec::new();
+        let mut headers = Headers::new();
         let bytes = codec
             .serialize("t", &mut headers, &Order { id: 7 })
             .unwrap();
@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn no_key_refuses_a_key() {
-        let mut headers = Vec::new();
+        let mut headers = Headers::new();
         assert!(NoKey.serialize("t", &mut headers, "k").is_err());
     }
 }

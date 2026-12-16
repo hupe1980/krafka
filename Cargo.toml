@@ -201,6 +201,10 @@ name = "fake_broker"
 required-features = ["test-broker"]
 
 [[example]]
+name = "headers"
+required-features = ["test-broker"]
+
+[[example]]
 name = "oauth_oidc"
 required-features = ["oauth-oidc"]
 

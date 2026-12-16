@@ -279,9 +279,8 @@ async fn typed_fields_preserve_headers_metadata_and_nulls() {
         let r = &mut guard.records_mut()[0];
         r.key = Some(Bytes::from_static(&[42]));
         r.value = None;
-        r.headers.push(("id".into(), None));
-        r.headers
-            .push(("id".into(), Some(Bytes::from_static(b"v"))));
+        r.headers.insert("id", None);
+        r.headers.insert("id", Some(Bytes::from_static(b"v")));
         r.timestamp = 123;
         r.leader_epoch = Some(8);
     }
@@ -295,7 +294,7 @@ async fn typed_fields_preserve_headers_metadata_and_nulls() {
         (Some(42), 123, Some(8))
     );
     assert_eq!(
-        r.headers_by_key("id"),
+        r.headers.get_all("id").collect::<Vec<_>>(),
         vec![None, Some(&Bytes::from_static(b"v"))]
     );
     assert_eq!((batch[1].key, batch[1].value), (None, Some(2)));

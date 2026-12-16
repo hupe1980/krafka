@@ -240,7 +240,7 @@ At most 1000 topics get their own series; the rest are folded into
 | `krafka_consumer_records_received_total` | `fetch.manager.records.consumed.total` | counter | Records handed to the application |
 | `krafka_consumer_bytes_received_total` | `fetch.manager.bytes.consumed.total` | counter | Value bytes handed to the application |
 | `krafka_consumer_fetches_total` | `fetch.manager.fetch.total` | counter | Fetch requests |
-| `krafka_consumer_polls_total` | `poll.total` | counter | `poll`/`recv` rounds |
+| `krafka_consumer_polls_total` | `poll.total` | counter | `poll` calls and `recv` calls that ran the full poll path |
 | `krafka_consumer_empty_polls_total` | `poll.empty.total` | counter | Rounds that returned nothing |
 | `krafka_consumer_commits_total` | `coordinator.commit.total` | counter | Offset or acknowledgement commits |
 | `krafka_consumer_errors_total` | `error.total` | counter | Errors returned from `poll`/`recv` |
@@ -252,7 +252,7 @@ At most 1000 topics get their own series; the rest are folded into
 | `krafka_consumer_assigned_partitions` | `coordinator.assigned.partitions` | gauge | Assigned partitions |
 | `krafka_consumer_paused_partitions` | `paused.partitions` | gauge | Paused partitions |
 | `krafka_consumer_buffered_records` | `buffered.records` | gauge | Fetched, not yet handed out |
-| `krafka_consumer_poll_latency_seconds` | `poll.latency.avg`/`.max` (ms) | histogram | `poll` rounds |
+| `krafka_consumer_poll_latency_seconds` | `poll.latency.avg`/`.max` (ms) | histogram | `poll` rounds (as `poll.total`) |
 | `krafka_consumer_fetch_latency_seconds` | `fetch.manager.fetch.latency.avg`/`.max` (ms) | histogram | Fetch round trips |
 | `krafka_consumer_commit_latency_seconds` | `commit.latency.avg`/`.max` (ms) | histogram | Successful offset or acknowledgement commits |
 | `krafka_consumer_last_poll_age_seconds` | `last.poll.seconds.ago` | gauge | Since a `poll`/`recv` round last started or returned |
@@ -361,7 +361,7 @@ version and moves to a newer one as a breaking change.
 | Span | When | Level | `otel.kind` | `messaging.operation.type` |
 |---|---|---|---|---|
 | `send {topic}` | One per record, from `send`/`enqueue` to the record's outcome, across retries | `DEBUG` | `producer` | `send` |
-| `poll {topic}` | One per `poll`/`recv` of a consumer or share consumer | `INFO` | `client` | `receive` |
+| `poll {topic}` | One per `poll` of a consumer or share consumer, and per consumer `recv` that runs the full poll path (one served from fetched records has none) | `INFO` | `client` | `receive` |
 | `commit {topic}` | One per offset commit (auto-commit included) or share `commit()` | `INFO` | `client` | `settle` |
 | `rebalance {group}` | One per assignment change, classic or KIP-848 | `INFO` | `internal` | — |
 

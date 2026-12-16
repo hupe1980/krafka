@@ -234,8 +234,10 @@ Measured by `tests/record_decode_allocations.rs`:
 
 - **Consume decode**: 1000 uncompressed 100-byte records decode with one
   allocation (the record list, 0.89× the wire size). Keys, values and header
-  values are slices of the fetched response; a record kept alive keeps that
-  response alive.
+  keys and values are slices of the fetched response; a record kept alive
+  keeps that response alive. A record's headers cost one allocation however
+  many there are: 1000 records with 16 headers each take 1000 more
+  allocations than the same records without headers.
 - **Response frames**: a 16 MiB frame is read into one allocation of 1.01×
   the frame, reserved when its length prefix arrives.
 - **Producer record pipeline**: `Record` key and value use `Bytes`, so
@@ -308,6 +310,11 @@ let consumer = kafka
     .build()
     .await?;
 ```
+
+`recv()` and the streams read ahead by the same amount and hand the buffered
+records out one at a time. While no group work is due, a buffered record is
+returned without a fetch, group maintenance or a `poll` span, so a loop over
+`recv()` does the per-poll work once per buffer, as a loop over `poll()` does.
 
 Because the consumer reads ahead of delivery, its *fetch* position runs ahead of
 its *delivered* position. Commits, `position()` and lag all follow the delivered

@@ -301,7 +301,8 @@ pub struct ConsumerMetrics {
     pub bytes_received: u64,
     /// Fetch requests sent.
     pub fetches: u64,
-    /// `poll`/`recv` rounds.
+    /// `poll` calls, and `recv` calls that ran the full poll path; a `recv`
+    /// served from fetched records is not a round.
     pub polls: u64,
     /// Rounds that returned no record.
     pub empty_polls: u64,
@@ -1733,7 +1734,12 @@ impl Default for Stamp {
 impl Stamp {
     #[inline]
     pub(crate) fn mark(&self) {
-        let since = Instant::now().saturating_duration_since(self.origin);
+        self.mark_at(Instant::now());
+    }
+
+    #[inline]
+    pub(crate) fn mark_at(&self, now: Instant) {
+        let since = now.saturating_duration_since(self.origin);
         let nanos = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX - 1);
         self.at.store(nanos.saturating_add(1), Ordering::Relaxed);
     }
@@ -1975,6 +1981,12 @@ impl ConsumerRecorder {
     pub(crate) fn poll_round(&self) -> PollRound<'_> {
         self.last_poll.mark();
         PollRound(&self.last_poll)
+    }
+
+    /// A record handed out from the buffer without a poll round.
+    #[inline]
+    pub(crate) fn note_poll_at(&self, now: Instant) {
+        self.last_poll.mark_at(now);
     }
 
     /// A commit that succeeded after `elapsed`.

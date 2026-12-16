@@ -1,0 +1,11 @@
+--- a/src/consumer/mod.rs
++++ b/src/consumer/mod.rs
+@@ -902,7 +902,7 @@
+             && self
+                 .group_coordinator
+                 .as_ref()
+-                .is_none_or(|group| !group.maintenance_due(state.has_subscription()))
++                .is_none_or(|_| true)
+     }
+ 
+     /// A fast-path `recv` counts as a poll for `max_poll_interval`, at the

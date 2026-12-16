@@ -21,7 +21,7 @@ use crate::{PartitionId, Timestamp};
 pub(crate) struct RecordData {
     pub(crate) key: Option<Bytes>,
     pub(crate) value: Option<Bytes>,
-    pub(crate) headers: Vec<(String, Option<Bytes>)>,
+    pub(crate) headers: crate::Headers,
     /// Create time: the record's own timestamp, or the time it was sent.
     pub(crate) timestamp: Timestamp,
 }
@@ -387,9 +387,10 @@ pub(crate) fn encode(
             value: r.value.clone(),
             headers: r
                 .headers
+                .entries()
                 .iter()
                 .map(|(k, v)| RecordHeader {
-                    key: Bytes::copy_from_slice(k.as_bytes()),
+                    key: k.as_bytes().clone(),
                     value: v.clone(),
                 })
                 .collect(),
@@ -419,7 +420,9 @@ mod tests {
         RecordData {
             key: None,
             value: Some(Bytes::from_static(value)),
-            headers: vec![("h".into(), Some(Bytes::from_static(b"v")))],
+            headers: [("h", Some(Bytes::from_static(b"v")))]
+                .into_iter()
+                .collect(),
             timestamp,
         }
     }

@@ -34,7 +34,7 @@ impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C
                 .encoder
                 .try_encode_ser_with_header(value, topic, target)
                 .map_err(registry_error)?;
-            headers.push((frame.header_name.into(), Some(frame.header_value)));
+            headers.insert(frame.header_name, Some(frame.header_value));
             Ok(frame.payload)
         } else {
             self.encoder
@@ -62,7 +62,7 @@ async fn decode_order<C: SchemaRegistryClient>(
         payload,
         headers
             .iter()
-            .filter_map(|(name, value)| Some((name, value.as_ref()?))),
+            .filter_map(|(name, value)| Some((name, value?))),
     );
     decoder.decode_de(wire).await
 }
@@ -145,7 +145,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         for quantity in quantities {
             let order = Order { quantity };
-            let _ = producer.record("orders").key("id").value(&order).send().await?;
+            let _ = producer
+                .record("orders")
+                .key("id")
+                .value(&order)
+                .send()
+                .await?;
         }
         producer.close().await?;
     }
@@ -163,7 +168,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let schema_id = [0, 0, 0, 0, 1];
                 let expected = (count >= 2).then_some(Some(schema_id.as_slice()));
                 let header = record
-                    .header("__value_schema_id")
+                    .headers
+                    .get("__value_schema_id")
                     .map(|v| v.map(Bytes::as_ref));
                 assert_eq!(header, expected);
                 let payload = record.value.ok_or("unexpected tombstone")?;
@@ -187,7 +193,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .ok_or("consumer closed early")?;
         assert_eq!(record.offset, offset);
         assert_eq!(record.key_str(), Some("id"));
-        assert_eq!(record.header("__value_schema_id").is_some(), offset >= 2);
+        assert_eq!(
+            record.headers.get("__value_schema_id").is_some(),
+            offset >= 2
+        );
         assert_eq!(
             record.value.map(|order| i64::from(order.quantity)),
             Some(offset + 1)

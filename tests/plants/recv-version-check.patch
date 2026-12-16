@@ -1,0 +1,13 @@
+--- a/src/consumer/state.rs
++++ b/src/consumer/state.rs
+@@ -1142,10 +1142,6 @@
+     pub(super) fn finish_current(mut self, count: usize) -> Option<Vec<ConsumerRecord>> {
+         let delivery = self.delivery.take()?;
+         let mut state = self.state.lock();
+-        if !state.delivery_current(&delivery) {
+-            state.abort_delivery(delivery);
+-            return None;
+-        }
+         if count == delivery.records.len() {
+             return Some(state.finish_full_delivery(delivery));
+         }

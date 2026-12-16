@@ -283,7 +283,8 @@ async fn a_record_round_trips_field_by_field() {
     let expected: krafka::Headers = vec![
         ("trace".to_string(), Some(bytes::Bytes::from_static(b"abc"))),
         ("flag".to_string(), None),
-    ];
+    ]
+    .into();
     assert_eq!(record.headers, expected);
     consumer.close().await.unwrap();
 }

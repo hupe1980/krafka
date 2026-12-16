@@ -1,0 +1,13 @@
+diff --git a/src/consumer/mod.rs b/src/consumer/mod.rs
+index ae4357b..b3db851 100644
+--- a/src/consumer/mod.rs
++++ b/src/consumer/mod.rs
+@@ -930,7 +930,7 @@ impl Consumer {
+         let now = now.unwrap_or_else(tokio::time::Instant::now);
+         self.metrics.note_poll_at(now);
+         if let Some(group) = &self.group_coordinator {
+-            group.note_poll_at(now);
++            let _ = (group, now);
+         }
+     }
+ 

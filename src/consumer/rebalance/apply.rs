@@ -13,7 +13,7 @@ use tracing::{Instrument, debug, warn};
 
 use crate::PartitionId;
 use crate::consumer::group::{GroupCoordinator, MemberAssignment, is_coordinator_retriable};
-use crate::consumer::state::{PartitionKey, SubscriptionKind};
+use crate::consumer::state::{PartitionKey, SubscriptionKind, SubscriptionState};
 use crate::consumer::{Consumer, GroupProtocol, TopicPartition};
 use crate::error::{ErrorCode, KrafkaError, Result};
 
@@ -323,6 +323,32 @@ impl Consumer {
         }
     }
 
+    /// Whether [`maintain_group`](Self::maintain_group) has work in the
+    /// subscription state now: a pattern or group-less subscription to
+    /// re-resolve, or an auto-commit. Membership work is
+    /// [`GroupCoordinator::maintenance_due`]. Reads, never consumes.
+    ///
+    /// The clock is read only when a check needs it, at most once, into
+    /// `now`.
+    pub(in crate::consumer) fn subscription_work_due(
+        &self,
+        state: &SubscriptionState,
+        now: &mut Option<Instant>,
+    ) -> bool {
+        let max_age = self.metadata.max_age();
+        state.pattern_refresh_due(now, max_age)
+            || match self.group_coordinator {
+                None => state.standalone_due(now, max_age),
+                Some(_) => {
+                    self.config.enable_auto_commit
+                        && now
+                            .get_or_insert_with(Instant::now)
+                            .saturating_duration_since(state.last_auto_commit)
+                            >= self.config.auto_commit_interval
+                }
+            }
+    }
+
     /// Commit when `auto_commit_interval` has elapsed since the last attempt.
     async fn maybe_auto_commit(&self) {
         let Some(coordinator) = self.group_coordinator.as_ref() else {
@@ -375,13 +401,7 @@ impl Consumer {
             let SubscriptionKind::ClientPattern(pattern) = &state.kind else {
                 return Ok(());
             };
-            let due = force
-                || state.rematch_requested
-                || state
-                    .pattern_matched_at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= self.metadata.max_age());
-            let backing_off = state.pattern_retry_at.is_some_and(|at| now < at);
-            if !due || (backing_off && !force) {
+            if !force && !state.pattern_refresh_due(&mut Some(now), self.metadata.max_age()) {
                 return Ok(());
             }
             (pattern.clone(), state.generation)
@@ -434,14 +454,8 @@ impl Consumer {
             if state.standalone_topics.is_empty() && !state.has_subscription() {
                 return Ok(());
             }
+            let due = force || state.standalone_due(&mut None, self.metadata.max_age());
             let topics: Vec<String> = state.standalone_topics.iter().cloned().collect();
-            let assigned_topics: HashSet<String> =
-                state.assigned_keys().into_iter().map(|(t, _)| t).collect();
-            let due = force
-                || state.standalone_resolved.is_none_or(|at| {
-                    at.elapsed() >= self.metadata.max_age()
-                        || topics.iter().any(|t| !assigned_topics.contains(t))
-                });
             (topics, due)
         };
         if !due {

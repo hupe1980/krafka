@@ -1,0 +1,11 @@
+--- a/src/headers.rs
++++ b/src/headers.rs
+@@ -209,7 +209,7 @@
+         Self(
+             headers
+                 .into_iter()
+-                .map(|h| (HeaderKey::from_wire(h.key), h.value))
++                .map(|h| (HeaderKey::from_wire(h.key), h.value.or_else(|| Some(Bytes::new()))))
+                 .collect(),
+         )
+     }

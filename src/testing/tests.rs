@@ -4384,10 +4384,17 @@ async fn a_tombstone_reaches_the_log_as_a_null_value() {
 
     // Header nullness survives the same round trip.
     let headers = &stored[2].headers;
-    assert_eq!(headers[0].0, "X-Reason");
-    assert_eq!(headers[0].1.as_deref(), Some(&b"gdpr-erasure"[..]));
-    assert_eq!(headers[1].0, "X-Flag");
-    assert_eq!(headers[1].1, None, "a null header value must stay null");
+    assert_eq!(headers.iter().collect::<Vec<_>>()[0].0, "X-Reason");
+    assert_eq!(
+        headers.iter().collect::<Vec<_>>()[0].1.cloned().as_deref(),
+        Some(&b"gdpr-erasure"[..])
+    );
+    assert_eq!(headers.iter().collect::<Vec<_>>()[1].0, "X-Flag");
+    assert_eq!(
+        headers.iter().collect::<Vec<_>>()[1].1.cloned(),
+        None,
+        "a null header value must stay null"
+    );
 }
 
 /// A tombstone must land on the **same partition** as the records it deletes,
@@ -4556,7 +4563,7 @@ impl crate::interceptor::ProducerInterceptor for RecordingInterceptor {
     ) -> crate::interceptor::InterceptorResult {
         self.acks().push(AckObservation {
             token: ctx.take::<SendToken>().map(|t| t.0),
-            header_keys: headers.iter().map(|(k, _)| k.clone()).collect(),
+            header_keys: headers.iter().map(|(k, _)| k.to_string()).collect(),
             partition,
             offset: result.map_or(-1, |m| m.offset),
             delivery: result.ok().map(|m| m.delivery),
@@ -5012,7 +5019,7 @@ async fn a_serializer_failure_rejects_the_record_before_the_producer() {
         fn serialize(
             &self,
             _topic: &str,
-            _headers: &mut Vec<(String, Option<bytes::Bytes>)>,
+            _headers: &mut crate::Headers,
             _value: &str,
         ) -> crate::error::Result<bytes::Bytes> {
             Err(crate::error::KrafkaError::serialization(
@@ -5369,10 +5376,9 @@ async fn on_acknowledgement_sees_headers_written_later_in_the_chain() {
             record: &mut crate::producer::Record,
             _ctx: &mut crate::interceptor::RecordContext,
         ) -> crate::interceptor::InterceptorResult {
-            record.headers.push((
-                "added-last".to_string(),
-                Some(bytes::Bytes::from_static(b"1")),
-            ));
+            record
+                .headers
+                .insert("added-last", Some(bytes::Bytes::from_static(b"1")));
             Ok(())
         }
     }

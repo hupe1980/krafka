@@ -943,10 +943,9 @@ mod tests {
             self.send_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Add a tracing header
-            record.headers.push((
-                "x-intercepted".to_string(),
-                Some(bytes::Bytes::from_static(b"true")),
-            ));
+            record
+                .headers
+                .insert("x-intercepted", Some(bytes::Bytes::from_static(b"true")));
             Ok(())
         }
 
@@ -1019,9 +1018,12 @@ mod tests {
 
         assert_eq!(interceptor.send_count(), 1);
         assert_eq!(record.headers.len(), 1);
-        assert_eq!(record.headers[0].0, "x-intercepted");
         assert_eq!(
-            record.headers[0].1,
+            record.headers.iter().collect::<Vec<_>>()[0].0,
+            "x-intercepted"
+        );
+        assert_eq!(
+            record.headers.iter().collect::<Vec<_>>()[0].1.cloned(),
             Some(bytes::Bytes::from_static(b"true"))
         );
     }
@@ -1042,7 +1044,7 @@ mod tests {
                 "t",
                 0,
                 Ok(&metadata),
-                &Vec::new(),
+                &crate::Headers::new(),
                 &mut RecordContext::new(),
             )
             .unwrap();
@@ -1050,7 +1052,13 @@ mod tests {
 
         let err = KrafkaError::config("test error");
         interceptor
-            .on_acknowledgement("t", 0, Err(&err), &Vec::new(), &mut RecordContext::new())
+            .on_acknowledgement(
+                "t",
+                0,
+                Err(&err),
+                &crate::Headers::new(),
+                &mut RecordContext::new(),
+            )
             .unwrap();
         assert_eq!(interceptor.ack_count(), 2);
     }
@@ -1160,7 +1168,7 @@ mod tests {
             "test",
             0,
             Ok(&metadata),
-            &Vec::new(),
+            &crate::Headers::new(),
             &mut RecordContext::new(),
         );
     }
@@ -1277,7 +1285,7 @@ mod tests {
                 "t",
                 0,
                 Ok(&metadata),
-                &Vec::new(),
+                &crate::Headers::new(),
                 &mut RecordContext::new(),
             )
             .unwrap();
@@ -1308,10 +1316,10 @@ mod tests {
 
         impl ProducerInterceptor for HeaderAdder {
             fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
-                record.headers.push((
-                    self.0.to_string(),
+                record.headers.insert(
+                    self.0,
                     Some(bytes::Bytes::copy_from_slice(self.0.as_bytes())),
-                ));
+                );
                 Ok(())
             }
         }
@@ -1327,8 +1335,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(record.headers.len(), 2);
-        assert_eq!(record.headers[0].0, "first");
-        assert_eq!(record.headers[1].0, "second");
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[0].0, "first");
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[1].0, "second");
     }
 
     #[test]
@@ -1365,7 +1373,7 @@ mod tests {
                 "t",
                 0,
                 Ok(&metadata),
-                &Vec::new(),
+                &crate::Headers::new(),
                 &mut RecordContext::new(),
             )
             .unwrap();
@@ -1421,9 +1429,7 @@ mod tests {
             fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
                 record.partition = Some(5);
                 record.value = Some(bytes::Bytes::from_static(b"new"));
-                record
-                    .headers
-                    .push(("added".to_string(), Some(bytes::Bytes::new())));
+                record.headers.insert("added", Some(bytes::Bytes::new()));
                 Ok(())
             }
         }
@@ -1936,7 +1942,7 @@ mod tests {
         // clobbered the first.
         let error = KrafkaError::config("failed");
         chain
-            .on_acknowledgement("test", 0, Err(&error), &Vec::new(), &mut ctx)
+            .on_acknowledgement("test", 0, Err(&error), &crate::Headers::new(), &mut ctx)
             .unwrap();
 
         assert_eq!(*first_seen.lock().unwrap(), Some(Span("first")));
@@ -1970,7 +1976,7 @@ mod tests {
         chain.on_send(&mut record, &mut ctx).unwrap();
         let error = KrafkaError::config("failed");
         chain
-            .on_acknowledgement("test", 0, Err(&error), &Vec::new(), &mut ctx)
+            .on_acknowledgement("test", 0, Err(&error), &crate::Headers::new(), &mut ctx)
             .unwrap();
 
         assert!(!*stole.lock().unwrap(), "the thief must see an empty slot");
@@ -1997,7 +2003,7 @@ mod tests {
 
         let error = KrafkaError::config("failed");
         chain
-            .on_acknowledgement("test", 0, Err(&error), &Vec::new(), &mut ctx)
+            .on_acknowledgement("test", 0, Err(&error), &crate::Headers::new(), &mut ctx)
             .unwrap();
 
         assert_eq!(

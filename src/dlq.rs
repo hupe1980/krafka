@@ -70,22 +70,22 @@ pub fn record_for(dlq_topic: &str, original: &ConsumerRecord, error: &dyn fmt::D
     let mut headers = original.headers.clone();
 
     // Append provenance headers after original headers.
-    headers.push((
-        HEADER_ORIGINAL_TOPIC.to_string(),
+    headers.insert(
+        HEADER_ORIGINAL_TOPIC,
         Some(Bytes::copy_from_slice(original.topic.as_bytes())),
-    ));
-    headers.push((
-        HEADER_ORIGINAL_PARTITION.to_string(),
+    );
+    headers.insert(
+        HEADER_ORIGINAL_PARTITION,
         Some(Bytes::from(original.partition.to_string())),
-    ));
-    headers.push((
-        HEADER_ORIGINAL_OFFSET.to_string(),
+    );
+    headers.insert(
+        HEADER_ORIGINAL_OFFSET,
         Some(Bytes::from(original.offset.to_string())),
-    ));
-    headers.push((
-        HEADER_EXCEPTION_MESSAGE.to_string(),
+    );
+    headers.insert(
+        HEADER_EXCEPTION_MESSAGE,
         Some(Bytes::from(error.to_string())),
-    ));
+    );
 
     Record {
         topic: dlq_topic.to_string(),
@@ -123,8 +123,8 @@ mod tests {
             record
                 .headers
                 .iter()
-                .find(|(k, _)| k == name)
-                .and_then(|(_, v)| v.clone())
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.cloned())
         };
 
         assert_eq!(
@@ -147,13 +147,16 @@ mod tests {
         let mut original = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("v")));
         original
             .headers
-            .push(("x-trace-id".to_string(), Some(Bytes::from("abc123"))));
+            .insert("x-trace-id", Some(Bytes::from("abc123")));
 
         let record = record_for("t.DLQ", &original, &"error");
 
         // Original header should come before provenance headers.
-        assert_eq!(record.headers[0].0, "x-trace-id");
-        assert_eq!(record.headers[0].1, Some(Bytes::from("abc123")));
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[0].0, "x-trace-id");
+        assert_eq!(
+            record.headers.iter().collect::<Vec<_>>()[0].1.cloned(),
+            Some(Bytes::from("abc123"))
+        );
         // DLQ provenance headers follow.
         assert!(
             record
@@ -188,17 +191,24 @@ mod tests {
     #[test]
     fn test_record_for_preserves_null_header_value() {
         let mut original = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("v")));
-        original.headers.push(("null-hdr".to_string(), None));
-        original
-            .headers
-            .push(("empty-hdr".to_string(), Some(Bytes::new())));
+        original.headers.insert("null-hdr", None);
+        original.headers.insert("empty-hdr", Some(Bytes::new()));
 
         let record = record_for("t.DLQ", &original, &"error");
 
-        assert_eq!(record.headers[0].0, "null-hdr");
-        assert_eq!(record.headers[0].1, None);
-        assert_eq!(record.headers[1].0, "empty-hdr");
-        assert_eq!(record.headers[1].1, Some(Bytes::new()));
-        assert_ne!(record.headers[0].1, record.headers[1].1);
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[0].0, "null-hdr");
+        assert_eq!(
+            record.headers.iter().collect::<Vec<_>>()[0].1.cloned(),
+            None
+        );
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[1].0, "empty-hdr");
+        assert_eq!(
+            record.headers.iter().collect::<Vec<_>>()[1].1.cloned(),
+            Some(Bytes::new())
+        );
+        assert_ne!(
+            record.headers.iter().collect::<Vec<_>>()[0].1.cloned(),
+            record.headers.iter().collect::<Vec<_>>()[1].1.cloned()
+        );
     }
 }

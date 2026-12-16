@@ -59,7 +59,6 @@ pub use group_metadata::ConsumerGroupMetadata;
 pub use offset::OffsetAndMetadata;
 pub use pattern::{SubscriptionPattern, TopicPattern};
 pub use rebalance::{ConsumerRebalanceListener, NoOpRebalanceListener};
-pub(crate) use record::headers_from_wire;
 pub use record::{ConsumerRecord, TimestampType, TopicPartition};
 pub use stream::ConsumerStream;
 pub use tracker::{InFlight, OffsetTracker};
@@ -817,12 +816,14 @@ impl Consumer {
                 debug!(buffered, cap, "Buffer cap reached, skipping fetch");
                 break;
             }
-            // Decode one delivery's worth plus what the buffer has room for,
-            // so the next poll is often served without a round trip. The
-            // rest of a large response stays undecoded until it is wanted.
+            // Decode one poll's worth plus what the buffer has room for, so
+            // the next call — a `poll`, or the next `recv` — is often served
+            // without a round trip. The rest of a large response stays
+            // undecoded until it is wanted.
             let mut budget = (max != usize::MAX).then(|| {
-                let headroom = cap.map_or(max, |cap| cap.saturating_sub(buffered));
-                max.saturating_add(headroom)
+                let want = max.max(self.config.max_poll_records);
+                let headroom = cap.map_or(want, |cap| cap.saturating_sub(buffered));
+                want.saturating_add(headroom)
             });
             // Bytes an earlier fetch left undecoded are decoded first, from
             // the same budget as the fetch.
@@ -877,6 +878,62 @@ impl Consumer {
         Ok(Vec::new())
     }
 
+    /// Whether `recv` may hand out the next buffered record without the full
+    /// poll path: a record is deliverable, the consumer is open, no wakeup is
+    /// pending and no group work is due. When it may, the call counts as a
+    /// poll for `max_poll_interval`.
+    fn buffered_ready(&self) -> bool {
+        let mut now = None;
+        let ready = {
+            let state = self.state.lock();
+            self.fast_path_open(&state, &mut now) && state.has_deliverable()
+        };
+        if ready {
+            self.note_fast_poll(now);
+        }
+        ready
+    }
+
+    /// [`buffered_ready`](Self::buffered_ready) and the hand-out of one raw
+    /// record, under one state lock.
+    fn take_buffered(&self) -> Option<ConsumerRecord> {
+        let mut now = None;
+        let record = {
+            let mut state = self.state.lock();
+            if !self.fast_path_open(&state, &mut now) {
+                return None;
+            }
+            state.take_one()?
+        };
+        self.note_fast_poll(now);
+        Some(record)
+    }
+
+    /// Open, no wakeup pending, and nothing for `maintain_group` to do.
+    fn fast_path_open(
+        &self,
+        state: &state::SubscriptionState,
+        now: &mut Option<tokio::time::Instant>,
+    ) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+            && !self.wakeup_flag.load(Ordering::Acquire)
+            && !self.subscription_work_due(state, now)
+            && self
+                .group_coordinator
+                .as_ref()
+                .is_none_or(|group| !group.maintenance_due(state.has_subscription()))
+    }
+
+    /// A fast-path `recv` counts as a poll for `max_poll_interval`, at the
+    /// time the eligibility check read, if it read one.
+    fn note_fast_poll(&self, now: Option<tokio::time::Instant>) {
+        let now = now.unwrap_or_else(tokio::time::Instant::now);
+        self.metrics.note_poll_at(now);
+        if let Some(group) = &self.group_coordinator {
+            group.note_poll_at(now);
+        }
+    }
+
     fn delivery_interrupted(&self) -> bool {
         self.group_coordinator
             .as_ref()
@@ -892,6 +949,15 @@ impl Consumer {
     /// hands out the records before the failing one and puts the rest back,
     /// so the failure is reported again by the next call.
     fn deliver(&self, max: usize) -> Result<Vec<ConsumerRecord>> {
+        if max == 1 && self.key_deserializer.is_none() && self.value_deserializer.is_none() {
+            // Nothing runs between taking the record and returning it.
+            let Some(record) = self.state.lock().take_one() else {
+                return Ok(Vec::new());
+            };
+            let records = vec![record];
+            self.observe_delivery(&records, None)?;
+            return Ok(records);
+        }
         let Some(delivery) = self.state.lock().take_delivery(max) else {
             return Ok(Vec::new());
         };
@@ -987,17 +1053,54 @@ impl Consumer {
     /// A clean close — from this task or another — is `Ok(None)`, never an
     /// error.
     ///
+    /// A record already fetched is returned at once when no group work is due
+    /// (a rebalance, a lost or expired membership, a subscription refresh, an
+    /// auto-commit): no fetch, no group maintenance and no `poll` span, and
+    /// the call counts as a poll for `max_poll_interval`. Otherwise `recv`
+    /// runs the full poll path, as [`poll`](Self::poll) does. The position
+    /// moves past the returned record only.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. As for [`poll`](Self::poll): a dropped call
     /// loses no record and moves no position; the next call returns the record
     /// it would have.
     pub async fn recv(&self) -> Result<Option<ConsumerRecord>> {
-        self.recv_with(|max| std::future::ready(self.deliver(max)))
-            .await
+        let deliver = |max| std::future::ready(self.deliver(max));
+        if self.key_deserializer.is_some() || self.value_deserializer.is_some() {
+            return self.recv_with(deliver).await;
+        }
+        if let Some(record) = self.take_buffered() {
+            self.observe_delivery(std::slice::from_ref(&record), None)?;
+            return Ok(Some(record));
+        }
+        // Boxed here and in `recv_with`: the full path's state is large, and
+        // most calls return a buffered record without it.
+        Box::pin(self.recv_polled(deliver)).await
     }
 
+    /// `recv` through `deliver`: a buffered record when no group work is due,
+    /// else the full poll path.
     async fn recv_with<T, F: Future<Output = Result<Vec<T>>>>(
+        &self,
+        deliver: impl Fn(usize) -> F,
+    ) -> Result<Option<T>> {
+        if self.buffered_ready() {
+            match deliver(1).await {
+                Ok(mut records) => {
+                    if let Some(record) = records.pop() {
+                        return Ok(Some(record));
+                    }
+                }
+                Err(_) if self.is_closed() => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Box::pin(self.recv_polled(deliver)).await
+    }
+
+    /// `recv` through the full poll path, in one `poll` span.
+    async fn recv_polled<T, F: Future<Output = Result<Vec<T>>>>(
         &self,
         deliver: impl Fn(usize) -> F,
     ) -> Result<Option<T>> {
@@ -1492,15 +1595,8 @@ impl Consumer {
 
     /// Refresh the buffered, assigned, paused and lag gauges.
     fn update_gauges(&self) {
-        let (buffered, assigned, paused, (lag, lag_max)) = {
-            let state = self.state.lock();
-            (
-                state.buffered_count(),
-                state.assigned_count(),
-                state.paused().len(),
-                state.aggregate_lag(self.config.isolation_level),
-            )
-        };
+        let (buffered, assigned, paused, (lag, lag_max)) =
+            self.state.lock().gauge_values(self.config.isolation_level);
         self.metrics.buffered_records.set(buffered as u64);
         self.metrics.assigned_partitions.set(assigned as u64);
         self.metrics.paused_partitions.set(paused as u64);

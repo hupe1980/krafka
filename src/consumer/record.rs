@@ -28,8 +28,9 @@ pub struct ConsumerRecord<K = Bytes, V = Bytes> {
     /// Record value.
     pub value: Option<V>,
     /// Headers in wire order, duplicates and null values kept — the same type
-    /// a produced [`Record`](crate::Record) carries. A key that is not valid
-    /// UTF-8 is decoded lossily (U+FFFD), as Java's `Header.key()` does.
+    /// a produced [`Record`](crate::Record) carries. Keys and values are views
+    /// into the fetched buffer. A key that is not valid UTF-8 is decoded
+    /// lossily (U+FFFD), as Java's `Header.key()` does.
     pub headers: Headers,
     /// Leader epoch.
     pub leader_epoch: Option<i32>,
@@ -139,48 +140,6 @@ impl<K, V> ConsumerRecord<K, V> {
     pub fn is_tombstone(&self) -> bool {
         self.key.is_some() && self.value.is_none()
     }
-
-    /// The first header named `key`: `Some(Some(value))`, `Some(None)` for a
-    /// null value, `None` when there is no such header.
-    #[inline]
-    pub fn header(&self, key: &str) -> Option<Option<&Bytes>> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_ref())
-    }
-
-    /// The first header named `key` as a string; `None` when it is missing,
-    /// null or not UTF-8.
-    #[inline]
-    pub fn header_str(&self, key: &str) -> Option<&str> {
-        self.header(key)
-            .flatten()
-            .and_then(|v| std::str::from_utf8(v).ok())
-    }
-
-    /// Every value of the headers named `key`, nulls included, in order.
-    #[inline]
-    pub fn headers_by_key(&self, key: &str) -> Vec<Option<&Bytes>> {
-        self.headers
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_ref())
-            .collect()
-    }
-}
-
-/// Decode a wire header key: lossily when it is not UTF-8.
-pub(crate) fn header_key(key: &[u8]) -> String {
-    String::from_utf8_lossy(key).into_owned()
-}
-
-/// Convert decoded wire headers to [`Headers`].
-pub(crate) fn headers_from_wire(headers: Vec<crate::protocol::RecordHeader>) -> Headers {
-    headers
-        .into_iter()
-        .map(|h| (header_key(&h.key), h.value))
-        .collect()
 }
 
 /// Represents a topic-partition pair.
@@ -269,134 +228,5 @@ mod tests {
         // No key + value → not a tombstone
         let no_key = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("val")));
         assert!(!no_key.is_tombstone());
-    }
-
-    #[test]
-    fn test_consumer_record_duplicate_headers_preserved() {
-        let mut record = ConsumerRecord::new("test-topic", 0, 0, None, Some(Bytes::from("value")));
-
-        record
-            .headers
-            .push(("trace-id".to_string(), Some(Bytes::from("abc"))));
-        record
-            .headers
-            .push(("trace-id".to_string(), Some(Bytes::from("def"))));
-        record
-            .headers
-            .push(("other".to_string(), Some(Bytes::from("xyz"))));
-
-        // Both duplicates should be preserved
-        assert_eq!(
-            record.headers.len(),
-            3,
-            "all headers including duplicates should be preserved"
-        );
-
-        // header() returns the first match
-        assert_eq!(
-            record.header("trace-id"),
-            Some(Some(&Bytes::from("abc"))),
-            "header() should return the first matching header value"
-        );
-    }
-
-    #[test]
-    fn test_consumer_record_headers_by_key() {
-        let mut record = ConsumerRecord::new("test-topic", 0, 0, None, Some(Bytes::from("value")));
-
-        record
-            .headers
-            .push(("trace-id".to_string(), Some(Bytes::from("first"))));
-        record
-            .headers
-            .push(("trace-id".to_string(), Some(Bytes::from("second"))));
-        record
-            .headers
-            .push(("trace-id".to_string(), Some(Bytes::from("third"))));
-        record
-            .headers
-            .push(("other-key".to_string(), Some(Bytes::from("other"))));
-
-        let trace_values = record.headers_by_key("trace-id");
-        assert_eq!(
-            trace_values.len(),
-            3,
-            "headers_by_key should return all values for a duplicate key"
-        );
-        assert_eq!(trace_values[0], Some(&Bytes::from("first")));
-        assert_eq!(trace_values[1], Some(&Bytes::from("second")));
-        assert_eq!(trace_values[2], Some(&Bytes::from("third")));
-
-        let other_values = record.headers_by_key("other-key");
-        assert_eq!(other_values.len(), 1);
-
-        let missing_values = record.headers_by_key("nonexistent");
-        assert!(
-            missing_values.is_empty(),
-            "headers_by_key for missing key should return empty vec"
-        );
-    }
-
-    // ── null header values ──
-
-    #[test]
-    fn test_consumer_record_header_with_null_value() {
-        let mut record = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("v")));
-        record.headers.push(("x-null".to_string(), None));
-        record
-            .headers
-            .push(("x-present".to_string(), Some(Bytes::from("data"))));
-
-        // header() returns Some(None) for a null-valued header
-        assert_eq!(record.header("x-null"), Some(None));
-        // header() returns Some(Some(&bytes)) for a present-valued header
-        assert_eq!(record.header("x-present"), Some(Some(&Bytes::from("data"))));
-        // header() returns None for a missing key
-        assert_eq!(record.header("missing"), None);
-    }
-
-    #[test]
-    fn test_consumer_record_header_str_returns_none_for_null() {
-        let mut record = ConsumerRecord::new("t", 0, 0, None, None);
-        record.headers.push(("h".to_string(), None));
-        record
-            .headers
-            .push(("h2".to_string(), Some(Bytes::from("text"))));
-
-        // null header → None
-        assert_eq!(record.header_str("h"), None);
-        // present header with valid UTF-8 → Some(str)
-        assert_eq!(record.header_str("h2"), Some("text"));
-    }
-
-    #[test]
-    fn test_consumer_record_headers_by_key_with_nulls() {
-        let mut record = ConsumerRecord::new("t", 0, 0, None, None);
-        record
-            .headers
-            .push(("k".to_string(), Some(Bytes::from("a"))));
-        record.headers.push(("k".to_string(), None));
-        record
-            .headers
-            .push(("k".to_string(), Some(Bytes::from("b"))));
-
-        let vals = record.headers_by_key("k");
-        assert_eq!(vals.len(), 3);
-        assert_eq!(vals[0], Some(&Bytes::from("a")));
-        assert_eq!(vals[1], None);
-        assert_eq!(vals[2], Some(&Bytes::from("b")));
-    }
-
-    /// Header keys are `String`s; a key that is not UTF-8 is decoded lossily
-    /// and the record is still delivered. Negative control: a strict
-    /// `String::from_utf8(..).unwrap()` in `header_key` panics here.
-    #[test]
-    fn a_non_utf8_header_key_is_decoded_lossily() {
-        let headers = headers_from_wire(vec![crate::protocol::RecordHeader::new(
-            Bytes::from_static(b"tr\xffce"),
-            Bytes::from_static(b"v"),
-        )]);
-        assert_eq!(headers[0].0, "tr\u{fffd}ce");
-        assert_eq!(headers[0].1.as_deref(), Some(&b"v"[..]));
     }
 }

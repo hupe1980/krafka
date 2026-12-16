@@ -397,6 +397,7 @@ mutants-diff base="origin/main": test-reachability
 docs-test:
     python3 xtask/docs_test.py
     cargo run --locked --example fake_broker --features test-broker
+    cargo run --locked --example headers --features test-broker
     cargo run --locked --example recovery --features test-broker
     cargo run --locked --example producer_page --features test-broker
     cargo run --locked --example concurrent --features test-broker

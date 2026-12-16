@@ -1,0 +1,12 @@
+--- a/src/consumer/state.rs
++++ b/src/consumer/state.rs
+@@ -907,7 +907,8 @@
+             .nth(start)?;
+         let mut record = r.buffered.as_mut()?.records.pop_front()?;
+         record.window = r.version;
+-        r.advance(&record);
++        let last = r.buffered.as_ref().and_then(|f| f.records.back().cloned());
++        r.advance(last.as_ref().unwrap_or(&record));
+         r.settle_buffer();
+         Some(record)
+     }
