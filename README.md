@@ -97,10 +97,10 @@ framing, async decoding after polling and replay through the typed hook.
 | | |
 |---|---|
 | **Clients** | `Producer` (`send` waits, `enqueue` pipelines) and `TypedProducer<K, V>` · `TransactionalProducer` with KIP-447 offset commits and two-phase `prepare`/`complete` · `Consumer` and `TypedConsumer` (sync or async decoding), classic and KIP-848 groups · `ShareConsumer` (KIP-932 share groups) · `AdminClient` |
-| **Security** | rustls TLS and mTLS from files or in-memory PEM, with certificate reload (KIP-1288) · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER · built-in OIDC provider (`client_credentials`, RFC 7523 client assertions, jwt-bearer grant) that rides out identity-provider outages · AWS MSK IAM · every mechanism composes with TLS through `with_tls` |
+| **Security** | rustls TLS and mTLS from files or in-memory PEM, with certificate reload (KIP-1288) · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER · built-in OIDC provider (`client_credentials`, RFC 7523 client assertions) · AWS MSK IAM · every mechanism composes with TLS through `with_tls` |
 | **Observability** | `metrics()` on every client and on `Kafka` returns one `Metrics` snapshot; `prometheus_text()` renders it · spans through `tracing` on OpenTelemetry messaging conventions · KIP-714 client telemetry to brokers that subscribe · producer and consumer interceptors |
 | **Transport** | Set once on the `Kafka` builder: TCP keepalive, response ceiling, in-flight cap, idle eviction, connection cap · a separate coordination connection per group member · KIP-227 incremental fetch sessions · SOCKS5 |
-| **Testing** | `krafka::testing::FakeBroker`: real clients over a real or in-memory socket, declarative faults scoped by API, topic, partition, group or node with hit counts, nodes added and removed at runtime, Kafka 3.9 and 4.0 version presets, the full transaction protocol, both group protocols and share groups *(`test-broker`; unstable, outside semver)* |
+| **Testing** | `krafka::testing::FakeBroker`: real clients over a real or in-memory socket, fault injection per request, the full transaction protocol, both group protocols and share groups *(`test-broker`; unstable, outside semver)* |
 
 > **Broker versions:** Apache Kafka **3.9+**. KIP-848 groups need 4.0, share
 > groups 4.2. The [broker matrix](https://hupe1980.github.io/krafka/docs/protocol/#tested-broker-operations)
@@ -255,9 +255,7 @@ let kafka = Kafka::builder("broker:9093")
 
 - **Amazon MSK IAM** — Enable `aws-msk` and use `AuthConfig::aws_msk_iam_auto()`
   for SDK region discovery and [credential renewal](https://hupe1980.github.io/krafka/docs/authentication/#from-the-aws-sdk-default-chain).
-- **OAuth and OIDC** — Enable `oauth-oidc` for client credentials or the
-  [jwt-bearer grant](https://hupe1980.github.io/krafka/docs/authentication/#jwt-bearer-grant-kip-1139),
-  which exchanges a workload's service-account token without a client secret. Use
+- **OAuth and OIDC** — Enable `oauth-oidc` for client credentials. Use
   [a shared token cache](https://hupe1980.github.io/krafka/docs/authentication/#sharing-a-bearer-token)
   when Kafka and an HTTP service accept the same token.
 
@@ -333,7 +331,7 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 61 implemented · 7 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071, KIP-1242). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 63 implemented · 6 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -351,7 +349,6 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
-- **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
 - `SaslAuthenticate` is implemented below Kafka's ceiling — pinned at v1: v2 only adds flexible encoding, and the pre-auth reader is deliberately version-pinned so an unauthenticated peer cannot steer it
@@ -379,7 +376,7 @@ Broker examples use `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`).
 | [`authentication`](examples/authentication.rs) | TLS and SASL from environment variables (`AuthConfig::from_env`) | `cargo run --example authentication` |
 | [`recovery`](examples/recovery.rs) | retry a decode, skip malformed input, reconcile a timeout and abort a transaction | `cargo run --example recovery --features test-broker` |
 | [`fake_broker`](examples/fake_broker.rs) | test your own code against `FakeBroker` under injected faults | `cargo run --example fake_broker --features test-broker` |
-| [`oauth_oidc`](examples/oauth_oidc.rs) | the OIDC token provider with a client secret, an assertion file or the jwt-bearer grant | `cargo run --example oauth_oidc --features oauth-oidc` |
+| [`oauth_oidc`](examples/oauth_oidc.rs) | the OIDC token provider with a client secret or an assertion file | `cargo run --example oauth_oidc --features oauth-oidc` |
 | [`msk_iam`](examples/msk_iam.rs) | MSK IAM with the AWS SDK chain including EKS Pod Identity | `cargo run --example msk_iam --features aws-msk` |
 
 ## 📚 Documentation

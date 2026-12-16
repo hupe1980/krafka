@@ -60,6 +60,7 @@ table.
 | `connect_timeout` | Duration | `10s` | Budget for one connection attempt to one broker: TCP, then the TLS and SASL handshakes. The floor on `request_timeout` |
 | `metadata_max_age` | Duration | `5m` | Max age before a metadata refresh (`metadata.max.age.ms`) |
 | `metadata_topic_cache_ttl` | `Option<Duration>` | `Some(5m)` | How long a topic entry may sit **idle** before a partial refresh evicts it (`metadata.max.idle.ms`). Any use resets the timer. `None` disables eviction |
+| `bootstrap_resolve_timeout` | Duration | `0` | How long `connect` retries while no bootstrap name resolves, then fails naming the seeds (`bootstrap.resolve.timeout.ms`, KIP-909). `0` fails at once. Not used with `proxy` |
 | `allow_auto_create_topics` | bool | `false` | Let the broker create a topic a client asks about but the cluster does not have (`allow.auto.create.topics`). The broker must also have `auto.create.topics.enable=true` |
 | `metadata_recovery_strategy` | MetadataRecoveryStrategy | `Rebootstrap` | What to do when every known broker is unreachable (`metadata.recovery.strategy`, KIP-899) |
 | `metadata_recovery_rebootstrap_trigger` | Duration | `5m` | How long metadata refreshes may fail before a rebootstrap (`metadata.recovery.rebootstrap.trigger.ms`, KIP-1102) |

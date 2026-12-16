@@ -62,6 +62,7 @@ EXEMPT = {
     ("ConnectionConfig", "msk_iam_clock_offset_secs"): "learned from broker clock skew at handshake time",
     ("KafkaBuilder", "connector"): "test seam (test-broker): installed by testing::FakeBroker::kafka(), not a setting",
     ("ConnectionConfig", "connector"): "test seam (test-broker): copied from KafkaBuilder, not a setting",
+    ("ConnectionConfig", "resolver"): "test seam (test-broker): replaces DNS in crate tests, not a setting",
     ("ConnectionConfig", "connection_metrics"): "each pool owns its recorder; read through the clients' metrics()",
 }
 

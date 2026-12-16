@@ -26,6 +26,14 @@ pub(crate) type Connector =
     std::sync::Arc<dyn Fn(&str) -> io::Result<tokio::io::DuplexStream> + Send + Sync>;
 
 /// The byte stream to one broker.
+/// Replaces DNS resolution for every dial and for the bootstrap wait.
+#[cfg(feature = "test-broker")]
+pub(crate) type Resolver = std::sync::Arc<
+    dyn Fn(&str) -> futures::future::BoxFuture<'static, io::Result<Vec<std::net::SocketAddr>>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) enum BrokerStream {
     /// A TCP socket, direct or tunnelled through a proxy.
     Tcp(TcpStream),

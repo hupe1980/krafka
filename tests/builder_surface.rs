@@ -32,6 +32,7 @@ fn every_connection_setting_is_on_the_kafka_builder() {
     let _ = |d: Duration| make().metadata_recovery_rebootstrap_trigger(d);
     let _ = |d: Option<Duration>| make().metadata_topic_cache_ttl(d);
     let _ = |b: bool| make().allow_auto_create_topics(b);
+    let _ = |d: Duration| make().bootstrap_resolve_timeout(d);
     let _ = |p: krafka::ProxyConfig| make().proxy(p);
     let _ = |b: bool| make().tcp_nodelay(b);
     let _ = |d: Option<Duration>| make().tcp_keepalive(d);
