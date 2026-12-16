@@ -11,15 +11,30 @@
 //! values inside [`Consumer::typed`](crate::consumer::Consumer::typed). Attach it with
 //! `key_deserializer` / `value_deserializer` on the consumer builder.
 //!
-//! # What krafka deliberately does not ship
+//! # Codecs
 //!
-//! There is no schema-registry client here, and no Avro, Protobuf or JSON
-//! codec. Every comparable client draws the line in the same place — Java's
-//! `kafka-clients` has no registry support (`kafka-avro-serializer` is a
-//! separate artifact), librdkafka has none (`libschemaregistry` is a separate
-//! library), and franz-go keeps `pkg/sr` out of `kgo`. Pair krafka with a
-//! registry crate such as [`schemreg`](https://crates.io/crates/schemreg)
-//! through a small adapter — see the
+//! [`Raw`], [`Utf8`] and [`Json`] each work in both directions: as the
+//! serializer of a [`TypedProducer`](crate::producer::TypedProducer) and as
+//! the decoder of [`Consumer::typed`](crate::consumer::Consumer::typed).
+//!
+//! ```rust,no_run
+//! use krafka::serdes::{Json, Raw};
+//!
+//! #[derive(serde::Deserialize)]
+//! struct Order { id: u64 }
+//!
+//! # async fn example(consumer: krafka::consumer::Consumer) -> krafka::Result<()> {
+//! let orders = consumer.typed(Raw, Json::<Order>::new());
+//! while let Some(record) = orders.recv().await? {
+//!     if let Some(order) = record.value { println!("order {}", order.id); }
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! There is no schema-registry client and no Avro or Protobuf codec. Pair
+//! krafka with a registry crate such as
+//! [`schemreg`](https://crates.io/crates/schemreg) through a small adapter —
+//! see the
 //! [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/#use-a-schema-registry).
 //!
 //! # Errors
@@ -28,6 +43,7 @@
 //! queued. A deserializer error makes `poll` return it rather than deliver a
 //! record it could not decode. Neither is invoked for an absent key or value.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -39,7 +55,8 @@ use crate::error::{KrafkaError, Result};
 ///
 /// Implement with `async fn deserialize` for header-aware or asynchronous work.
 /// For synchronous conversions, pass a closure taking [`Bytes`] and returning
-/// [`Result<T>`](crate::Result) directly. Pass `Ok` to keep bytes unchanged.
+/// [`Result<T>`](crate::Result) directly. [`Raw`] keeps bytes unchanged,
+/// [`Utf8`] decodes text and [`Json`] decodes JSON.
 ///
 /// Calls run sequentially, key before value. A cancelled or failed delivery
 /// can repeat a call. Bound external lookups and make them safe to repeat.
@@ -78,8 +95,8 @@ where
 /// `headers` are the record's headers; a serializer may add to them (a
 /// header-based schema id, a content type).
 ///
-/// krafka ships [`BytesSerializer`] (pass-through for `Bytes`, `Vec<u8>` and
-/// `[u8]`) and [`StringSerializer`] (UTF-8 for `String` and `str`).
+/// krafka ships [`Raw`] (pass-through for `Bytes`, `Vec<u8>` and `[u8]`),
+/// [`Utf8`] (`String` and `str`) and [`Json`] (any `serde::Serialize`).
 ///
 /// # Example
 ///
@@ -108,41 +125,115 @@ pub trait Serializer<T: ?Sized>: Send + Sync {
     fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> Result<Bytes>;
 }
 
-/// Passes byte values through unchanged: `Bytes`, `Vec<u8>` and `[u8]`.
+/// Bytes unchanged, in both directions.
+///
+/// Serializes `Bytes`, `Vec<u8>` and `[u8]`. As a decoder it returns the
+/// payload as [`Bytes`] without copying.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct BytesSerializer;
+pub struct Raw;
 
-impl Serializer<Bytes> for BytesSerializer {
+impl Serializer<Bytes> for Raw {
     fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &Bytes) -> Result<Bytes> {
         Ok(value.clone())
     }
 }
 
-impl Serializer<Vec<u8>> for BytesSerializer {
+impl Serializer<Vec<u8>> for Raw {
     fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &Vec<u8>) -> Result<Bytes> {
         Ok(Bytes::copy_from_slice(value))
     }
 }
 
-impl Serializer<[u8]> for BytesSerializer {
+impl Serializer<[u8]> for Raw {
     fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &[u8]) -> Result<Bytes> {
         Ok(Bytes::copy_from_slice(value))
     }
 }
 
-/// Encodes strings as UTF-8: `String` and `str`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StringSerializer;
+impl TypedDeserializer for Raw {
+    type Output = Bytes;
 
-impl Serializer<String> for StringSerializer {
+    async fn deserialize(&self, _: &str, _: &Headers, payload: Bytes, _: bool) -> Result<Bytes> {
+        Ok(payload)
+    }
+}
+
+/// UTF-8 text, in both directions.
+///
+/// Serializes `String` and `str`. As a decoder it returns a `String` and
+/// fails on invalid UTF-8.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Utf8;
+
+impl Serializer<String> for Utf8 {
     fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &String) -> Result<Bytes> {
         Ok(Bytes::copy_from_slice(value.as_bytes()))
     }
 }
 
-impl Serializer<str> for StringSerializer {
+impl Serializer<str> for Utf8 {
     fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &str) -> Result<Bytes> {
         Ok(Bytes::copy_from_slice(value.as_bytes()))
+    }
+}
+
+impl TypedDeserializer for Utf8 {
+    type Output = String;
+
+    async fn deserialize(&self, _: &str, _: &Headers, payload: Bytes, _: bool) -> Result<String> {
+        String::from_utf8(payload.into())
+            .map_err(|e| KrafkaError::serialization(format!("invalid UTF-8: {e}")))
+    }
+}
+
+/// JSON through `serde_json`, in both directions.
+///
+/// Serializes any `T: serde::Serialize`; decodes any
+/// `T: serde::de::DeserializeOwned`. A decode error fails the record, which
+/// stays buffered and is retried by the next receive.
+pub struct Json<T>(PhantomData<fn() -> T>);
+
+impl<T> Json<T> {
+    /// The JSON codec for `T`.
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Default for Json<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for Json<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Json<T> {}
+
+impl<T> std::fmt::Debug for Json<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Json<{}>", std::any::type_name::<T>())
+    }
+}
+
+impl<T: serde::Serialize> Serializer<T> for Json<T> {
+    fn serialize(&self, _topic: &str, _headers: &mut Headers, value: &T) -> Result<Bytes> {
+        serde_json::to_vec(value)
+            .map(Bytes::from)
+            .map_err(|e| KrafkaError::serialization(format!("JSON: {e}")))
+    }
+}
+
+impl<T: serde::de::DeserializeOwned + Send> TypedDeserializer for Json<T> {
+    type Output = T;
+
+    async fn deserialize(&self, _: &str, _: &Headers, payload: Bytes, _: bool) -> Result<T> {
+        serde_json::from_slice(&payload)
+            .map_err(|e| KrafkaError::serialization(format!("JSON: {e}")))
     }
 }
 
@@ -268,36 +359,24 @@ mod tests {
     }
 
     #[test]
-    fn byte_and_string_serializers_pass_values_through() {
+    fn raw_and_utf8_serialize_values_unchanged() {
         let mut headers = Vec::new();
         let bytes = Bytes::from_static(b"raw");
+        assert_eq!(Raw.serialize("t", &mut headers, &bytes).unwrap(), bytes);
         assert_eq!(
-            BytesSerializer
-                .serialize("t", &mut headers, &bytes)
-                .unwrap(),
+            Raw.serialize("t", &mut headers, &b"raw".to_vec()).unwrap(),
             bytes
         );
         assert_eq!(
-            BytesSerializer
-                .serialize("t", &mut headers, &b"raw".to_vec())
-                .unwrap(),
+            Raw.serialize("t", &mut headers, &b"raw"[..]).unwrap(),
             bytes
         );
         assert_eq!(
-            BytesSerializer
-                .serialize("t", &mut headers, &b"raw"[..])
-                .unwrap(),
-            bytes
-        );
-        assert_eq!(
-            StringSerializer
-                .serialize("t", &mut headers, "héllo")
-                .unwrap(),
+            Utf8.serialize("t", &mut headers, "héllo").unwrap(),
             Bytes::from("héllo")
         );
         assert_eq!(
-            StringSerializer
-                .serialize("t", &mut headers, &"héllo".to_string())
+            Utf8.serialize("t", &mut headers, &"héllo".to_string())
                 .unwrap(),
             Bytes::from("héllo")
         );
@@ -305,6 +384,57 @@ mod tests {
             headers.is_empty(),
             "pass-through serializers add no headers"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_decodes_like_ok_and_utf8_rejects_invalid_text() {
+        let headers = Headers::new();
+        let payload = Bytes::from_static(b"\xffbytes");
+        let raw = Raw
+            .deserialize("t", &headers, payload.clone(), false)
+            .await
+            .unwrap();
+        let ok = Ok::<Bytes, KrafkaError>
+            .deserialize("t", &headers, payload.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(raw, ok);
+        assert_eq!(raw.as_ptr(), payload.as_ptr(), "Raw does not copy");
+        assert!(
+            Utf8.deserialize("t", &headers, payload, false)
+                .await
+                .is_err()
+        );
+        let text = Utf8
+            .deserialize("t", &headers, Bytes::from_static(b"ok"), false)
+            .await
+            .unwrap();
+        assert_eq!(text, "ok");
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Order {
+        id: u64,
+    }
+
+    #[tokio::test]
+    async fn json_round_trips_and_reports_bad_input() {
+        let codec = Json::<Order>::new();
+        let mut headers = Vec::new();
+        let bytes = codec
+            .serialize("t", &mut headers, &Order { id: 7 })
+            .unwrap();
+        assert_eq!(&bytes[..], br#"{"id":7}"#);
+        let order = codec
+            .deserialize("t", &headers, bytes, false)
+            .await
+            .unwrap();
+        assert_eq!(order, Order { id: 7 });
+        let err = codec
+            .deserialize("t", &headers, Bytes::from_static(b"{"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KrafkaError::Serialization { .. }), "{err:?}");
     }
 
     #[test]

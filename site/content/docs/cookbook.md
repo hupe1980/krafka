@@ -14,6 +14,7 @@ See [Getting Started](@/docs/getting-started.md) for setup.
 
 - [Exactly-once consume-transform-produce](#exactly-once-consume-transform-produce)
 - [At-least-once with manual commits](#at-least-once-with-manual-commits)
+- [Process partitions concurrently and commit what finished](#process-partitions-concurrently-and-commit-what-finished)
 - [Backpressure: stop reading when the sink stalls](#backpressure-stop-reading-when-the-sink-stalls)
 - [Replay from a point in time](#replay-from-a-point-in-time)
 - [Build an in-memory table from a compacted topic](#build-an-in-memory-table-from-a-compacted-topic)
@@ -164,6 +165,120 @@ re-delivers, which is the "at least" in at-least-once.
 
 To checkpoint application state alongside the offset, use
 [`commit_offsets`](@/docs/consumer.md#commit-with-metadata).
+
+---
+
+## Process partitions concurrently and commit what finished
+
+Process each partition in order and the partitions in parallel, and commit
+only records whose processing has finished. An
+[`OffsetTracker`](@/docs/consumer.md#concurrent-processing) does the
+bookkeeping: `track` a record when it arrives, call `done()` when its work
+ends, and `commit()` sends, per partition, the offset after the last record of
+the finished prefix.
+
+```rust
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use krafka::consumer::{Consumer, ConsumerRecord, InFlight, OffsetTracker};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+/// Records a partition's worker may queue before reading pauses.
+const QUEUE: usize = 64;
+
+/// Process each partition in order and partitions in parallel. Commit, every
+/// `commit_every`, only what finished. On `shutdown`, stop reading, let the
+/// workers finish what they hold and commit it.
+pub async fn run<H, F>(
+    consumer: Arc<Consumer>,
+    commit_every: Duration,
+    shutdown: impl Future<Output = ()>,
+    handle: H,
+) -> krafka::Result<()>
+where
+    H: Fn(ConsumerRecord) -> F + Clone + Send + 'static,
+    F: Future<Output = ()> + Send,
+{
+    let tracker = OffsetTracker::new(&consumer)?;
+    let mut records = consumer.clone().into_stream();
+    let mut workers: HashMap<_, mpsc::Sender<(ConsumerRecord, InFlight)>> = HashMap::new();
+    let mut tasks = JoinSet::new();
+    let mut commit = tokio::time::interval(commit_every);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            _ = commit.tick() => tracker.commit().await?,
+            record = records.next() => {
+                let Some(record) = record else { break };
+                let record = record?;
+                let in_flight = tracker.track(&record);
+                let worker = workers
+                    .entry((record.topic.clone(), record.partition))
+                    .or_insert_with(|| {
+                        let (queue, mut work) = mpsc::channel::<(ConsumerRecord, InFlight)>(QUEUE);
+                        let handle = handle.clone();
+                        tasks.spawn(async move {
+                            while let Some((record, in_flight)) = work.recv().await {
+                                handle(record).await;
+                                in_flight.done();
+                            }
+                        });
+                        queue
+                    });
+                // Waits while this partition's worker is QUEUE records behind.
+                let _ = worker.send((record, in_flight)).await;
+            }
+        }
+    }
+    drop(workers);
+    while let Some(ended) = tasks.join_next().await {
+        if let Err(panic) = ended {
+            std::panic::resume_unwind(panic.into_panic());
+        }
+    }
+    tracker.commit().await
+}
+```
+
+Call it with the consumer and a handler:
+
+```rust,ignore
+let consumer = Arc::new(
+    kafka.consumer("orders-service").enable_auto_commit(false).build().await?,
+);
+consumer.subscribe(["orders"]).await?;
+run(consumer.clone(), Duration::from_secs(5), shutdown_signal(), |record| async move {
+    store(record).await;
+})
+.await?;
+consumer.close().await?;
+```
+
+- A record that is still being processed holds its partition's commit back.
+  Records after it can finish, but they are committed only once it is done.
+- When a partition is revoked or lost, its records' `done()` returns `false`
+  and nothing more is committed for it. The next owner starts at the last
+  commit, so records in flight are processed again (at-least-once).
+- Reading waits while a partition's worker is 64 records behind. Keep 64 times
+  the slowest record well under `max_poll_interval`.
+- When order does not matter, spawn one task per record instead of one worker
+  per partition. The tracker commits the same way.
+- A handler that panics stops the pipeline. Its record is never marked done,
+  so the restarted service processes it again.
+
+The [runnable example](https://github.com/hupe1980/krafka/tree/main/examples/concurrent)
+holds one record back, revokes the partition while it is in flight, and checks
+that the commit stops before it and that the redelivered copy is committed:
+
+```sh
+cargo run --example concurrent --features test-broker
+```
 
 ---
 
@@ -392,7 +507,7 @@ schema string `SCHEMA`, prepare the subject before the first send.
 
 ```rust
 use krafka::producer::TypedProducer;
-use krafka::serdes::StringSerializer;
+use krafka::serdes::Utf8;
 
 let encoder = AvroSchemaEncoder::builder()
     .registry(registry.clone())
@@ -401,11 +516,11 @@ let encoder = AvroSchemaEncoder::builder()
 encoder.prepare("orders", EncodeTarget::Value).await?;
 let producer = TypedProducer::new(
     kafka.producer().build().await?,
-    StringSerializer,
+    Utf8,
     AvroValue { encoder, header: true },
 );
 let order = Order { quantity: 3 };
-let _ = producer.send("orders", Some("id"), Some(&order)).await?;
+let _ = producer.record("orders").key("id").value(&order).send().await?;
 producer.close().await?;
 ```
 
@@ -449,7 +564,7 @@ impl<C: SchemaRegistryClient> TypedDeserializer for Orders<C> {
 }
 ```
 
-Use `consumer.typed(Ok, Orders(AvroSchemaDecoder::new(registry)))` after
+Use `consumer.typed(Raw, Orders(AvroSchemaDecoder::new(registry)))` after
 subscribing. The resulting [typed consumer](@/docs/consumer.md#typed-keys-and-values)
 keeps byte keys. `WireRecord::from_headers` selects the last matching
 non-null header from this iterator. Without one the decoder reads the

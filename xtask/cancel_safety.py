@@ -55,6 +55,7 @@ IN_SCOPE: dict[str, list[tuple[str, str | None]]] = {
     ],
     "src/consumer/typed.rs": [("TypedConsumer", "poll"), ("TypedConsumer", "recv")],
     "src/consumer/stream.rs": [("ConsumerStream", None)],
+    "src/consumer/tracker.rs": [("OffsetTracker", "commit")],
     "src/share_consumer/mod.rs": [
         ("ShareConsumer", "recv"),
         ("ShareConsumer", "poll"),

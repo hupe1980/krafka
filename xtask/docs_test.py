@@ -183,6 +183,11 @@ def main() -> int:
     if any(example[start:end].strip() not in cookbook for start, end in zip(boundaries, boundaries[1:])):
         print("The cookbook Avro adapter differs from examples/schemreg/src/main.rs")
         return 1
+    # The concurrent-processing recipe runs as examples/concurrent; publish it verbatim.
+    pipeline = (ROOT / "examples/concurrent/pipeline.rs").read_text().strip()
+    if pipeline not in cookbook:
+        print("The cookbook concurrent recipe differs from examples/concurrent/pipeline.rs")
+        return 1
 
     snippets = collect()
     total = total_rust_blocks()

@@ -18,6 +18,8 @@
 - [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, SASL, OAUTHBEARER and AWS MSK IAM
 - [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Azure Event Hubs, Google Managed Kafka, Amazon MSK and Confluent Cloud
 - [Errors](https://hupe1980.github.io/krafka/docs/errors/): error types and what to retry
+- [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/): symptoms, causes and fixes
+- [Production checklist](https://hupe1980.github.io/krafka/docs/production/): what to decide before going live
 - [Testing](https://hupe1980.github.io/krafka/docs/testing/): the in-process fake broker
 - [Protocol support](https://hupe1980.github.io/krafka/docs/protocol/): APIs, versions and KIPs
 - [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): configuration and API mapping

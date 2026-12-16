@@ -57,7 +57,7 @@ pages = ["authentication", "cloud", "interceptors"]
 
 [[extra.nav]]
 title = "Operations"
-pages = ["metrics", "performance", "testing", "errors"]
+pages = ["production", "metrics", "performance", "testing", "troubleshooting", "errors"]
 
 [[extra.nav]]
 title = "Reference"

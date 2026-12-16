@@ -45,10 +45,13 @@
 //! # }
 //! ```
 //!
-//! [`Fault`] narrows a fault to a topic, partition, group, node or predicate
-//! and its [`FaultHandle`] counts the hits. [`FakeBroker::add_node`],
-//! [`FakeBroker::remove_node`] and [`FakeBroker::shuffle_leaders`] change the
-//! cluster under a running client, and [`FakeBroker::emulate`] makes it
+//! [`Fault`](crate::testing::Fault) narrows a fault to a topic, partition,
+//! group, node or predicate and its [`FaultHandle`](crate::testing::FaultHandle)
+//! counts the hits. [`FakeBroker::add_node`](crate::testing::FakeBroker::add_node),
+//! [`FakeBroker::remove_node`](crate::testing::FakeBroker::remove_node) and
+//! [`FakeBroker::shuffle_leaders`](crate::testing::FakeBroker::shuffle_leaders)
+//! change the cluster under a running client, and
+//! [`FakeBroker::emulate`](crate::testing::FakeBroker::emulate) makes it
 //! advertise what Kafka 3.9 or 4.0 does.
 //!
 //! # What the defaults cover
@@ -1608,6 +1611,7 @@ impl FakeBroker {
                         headers: crate::consumer::headers_from_wire(record.headers),
                         leader_epoch: Some(batch.partition_leader_epoch),
                         delivery_count: None,
+                        window: 0,
                     });
                 }
             }

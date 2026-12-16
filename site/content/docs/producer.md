@@ -909,21 +909,60 @@ identity check.
 
 `TypedProducer<K, V>` serializes typed keys and values with a
 `Serializer<K>` and a `Serializer<V>` before the record enters the producer.
-A serializer is synchronous and may add headers — where a schema registry
-can put its schema ID. The [Avro recipe](@/docs/cookbook.md#use-a-schema-registry)
-prepares the subject before sending and also supports payload framing. `BytesSerializer` passes byte values through,
-`StringSerializer` encodes strings as UTF-8, and `NoKey` is the key serializer
-of a producer that never sends keys. The key is serialized first, then the
-value; the interceptors see the encoded record. A `None` key or value is not
-serialized, so a `None` value is a tombstone. A serializer error fails the send
-with `KrafkaError::Serialization` before anything is reserved or queued.
-`producer()` reaches the producer underneath for `flush` and `metrics`.
+`record(topic)` starts a record. Set its key, value, headers, partition and
+timestamp, then call `send()` to wait for the acknowledgement or `enqueue()` to
+pipeline, as on `Producer`.
+
+```rust,compile
+use krafka::producer::TypedProducer;
+use krafka::serdes::{Json, Utf8};
+
+#[derive(serde::Serialize)]
+struct Order {
+    id: u64,
+    quantity: u32,
+}
+
+let producer = kafka.producer().build().await?;
+let orders: TypedProducer<str, Order> = TypedProducer::new(producer, Utf8, Json::new());
+orders
+    .record("orders")
+    .key("customer-7")
+    .value(&Order { id: 1001, quantity: 3 })
+    .header("trace-id", "4bf92f35")
+    .send()
+    .await?;
+orders.close().await?;
+```
+
+krafka ships three codecs, each usable as a serializer and as a
+[typed consumer's decoder](@/docs/consumer.md#typed-keys-and-values):
+
+| Codec | Serializes | Decodes to |
+|---|---|---|
+| `Raw` | `Bytes`, `Vec<u8>`, `[u8]` | `Bytes`, unchanged |
+| `Utf8` | `String`, `str` | `String`; invalid UTF-8 is an error |
+| `Json<T>` | any `T: serde::Serialize` | `T: serde::de::DeserializeOwned` |
+
+`NoKey` is the key serializer of a producer that never sends keys.
+
+The key is serialized first, then the value. A serializer may append headers,
+which is where a schema registry puts its schema ID. They come after the
+headers set on the record. The interceptors see the encoded record. An unset key
+or value is not serialized, so a record without a value is a tombstone. A
+serializer error fails the send with `KrafkaError::Serialization` before
+anything is reserved or queued. `producer()` reaches the producer underneath
+for `flush` and `metrics`.
+
+Implement `Serializer` for your own encoding. The
+[Avro recipe](@/docs/cookbook.md#use-a-schema-registry) prepares the subject
+before sending and also supports payload framing.
 
 ```rust,compile
 use bytes::Bytes;
 use krafka::Headers;
-use krafka::producer::{Producer, TypedProducer};
-use krafka::serdes::{Serializer, StringSerializer};
+use krafka::producer::TypedProducer;
+use krafka::serdes::{Serializer, Utf8};
 
 /// Big-endian `u64`, tagged with a content type.
 struct BigEndian;
@@ -940,14 +979,9 @@ impl Serializer<u64> for BigEndian {
     }
 }
 
-let producer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
-    .producer()
-    .build()
-    .await?;
-let counters: TypedProducer<str, u64> = TypedProducer::new(producer, StringSerializer, BigEndian);
-counters.send("counters", Some("page-views"), Some(&42)).await?;
+let producer = kafka.producer().build().await?;
+let counters: TypedProducer<str, u64> = TypedProducer::new(producer, Utf8, BigEndian);
+counters.record("counters").key("page-views").value(&42).send().await?;
 counters.close().await?;
 ```
 

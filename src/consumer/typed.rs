@@ -1,6 +1,11 @@
 //! Typed delivery within the consumer's cancellation boundary.
 
-use super::{Consumer, ConsumerRecord, DeliveryGuard, Duration, KrafkaError, Ordering, Result};
+use std::sync::Arc;
+
+use super::{
+    Consumer, ConsumerRecord, ConsumerStream, DeliveryGuard, Duration, KrafkaError, Ordering,
+    Result,
+};
 use crate::serdes::TypedDeserializer;
 use bytes::Bytes;
 
@@ -81,6 +86,27 @@ impl<K: TypedDeserializer, V: TypedDeserializer> TypedConsumer<K, V> {
     /// This method is cancel safe. See the guarantees described on [`Self::poll`].
     pub async fn recv(&self) -> Result<Option<ConsumerRecord<K::Output, V::Output>>> {
         self.consumer.recv_with(|max| self.deliver(max)).await
+    }
+
+    /// An async [`Stream`](futures_core::Stream) of decoded records, driven
+    /// by [`recv`](Self::recv). It ends when the consumer is closed.
+    pub fn stream(&self) -> ConsumerStream<'_, ConsumerRecord<K::Output, V::Output>> {
+        ConsumerStream::new(move || self.recv())
+    }
+
+    /// Like [`stream`](Self::stream), but holding the `Arc`: the stream is
+    /// `'static` and can move into `tokio::spawn`.
+    pub fn into_stream(
+        self: Arc<Self>,
+    ) -> ConsumerStream<'static, ConsumerRecord<K::Output, V::Output>>
+    where
+        K: 'static,
+        V: 'static,
+    {
+        ConsumerStream::new(move || {
+            let consumer = Arc::clone(&self);
+            async move { consumer.recv().await }
+        })
     }
 
     pub(super) async fn deliver(

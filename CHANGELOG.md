@@ -22,6 +22,14 @@ not a complete record.
 - `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
   return a `FaultHandle`.
 
+- `TypedProducer::send(topic, key, value)` and `enqueue(topic, key, value)`
+  are replaced by a record builder:
+  `typed.record("t").key(k).value(&v).send().await?` (or `.enqueue()`).
+- `serdes::BytesSerializer` is `serdes::Raw` and `serdes::StringSerializer`
+  is `serdes::Utf8`. Both also decode.
+- `ConsumerStream` has a type parameter for the item:
+  `ConsumerStream<'a, T = ConsumerRecord>`.
+
 ### Added
 
 - Exchange a workload JWT for an access token with the jwt-bearer grant
@@ -36,6 +44,17 @@ not a complete record.
 - `FakeBroker::add_node`, `remove_node` and `shuffle_leaders` change the
   cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
   versions recorded from Kafka 3.9.0 or 4.0.0.
+
+- `OffsetTracker` commits, per partition, only up to the first record still
+  being processed. Ownership comes from the consumer: completions from before
+  a revocation, loss or seek are refused, with no listener to install.
+- `Consumer::into_stream` and `TypedConsumer::into_stream` return `'static`
+  streams over an `Arc`. `TypedConsumer::stream` borrows.
+- `TypedProducer::record` sets headers, partition and timestamp on a typed
+  send. Headers set on the record come before serializer headers.
+- `serdes::Json<T>` encodes and decodes JSON with `serde_json`.
+- Guides: Troubleshooting, Production Checklist, a concurrent-processing
+  recipe (`examples/concurrent`) and a Kubernetes shutdown recipe.
 
 ### Fixed
 

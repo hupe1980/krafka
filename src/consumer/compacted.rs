@@ -1439,6 +1439,7 @@ mod tests {
             headers: crate::Headers::new(),
             leader_epoch: None,
             delivery_count: None,
+            window: 0,
         }
     }
 

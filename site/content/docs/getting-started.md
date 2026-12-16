@@ -16,7 +16,11 @@ let kafka = Kafka::builder("localhost:9092").connect().await?;
 let producer = kafka.producer().build().await?;
 producer.send(Record::new("orders", "hello").key("k")).await?;
 
-let consumer = kafka.consumer("my-group").build().await?;
+let consumer = kafka
+    .consumer("my-group")
+    .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
+    .build()
+    .await?;
 consumer.subscribe(["orders"]).await?;
 while let Some(rec) = consumer.recv().await? { println!("{rec:?}"); }
 ```
@@ -24,6 +28,9 @@ while let Some(rec) = consumer.recv().await? { println!("{rec:?}"); }
 One `Kafka` handle holds the connection settings and the connection pool;
 the producer, consumers and admin client are built from it. The rest of this
 page takes the same steps one at a time.
+
+`Earliest` makes a new group read the record sent just before. The default,
+`Latest`, starts after it and would wait for the next one.
 
 ## Installation
 
@@ -68,7 +75,7 @@ more.
 # Start Kafka in KRaft mode (no ZooKeeper required)
 docker run -d --name kafka \
   -p 9092:9092 \
-  apache/kafka-native:3.9.0
+  apache/kafka-native:4.0.0
 ```
 
 Or use a `docker-compose.yml`:
@@ -76,7 +83,7 @@ Or use a `docker-compose.yml`:
 ```yaml
 services:
   kafka:
-    image: apache/kafka-native:3.9.0
+    image: apache/kafka-native:4.0.0
     ports:
       - "9092:9092"
 ```
@@ -138,11 +145,17 @@ async fn main() -> krafka::Result<()> {
 
 ```rust,compile
 use krafka::Kafka;
+use krafka::consumer::AutoOffsetReset;
 
 #[tokio::main]
 async fn main() -> krafka::Result<()> {
     let kafka = Kafka::builder("localhost:9092").connect().await?;
-    let consumer = kafka.consumer("my-group").build().await?;
+    let consumer = kafka
+        .consumer("my-group")
+        .auto_offset_reset(AutoOffsetReset::Earliest) // default: Latest
+        .enable_auto_commit(false) // default: on
+        .build()
+        .await?;
     consumer.subscribe(["my-topic"]).await?;
 
     // `recv` returns `None` once the consumer is closed.
@@ -155,10 +168,20 @@ async fn main() -> krafka::Result<()> {
             record.key_str(),
             record.value_str(),
         );
+        // Commit after the record is processed: a crash before this line
+        // delivers it again.
+        consumer.commit().await?;
     }
     Ok(())
 }
 ```
+
+A new group starts at the end of each partition unless you choose
+`Earliest`, and auto-commit commits what `recv` returned whether or not it was
+processed. Both defaults are spelled out above. See
+[Offset Commit](@/docs/consumer.md#offset-commit) for the trade-offs and
+[Concurrent processing](@/docs/consumer.md#concurrent-processing) to process
+records in parallel.
 
 ## Using the Admin Client
 
@@ -234,4 +257,5 @@ let consumer = kafka
 - [Producer Guide](@/docs/producer.md) - Batching, delivery and transactions
 - [Consumer Guide](@/docs/consumer.md) - Consumer groups and offset management
 - [Configuration Reference](@/docs/configuration.md) - All configuration options
+- [Production Checklist](@/docs/production.md) - What to decide before going live
 - [Architecture Overview](@/docs/architecture.md) - How krafka works internally

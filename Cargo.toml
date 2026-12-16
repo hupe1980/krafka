@@ -125,7 +125,7 @@ rustls-aws-lc-rs = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum", "tokio-rus
 [dev-dependencies]
 tokio-test = "0.4"
 # Paused time for the simulation and cancel-safety suites.
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util", "signal"] }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 rstest = "0.25"
@@ -186,6 +186,10 @@ required-features = ["test-broker"]
 
 [[example]]
 name = "producer_page"
+required-features = ["test-broker"]
+
+[[example]]
+name = "concurrent"
 required-features = ["test-broker"]
 
 [[example]]

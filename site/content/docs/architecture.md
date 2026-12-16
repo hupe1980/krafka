@@ -72,12 +72,14 @@ krafka/src/
 │   ├── identity.rs    # Producer id, epoch, sequence stamps, error classification
 │   ├── gate.rs        # Transaction gate: state, pending sends, first failure
 │   ├── transaction.rs # TransactionalProducer
-│   ├── typed.rs       # TypedProducer
+│   ├── typed.rs       # TypedProducer and its record builder
 │   ├── record.rs      # Record
 │   └── retry.rs       # The retry backoff (capped at 1 s)
 ├── consumer/          # Consumer
 │   ├── mod.rs         # Consumer API
 │   ├── typed.rs       # TypedConsumer and guarded async decoding
+│   ├── stream.rs      # ConsumerStream, borrowed or owned
+│   ├── tracker.rs     # OffsetTracker: commit the finished prefix
 │   ├── builder.rs     # ConsumerBuilder
 │   ├── fetcher/       # Fetch planning, per-broker Fetch requests, decoding
 │   ├── fetch_session.rs # KIP-227 fetch sessions
@@ -90,7 +92,7 @@ krafka/src/
 ├── admin/             # AdminClient: one file per area, driver.rs routes and retries
 ├── auth/              # AuthConfig, TLS, SCRAM, OAUTHBEARER/OIDC, AWS MSK IAM
 ├── interceptor.rs     # Producer and consumer interceptors
-├── serdes.rs          # Serializers and consumer byte transforms
+├── serdes.rs          # Raw, Utf8 and Json codecs, serializers, byte transforms
 ├── dlq.rs             # Dead-letter record helper
 ├── error.rs           # KrafkaError
 ├── metrics.rs         # The Metrics snapshot and Prometheus text

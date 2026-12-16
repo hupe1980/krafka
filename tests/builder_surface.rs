@@ -225,6 +225,60 @@ fn both_consumers_receive_the_same_way() {
     }
 }
 
+/// Concurrent processing is short: owned and typed streams move into tasks,
+/// the tracker commits what finished, and typed records carry every field.
+#[test]
+fn concurrent_processing_and_typed_records_are_reachable() {
+    use futures::StreamExt;
+    use krafka::consumer::{ConsumerStream, InFlight, OffsetAndMetadata, OffsetTracker};
+    use krafka::consumer::{TopicPartition, TypedConsumer};
+    use krafka::producer::{TypedProducer, TypedRecord};
+    use krafka::serdes::{Json, Raw, Utf8};
+    use std::collections::HashMap;
+
+    fn _spawnable<T: Send + 'static>(_: T) {}
+    async fn _owned(c: Arc<Consumer>) -> krafka::Result<()> {
+        let mut records: ConsumerStream<'static> = c.clone().into_stream();
+        let tracker: OffsetTracker = OffsetTracker::new(&c)?;
+        if let Some(record) = records.next().await {
+            let in_flight: InFlight = tracker.track(&record?);
+            let _: bool = in_flight.done();
+        }
+        let _: HashMap<TopicPartition, OffsetAndMetadata> = tracker.ready();
+        tracker.commit().await?;
+        _spawnable(records);
+        _spawnable(tracker);
+        Ok(())
+    }
+    async fn _typed(c: Consumer) -> krafka::Result<()> {
+        let typed: Arc<TypedConsumer<Raw, Json<u64>>> = Arc::new(c.typed(Raw, Json::new()));
+        let _: Option<krafka::Result<ConsumerRecord<bytes::Bytes, u64>>> =
+            typed.stream().next().await;
+        let owned: ConsumerStream<'static, ConsumerRecord<bytes::Bytes, u64>> =
+            typed.clone().into_stream();
+        _spawnable(owned);
+        let _ = c_utf8(typed.consumer());
+        Ok(())
+    }
+    fn c_utf8(_: &Consumer) -> (Utf8, Raw) {
+        (Utf8, Raw)
+    }
+    async fn _produce(p: Producer) -> krafka::Result<()> {
+        let typed: TypedProducer<str, u64> = TypedProducer::new(p, Utf8, Json::new());
+        let record: TypedRecord<'_, str, u64> = typed
+            .record("t")
+            .key("k")
+            .value(&1)
+            .header("h", "v")
+            .null_header("n")
+            .partition(0)
+            .timestamp(0);
+        let _ = record.send().await?;
+        let _ = typed.record("t").enqueue().await?.await?;
+        Ok(())
+    }
+}
+
 /// Every client closes the same way.
 #[test]
 fn every_client_closes_the_same_way() {

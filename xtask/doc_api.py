@@ -65,6 +65,7 @@ ALLOWLIST = {
     "write", "send", "recv", "next", "filter", "filter_map", "for_each", "unwrap_or_err",
     "as_millis", "as_secs", "duration_since", "tick", "extend", "is_empty",
     "as_deref", "unwrap_or_default", "from_utf8_lossy", "retain", "contains",
+    "entry", "or_insert_with", "resume_unwind", "into_panic", "join_next",
     # tokio / futures
     "run", "serve", "bind", "block_on", "sleep", "timeout", "abort",
     # axum / hyper / tower
@@ -100,6 +101,9 @@ REMOVED = {
     # no invariant left to protect; the per-connection ceiling is
     # `TransportConfig::max_in_flight_requests`.
     "max_in_flight",
+    # Renamed to `Raw` and `Utf8`, which encode and decode.
+    "BytesSerializer",
+    "StringSerializer",
 }
 
 

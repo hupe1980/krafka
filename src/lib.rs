@@ -267,7 +267,7 @@ pub mod prelude {
     pub use crate::client::{Kafka, KafkaBuilder};
     pub use crate::consumer::{
         AutoOffsetReset, Consumer, ConsumerRecord, IsolationLevel, OffsetAndMetadata,
-        TopicPartition,
+        OffsetTracker, TopicPartition,
     };
     // `Result` is deliberately absent: krafka's alias takes one parameter, so
     // a glob that shadowed `std::result::Result` would break every
@@ -367,6 +367,14 @@ pub type Headers = Vec<(String, Option<bytes::Bytes>)>;
 ///
 /// ```compile_fail
 /// async fn f(p: &krafka::producer::Producer) { let _ = p.send_record(krafka::Record::new("t", "v")).await; }
+/// ```
+///
+/// ```compile_fail
+/// async fn f(p: &krafka::producer::TypedProducer<str, str>) { let _ = p.send("t", Some("k"), Some("v")).await; }
+/// ```
+///
+/// ```compile_fail
+/// let _ = krafka::serdes::BytesSerializer;
 /// ```
 ///
 /// ```compile_fail

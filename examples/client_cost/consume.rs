@@ -72,7 +72,7 @@ pub(super) async fn measure(kafka: &Kafka, c: Case) -> Value {
             once: AtomicBool::new(matches!(mode, "cold" | "cancel" | "seek")),
             entered: Notify::new(),
         };
-        let typed = consumer.typed(Ok, &lookup);
+        let typed = consumer.typed(krafka::serdes::Raw, &lookup);
         let meter = Meter::start();
         let mut retained = None;
         if matches!(mode, "cancel" | "seek") {

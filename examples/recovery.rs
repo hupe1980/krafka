@@ -30,7 +30,7 @@ async fn main() -> krafka::Result<()> {
     consumer.assign("events", vec![0]).await?;
     consumer.seek("events", 0, 0).await?;
     let cold = AtomicBool::new(true);
-    let events = consumer.typed(Ok, move |bytes: Bytes| {
+    let events = consumer.typed(krafka::serdes::Raw, move |bytes: Bytes| {
         if cold.swap(false, Ordering::Relaxed) {
             return Err(KrafkaError::timeout("schema lookup"));
         }

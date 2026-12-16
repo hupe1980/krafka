@@ -828,6 +828,136 @@ async fn consumer_stream() {
     .await;
 }
 
+/// An owned stream: `'static`, holding the `Arc`.
+struct OwnedCase {
+    broker: FakeBroker,
+    consumer: Arc<Consumer>,
+}
+
+async fn owned_setup() -> OwnedCase {
+    let Consume { broker, consumer } = assigned().await;
+    OwnedCase {
+        broker,
+        consumer: Arc::new(consumer),
+    }
+}
+
+impl OwnedCase {
+    async fn finish(self, returned: Vec<ConsumerRecord>) {
+        // Let an aborted task drop its stream before reading on.
+        settle().await;
+        let consumer = Arc::try_unwrap(self.consumer)
+            .ok()
+            .expect("the stream was dropped");
+        consume_finish(
+            Consume {
+                broker: self.broker,
+                consumer,
+            },
+            returned,
+        )
+        .await;
+    }
+}
+
+/// What a spawned stream task returned, read whether or not the caller
+/// still waits for it.
+type Slot = Arc<std::sync::Mutex<Option<Option<krafka::Result<ConsumerRecord>>>>>;
+
+/// An owned stream moved into `tokio::spawn`; the task is aborted when the
+/// caller stops waiting, as cancelling spawned work does.
+struct SpawnCase {
+    owned: OwnedCase,
+    task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    slot: Slot,
+}
+
+async fn spawn_setup() -> SpawnCase {
+    SpawnCase {
+        owned: owned_setup().await,
+        task: std::sync::Mutex::default(),
+        slot: Slot::default(),
+    }
+}
+
+/// `ConsumerStream` from `into_stream`, polled in place and inside
+/// `tokio::spawn`, and typed streams in both forms, are cancel safe.
+#[tokio::test(start_paused = true)]
+async fn owned_and_typed_streams() {
+    drop_at_every_poll(
+        "ConsumerStream (owned)",
+        owned_setup,
+        |s| {
+            let mut stream = s.consumer.clone().into_stream();
+            Box::pin(async move { stream.next().await })
+        },
+        async |state, out| {
+            let returned = out.map(|r| r.unwrap().unwrap()).into_iter().collect();
+            state.finish(returned).await;
+        },
+    )
+    .await;
+    drop_at_every_poll(
+        "ConsumerStream (spawned)",
+        spawn_setup,
+        |s| {
+            let mut stream = s.owned.consumer.clone().into_stream();
+            let (finished, wait) = tokio::sync::oneshot::channel();
+            let slot = Arc::clone(&s.slot);
+            let task = tokio::spawn(async move {
+                let item = stream.next().await;
+                *slot.lock().unwrap() = Some(item);
+                let _ = finished.send(());
+            });
+            *s.task.lock().unwrap() = Some(task.abort_handle());
+            Box::pin(async move {
+                let _ = wait.await;
+                s.slot.lock().unwrap().take().flatten()
+            })
+        },
+        async |state, out| {
+            if let Some(task) = state.task.lock().unwrap().take() {
+                task.abort();
+            }
+            settle().await;
+            let out = out.or_else(|| state.slot.lock().unwrap().take());
+            let returned = out.flatten().map(|r| r.unwrap()).into_iter().collect();
+            state.owned.finish(returned).await;
+        },
+    )
+    .await;
+    drop_at_every_poll(
+        "ConsumerStream (typed)",
+        typed_setup,
+        |s| Box::pin(async move { s.reader.stream().next().await }),
+        async |state, out| {
+            let returned = out.map(|r| r.unwrap().unwrap()).into_iter().collect();
+            state.finish(returned).await;
+        },
+    )
+    .await;
+    drop_at_every_poll(
+        "ConsumerStream (typed, owned)",
+        async || {
+            let TypedCase { broker, reader } = typed_setup().await;
+            (broker, Arc::new(reader))
+        },
+        |(_, reader)| {
+            let mut stream = reader.clone().into_stream();
+            Box::pin(async move { stream.next().await })
+        },
+        async |(broker, reader), out| {
+            settle().await;
+            let returned = out.map(|r| r.unwrap().unwrap()).into_iter().collect();
+            let reader = Arc::try_unwrap(reader)
+                .ok()
+                .expect("the stream was dropped");
+            TypedCase { broker, reader }.finish(returned).await;
+        },
+    )
+    .await;
+}
+
 /// A group member that has read three records, its `OffsetCommit` answered
 /// after 30 ms.
 async fn committing() -> Consume {
