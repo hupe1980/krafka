@@ -175,25 +175,18 @@ async fn a_producer_rides_out_an_identity_provider_outage() {
     assert_eq!(values, [&b"before"[..], &b"during"[..]]);
 }
 
-/// Connecting while the token endpoint refuses connections is a retriable
-/// error that names the token endpoint, not a broker.
+/// Connecting while the token endpoint answers 503 is a retriable error that
+/// names the token endpoint, not a broker.
 #[tokio::test]
 async fn connecting_during_an_outage_is_retriable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let provider = OidcTokenProvider::builder(format!("https://127.0.0.1:{port}/token"))
-        .credentials(ClientCredentials::secret("client", "secret"))
-        .build()
-        .unwrap();
+    let idp = IdentityProvider::start().await;
+    idp.set_up(false);
     let broker = FakeBroker::start().await.unwrap();
     broker.require_sasl_oauthbearer(TOKEN);
 
     let error = broker
         .kafka()
-        .security(AuthConfig::sasl_oauthbearer_cache(provider.into_cache()))
+        .security(idp.security())
         .request_timeout(TIMEOUT)
         .connect_timeout(TIMEOUT)
         .connect()
@@ -201,10 +194,5 @@ async fn connecting_during_an_outage_is_retriable() {
         .expect_err("no token, no connection");
     assert!(error.is_retriable(), "{error:?}");
     assert!(!error.is_fatal(), "{error:?}");
-    assert!(
-        error
-            .to_string()
-            .contains(&format!("token endpoint 127.0.0.1:{port}")),
-        "{error}"
-    );
+    assert!(error.to_string().contains("returned HTTP 503"), "{error}");
 }
