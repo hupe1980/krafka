@@ -218,6 +218,153 @@ pub(crate) fn sasl_authenticate(
     Ok(ok)
 }
 
+/// The topics, partitions and group a request names, for fault matching.
+#[derive(Debug, Default)]
+pub(crate) struct Scope {
+    pub topics: Vec<String>,
+    pub partitions: Vec<(String, i32)>,
+    pub group: Option<String>,
+}
+
+impl Scope {
+    fn topic(&mut self, topic: &str) {
+        if !self.topics.iter().any(|t| t == topic) {
+            self.topics.push(topic.to_string());
+        }
+    }
+
+    fn partitions(&mut self, topic: &str, partitions: impl IntoIterator<Item = i32>) {
+        self.topic(topic);
+        self.partitions
+            .extend(partitions.into_iter().map(|p| (topic.to_string(), p)));
+    }
+
+    fn share(&mut self, state: &ClusterState, topics: &[ShareTopicPartitionAcks]) {
+        for t in topics {
+            if let Some(name) = topic_name_for_id(state, t.topic_id) {
+                self.partitions(&name, [t.partition_index]);
+            }
+        }
+    }
+}
+
+/// Decode what a request names without serving it. A request that does not
+/// decode names nothing; its handler reports the malformed frame.
+pub(crate) fn request_scope(
+    api_key: ApiKey,
+    api_version: i16,
+    body: &Bytes,
+    state: &ClusterState,
+) -> Scope {
+    let mut scope = Scope::default();
+    let _ = read_scope(api_key, api_version, &mut body.clone(), state, &mut scope);
+    scope
+}
+
+fn read_scope(
+    api_key: ApiKey,
+    api_version: i16,
+    body: &mut Bytes,
+    state: &ClusterState,
+    scope: &mut Scope,
+) -> Result<()> {
+    match api_key {
+        ApiKey::Produce => {
+            for t in ProduceReq::read(body)?.topics {
+                scope.partitions(&t.name, t.partitions.iter().map(|p| p.index));
+            }
+        }
+        ApiKey::Fetch => {
+            for t in FetchReq::read(body)?.topics {
+                scope.partitions(&t.topic, t.partitions.iter().map(|p| p.partition));
+            }
+        }
+        ApiKey::ListOffsets => {
+            for t in ListOffsetsReq::read(body, api_version)?.topics {
+                scope.partitions(&t.name, t.partitions.iter().map(|p| p.partition_index));
+            }
+        }
+        ApiKey::Metadata => {
+            for t in MetadataReq::read_v12(body)?.topics.unwrap_or_default() {
+                scope.topic(&t);
+            }
+        }
+        ApiKey::CreateTopics => {
+            for t in CreateTopicsReq::read(body)?.topics {
+                scope.topic(&t.name);
+            }
+        }
+        ApiKey::DeleteTopics => {
+            for t in DeleteTopicsReq::read(body)?.topic_names {
+                scope.topic(&t);
+            }
+        }
+        ApiKey::AddPartitionsToTxn => {
+            for (topic, partition) in AddPartitionsToTxnReq::read(body)?.partitions {
+                scope.partitions(&topic, [partition]);
+            }
+        }
+        ApiKey::AddOffsetsToTxn => scope.group = Some(AddOffsetsToTxnReq::read(body)?.group_id),
+        ApiKey::TxnOffsetCommit => {
+            let req = TxnOffsetCommitReq::read(body, api_version)?;
+            for o in &req.offsets {
+                scope.partitions(&o.topic, [o.partition]);
+            }
+            scope.group = Some(req.group_id);
+        }
+        ApiKey::OffsetCommit => {
+            let req = OffsetCommitReq::read(body, api_version)?;
+            for t in &req.topics {
+                scope.partitions(&t.name, t.partitions.iter().map(|p| p.partition_index));
+            }
+            scope.group = Some(req.group_id);
+        }
+        ApiKey::OffsetFetch => {
+            let req = OffsetFetchReq::read(body, api_version)?;
+            for (topic, partitions) in req.topics.unwrap_or_default() {
+                scope.partitions(&topic, partitions);
+            }
+            scope.group = Some(req.group_id);
+        }
+        ApiKey::FindCoordinator => {
+            let req = FindCoordinatorReq::read(body, api_version)?;
+            if req.key_type == 0 {
+                scope.group = req.keys.into_iter().next();
+            }
+        }
+        ApiKey::JoinGroup => scope.group = Some(JoinGroupReq::read(body)?.group_id),
+        ApiKey::SyncGroup => scope.group = Some(SyncGroupReq::read(body)?.group_id),
+        ApiKey::Heartbeat => scope.group = Some(HeartbeatReq::read(body)?.group_id),
+        ApiKey::LeaveGroup => scope.group = Some(LeaveGroupReq::read(body)?.group_id),
+        ApiKey::ConsumerGroupHeartbeat => {
+            let req = ConsumerGroupHeartbeatReq::read(body)?;
+            for t in req.subscribed_topic_names.unwrap_or_default() {
+                scope.topic(&t);
+            }
+            scope.group = Some(req.group_id);
+        }
+        ApiKey::ShareGroupHeartbeat => {
+            let req = ShareGroupHeartbeatReq::read(body)?;
+            for t in req.subscribed_topic_names.unwrap_or_default() {
+                scope.topic(&t);
+            }
+            scope.group = Some(req.group_id);
+        }
+        ApiKey::ShareFetch => {
+            let req = ShareFetchReq::read(body, api_version)?;
+            scope.share(state, &req.topics);
+            scope.group = req.group_id;
+        }
+        ApiKey::ShareAcknowledge => {
+            let req = ShareAcknowledgeReq::read(body, api_version)?;
+            scope.share(state, &req.topics);
+            scope.group = req.group_id;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Serve one request as a forced failure with `code`.
 ///
 /// The response is structurally valid for the API — the error is placed in
@@ -729,20 +876,32 @@ fn api_versions(request_version: i16, state: &ClusterState, out: &mut BytesMut) 
         }
     }
 
+    let versions: Vec<(ApiKey, i16, i16)> = versions
+        .into_iter()
+        .filter_map(|(api_key, min, max)| {
+            let (lo, hi) = if let Some(&range) = state.api_version_overrides.get(&api_key) {
+                range
+            } else if api_key == ApiKey::ApiVersions {
+                (min_version, max_version)
+            } else {
+                (min, max)
+            };
+            let Some(release) = state.emulated else {
+                return Some((api_key, lo, hi));
+            };
+            let (r_lo, r_hi) = release.range(api_key.to_i16())?;
+            let (lo, hi) = (lo.max(r_lo), hi.min(r_hi));
+            (lo <= hi).then_some((api_key, lo, hi))
+        })
+        .collect();
+
     write_error(out, ErrorCode::None);
     if flexible {
         write_compact_array_len(out, versions.len())?;
     } else {
         write_array_len(out, versions.len())?;
     }
-    for (api_key, min, max) in versions {
-        let (lo, hi) = if let Some(&range) = state.api_version_overrides.get(&api_key) {
-            range
-        } else if api_key == ApiKey::ApiVersions {
-            (min_version, max_version)
-        } else {
-            (min, max)
-        };
+    for (api_key, lo, hi) in versions {
         api_key.to_i16().encode(out);
         lo.encode(out);
         hi.encode(out);

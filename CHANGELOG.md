@@ -19,6 +19,9 @@ not a complete record.
   in the AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects
   `assertion`, and assertion file errors say "assertion file".
 
+- `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
+  return a `FaultHandle`.
+
 ### Added
 
 - Exchange a workload JWT for an access token with the jwt-bearer grant
@@ -26,12 +29,23 @@ not a complete record.
 - Without `expires_in`, the `exp` claim of a JWT access token within the next
   24 hours sets the token lifetime.
 
+- `FakeBroker::inject` installs a `Fault` scoped by API, topic, partition,
+  group, node or predicate; its `FaultHandle` reports hits, waits for them and
+  lists the matched requests. `RequestInfo` carries the request's topics,
+  partitions and group.
+- `FakeBroker::add_node`, `remove_node` and `shuffle_leaders` change the
+  cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
+  versions recorded from Kafka 3.9.0 or 4.0.0.
+
 ### Fixed
 
 - A failed token or AWS credential refresh no longer fails a connection while
   the cached credential is still valid. The provider is retried at most once a
   second.
 - `expires_in` sent as a string (`"3600"`) is accepted.
+
+- A consumer refreshes metadata when a partition leader cannot be reached, so
+  a decommissioned broker no longer stalls its partitions until metadata ages.
 
 ## [0.35.0] — 2026-12-16
 

@@ -159,6 +159,7 @@ impl Consumer {
 
         let mut fetched: Vec<FetchedPartition> = Vec::new();
         let mut endpoints: Vec<NodeEndpoint> = Vec::new();
+        let mut unreachable: Vec<&str> = Vec::new();
         for ((broker_id, targets), response) in plan.by_broker.iter().zip(responses) {
             match response {
                 Ok(fetch) => {
@@ -179,9 +180,19 @@ impl Consumer {
                             state.set_preferred_replica(&target.key, None);
                         }
                         state.back_off(&target.key, Some(target.version), now);
+                        unreachable.push(target.key.0.as_str());
                     }
                 }
             }
+        }
+        if !unreachable.is_empty() {
+            // The broker may have left the cluster: without fresh metadata
+            // the partitions would be routed back to it until the cache ages
+            // out.
+            unreachable.sort_unstable();
+            unreachable.dedup();
+            let _ = tokio::time::timeout(max_wait, self.metadata.force_refresh(Some(&unreachable)))
+                .await;
         }
         let mut round = self.apply_fetched(fetched, &endpoints, budget).await;
         round.requested = true;

@@ -402,7 +402,7 @@ async fn a_failed_pattern_evaluation_changes_nothing() {
             .await
             .expect("a failed pattern evaluation must not fail poll()");
     }
-    broker.clear_hooks();
+    broker.clear_faults();
 
     assert!(
         broker.request_count(ApiKey::Metadata) > metadata,

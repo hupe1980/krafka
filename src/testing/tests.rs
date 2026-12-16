@@ -1077,7 +1077,7 @@ async fn pausing_a_corrupt_partition_lets_the_others_keep_flowing() {
     // Serve cleanly again and pause the partition that was stuck. A real
     // operator would pause the partition named in the error; the corruption
     // itself is not repairable from the client side.
-    broker.clear_hooks();
+    broker.clear_faults();
     consumer.pause("events", &[0]).await;
 
     let deadline = tokio::time::Instant::now() + SETTLE;
@@ -2494,7 +2494,7 @@ async fn wakeup_interrupts_a_poll_parked_on_a_fetch() {
         "an interrupted poll with no records must report the wakeup, got {outcome:?}"
     );
 
-    broker.clear_hooks();
+    broker.clear_faults();
     // The consumer must remain usable, which is what separates wakeup() from
     // close(): the next poll proceeds normally rather than erroring again.
     let after = consumer.poll(Duration::from_secs(2)).await;
@@ -4212,7 +4212,7 @@ async fn a_commit_stops_admitting_records_before_it_drains() {
         "the refusal must name the state that caused it, got: {error}"
     );
 
-    broker.clear_hooks();
+    broker.clear_faults();
     let _ = send.await;
     let _ = commit.await.expect("commit task should not panic");
 
@@ -4307,7 +4307,7 @@ async fn a_commit_waits_for_an_in_flight_offset_commit() {
         "the offset commit should complete inside the transaction: {offsets_result:?}"
     );
 
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -5687,4 +5687,261 @@ async fn a_per_group_describe_failure_does_not_fail_the_call() {
             ..
         })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Declarative faults
+// ---------------------------------------------------------------------------
+
+fn request(api_key: ApiKey, node_id: i32) -> super::RequestInfo {
+    super::RequestInfo {
+        api_key,
+        api_version: 0,
+        correlation_id: 0,
+        client_id: None,
+        node_id,
+        api_call_index: 0,
+        topics: Vec::new(),
+        partitions: Vec::new(),
+        group: None,
+    }
+}
+
+/// Each filter narrows the match; an unset one matches everything.
+#[test]
+fn every_set_filter_must_hold() {
+    use super::Fault;
+
+    let mut fetch = request(ApiKey::Fetch, 1);
+    fetch.topics = vec!["orders".into(), "audit".into()];
+    fetch.partitions = vec![("orders".into(), 0), ("audit".into(), 1)];
+    let mut commit = request(ApiKey::OffsetCommit, 0);
+    commit.group = Some("billing".into());
+
+    assert!(Fault::new(ApiKey::Fetch).matches(&fetch));
+    assert!(!Fault::new(ApiKey::Produce).matches(&fetch));
+    assert!(Fault::new(ApiKey::Fetch).topic("orders").matches(&fetch));
+    assert!(!Fault::new(ApiKey::Fetch).topic("payments").matches(&fetch));
+    assert!(Fault::new(ApiKey::Fetch).partition(1).matches(&fetch));
+    assert!(
+        !Fault::new(ApiKey::Fetch)
+            .topic("orders")
+            .partition(1)
+            .matches(&fetch),
+        "partition 1 belongs to audit, not orders"
+    );
+    assert!(Fault::new(ApiKey::Fetch).node(1).matches(&fetch));
+    assert!(!Fault::new(ApiKey::Fetch).node(0).matches(&fetch));
+    assert!(
+        Fault::new(ApiKey::Fetch)
+            .when(|r| r.partitions.len() == 2)
+            .matches(&fetch)
+    );
+    assert!(!Fault::new(ApiKey::Fetch).when(|_| false).matches(&fetch));
+    assert!(
+        Fault::new(ApiKey::OffsetCommit)
+            .group("billing")
+            .matches(&commit)
+    );
+    assert!(
+        !Fault::new(ApiKey::OffsetCommit)
+            .group("audit")
+            .matches(&commit)
+    );
+    assert!(!Fault::new(ApiKey::Fetch).group("billing").matches(&fetch));
+}
+
+/// The first matching fault in registration order fires; a used-up one
+/// stops matching but keeps its count; a removed one stops at once; the
+/// observations keep the latest 1024 in order.
+#[tokio::test]
+async fn faults_fire_in_order_count_and_remove() {
+    use super::Fault;
+
+    let broker = FakeBroker::start_in_memory(1);
+    let twice = broker.inject(
+        Fault::new(ApiKey::Metadata)
+            .times(2)
+            .then(Control::Error(ErrorCode::NotController)),
+    );
+    let probe = broker.inject(Fault::new(ApiKey::Metadata));
+    let fire = |index: u64| {
+        let mut info = request(ApiKey::Metadata, 0);
+        info.api_call_index = index;
+        broker.shared.faults.lock().fire(&info)
+    };
+
+    assert!(matches!(fire(0), Some(Control::Error(_))));
+    assert!(matches!(fire(1), Some(Control::Error(_))));
+    assert!(matches!(fire(2), Some(Control::Pass)), "the probe is next");
+    assert_eq!((twice.hits(), probe.hits()), (2, 1));
+
+    for index in 3..1_103 {
+        fire(index);
+    }
+    let seen = probe.observe();
+    assert_eq!(seen.len(), 1024);
+    assert_eq!(seen.first().unwrap().api_call_index, 1_102 - 1023);
+    assert_eq!(seen.last().unwrap().api_call_index, 1_102);
+
+    probe.remove();
+    assert!(fire(1_103).is_none(), "a removed fault stops matching");
+    assert_eq!(probe.hits(), 1_101, "its handle keeps the count");
+    probe.remove();
+}
+
+/// `on_times` is an API-only fault: it returns a handle counting its hits.
+#[tokio::test]
+async fn on_times_returns_a_counting_handle() {
+    let broker = FakeBroker::start().await.unwrap();
+    let hook = broker.on_times(ApiKey::CreateTopics, 1, |_| {
+        Control::Error(ErrorCode::NotController)
+    });
+    let admin = admin_for(&broker).await;
+    let results = admin
+        .create_topics(
+            vec![NewTopic::new("orders", 1, 1).unwrap()],
+            CreateTopicsOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(results["orders"].is_ok());
+    assert_eq!(hook.hits(), 1);
+    assert_eq!(broker.request_count(ApiKey::CreateTopics), 2);
+}
+
+/// SC-001: on three nodes with one partition each, a Fetch fault on
+/// partition 1 fires exactly its count and never on the other partitions'
+/// fetches; `wait` returns on the Nth hit and times out without it. The
+/// consumer recovers and reads every partition.
+#[tokio::test]
+async fn a_partition_scoped_fault_fires_only_for_its_partition() {
+    use super::Fault;
+
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.create_topic("orders", 3);
+    let producer = producer_for(&broker).await;
+    for partition in 0..3 {
+        let _ = producer
+            .send(crate::Record::new("orders", "order").partition(partition))
+            .await
+            .unwrap();
+    }
+
+    let fault = broker.inject(
+        Fault::new(ApiKey::Fetch)
+            .topic("orders")
+            .partition(1)
+            .times(2)
+            .then(Control::Error(ErrorCode::NotLeaderForPartition)),
+    );
+    let others = broker.inject(Fault::new(ApiKey::Fetch).topic("orders"));
+    let commits = broker.inject(
+        Fault::new(ApiKey::OffsetCommit)
+            .group("readers")
+            .partition(1),
+    );
+
+    let consumer = crate::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(SHORT_REQUEST_TIMEOUT)
+        .connect_timeout(SHORT_CONNECT_TIMEOUT)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("readers")
+        .auto_offset_reset(crate::consumer::AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["orders"]).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    let mut partitions = HashSet::new();
+    while partitions.len() < 3 && tokio::time::Instant::now() < deadline {
+        for record in consumer.poll(Duration::from_millis(200)).await.unwrap() {
+            partitions.insert(record.partition);
+        }
+    }
+    assert_eq!(partitions.len(), 3, "every partition is read");
+
+    fault.wait(2, SETTLE).await.unwrap();
+    let timed_out = fault.wait(3, Duration::from_millis(300)).await;
+    assert!(
+        matches!(timed_out, Err(crate::KrafkaError::Timeout { .. })),
+        "{timed_out:?}"
+    );
+    assert_eq!(fault.hits(), 2);
+    for seen in fault.observe() {
+        assert_eq!(seen.partitions, vec![("orders".to_string(), 1)]);
+        assert_eq!(seen.node_id, 1);
+    }
+    assert!(
+        others
+            .observe()
+            .iter()
+            .any(|r| r.partitions.iter().any(|(_, p)| *p != 1)),
+        "fetches for the other partitions reached the probe instead"
+    );
+
+    consumer.commit().await.unwrap();
+    commits.wait(1, SETTLE).await.unwrap();
+    assert_eq!(commits.observe()[0].group.as_deref(), Some("readers"));
+}
+
+/// SC-003: against a broker emulating Kafka 3.9 the client negotiates TV1
+/// transactions even with `transaction.version` 2 finalized, because 3.9
+/// advertises neither `Produce` v12 nor `EndTxn` v5; and a KIP-848 consumer
+/// is refused with the classic protocol named as the fix.
+#[tokio::test]
+async fn a_3_9_preset_drives_the_client_onto_its_older_broker_paths() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("orders", 1);
+    broker.set_transaction_version(2);
+    broker.emulate(super::KafkaVersion::V3_9);
+
+    let producer = crate::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(SHORT_REQUEST_TIMEOUT)
+        .connect_timeout(SHORT_CONNECT_TIMEOUT)
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .build_transactional("checkout-0")
+        .await
+        .unwrap();
+    producer.begin().unwrap();
+    let _ = producer
+        .send(crate::Record::new("orders", "order"))
+        .await
+        .unwrap();
+    producer.commit().await.unwrap();
+    assert_eq!(
+        broker.request_count(ApiKey::AddPartitionsToTxn),
+        1,
+        "TV1 registers the partition"
+    );
+    assert!(broker.requests().iter().all(|r| match r.api_key {
+        ApiKey::Produce => r.api_version <= 11,
+        ApiKey::EndTxn => r.api_version <= 4,
+        _ => true,
+    }));
+
+    let consumer = crate::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(SHORT_REQUEST_TIMEOUT)
+        .connect_timeout(SHORT_CONNECT_TIMEOUT)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("modern")
+        .group_protocol(crate::consumer::GroupProtocol::Consumer)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["orders"]).await.unwrap();
+    let refused = consumer.poll(Duration::from_millis(500)).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("GroupProtocol::Classic"),
+        "the refusal names the fix: {refused}"
+    );
+    assert_eq!(broker.request_count(ApiKey::ConsumerGroupHeartbeat), 0);
 }

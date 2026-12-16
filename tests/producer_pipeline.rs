@@ -54,7 +54,7 @@ async fn a_wave_for_one_broker_is_one_request() {
         elapsed < Duration::from_millis(400),
         "the wave took {elapsed:?}"
     );
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -95,7 +95,7 @@ async fn each_broker_gets_its_own_request_concurrently() {
         "{:?}",
         started.elapsed()
     );
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -122,7 +122,7 @@ async fn a_partition_error_in_a_coalesced_request_retries_only_that_partition() 
     });
     let a = producer.enqueue(rec("u", 0, "retried")).await.unwrap();
     let _ = a.await.expect("retried until it succeeds");
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -173,7 +173,7 @@ async fn flush_does_not_stall_unrelated_partitions() {
             flush.await.unwrap().unwrap();
         }
         let _ = (h1.await, h2.await);
-        broker.clear_hooks();
+        broker.clear_faults();
         p.close().await.unwrap();
     }
 }
@@ -217,7 +217,7 @@ async fn flush_waits_for_every_earlier_send() {
         "flush returned while the slow send was in flight"
     );
     let _ = slow.await.unwrap();
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -260,7 +260,7 @@ async fn delivery_timeout_bounds_every_record() {
             "{result:?}"
         );
     }
-    broker.clear_hooks();
+    broker.clear_faults();
     p.close().await.unwrap();
 }
 
@@ -321,7 +321,7 @@ async fn backoff_is_capped_at_one_second() {
         after < Duration::from_millis(1300),
         "acknowledged {after:?} after the outage"
     );
-    broker.clear_hooks();
+    broker.clear_faults();
     p.close().await.unwrap();
 }
 
@@ -518,7 +518,7 @@ async fn a_dropped_enqueue_queues_nothing() {
     .expect("memory was released")
     .unwrap();
     let _ = third.await.unwrap();
-    broker.clear_hooks();
+    broker.clear_faults();
     let values: Vec<String> = broker
         .all_records("t")
         .unwrap()
@@ -692,7 +692,7 @@ mod page_tests {
         page.settle().await;
         assert_eq!(page.outcomes.len(), 1);
         assert!(page.outcomes[0].is_ok());
-        b.clear_hooks();
+        b.clear_faults();
         page.admit(&p, deadline()).await.unwrap();
         page.settle().await;
         assert_eq!(page.outcomes.len(), 2);

@@ -45,6 +45,12 @@
 //! # }
 //! ```
 //!
+//! [`Fault`] narrows a fault to a topic, partition, group, node or predicate
+//! and its [`FaultHandle`] counts the hits. [`FakeBroker::add_node`],
+//! [`FakeBroker::remove_node`] and [`FakeBroker::shuffle_leaders`] change the
+//! cluster under a running client, and [`FakeBroker::emulate`] makes it
+//! advertise what Kafka 3.9 or 4.0 does.
+//!
 //! # What the defaults cover
 //!
 //! `ApiVersions`, `Metadata`, `FindCoordinator`, `Produce`, `Fetch`,
@@ -100,6 +106,7 @@
 //! sends the same requests at the same simulated times on every run.
 
 mod handlers;
+mod presets;
 mod state;
 mod wire;
 
@@ -108,11 +115,11 @@ mod fidelity;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -120,7 +127,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use crate::consumer::ConsumerRecord;
@@ -129,8 +136,9 @@ use crate::error::{ErrorCode, KrafkaError, Result};
 use crate::protocol::{Decode, KafkaString, TaggedFields};
 use crate::protocol::{RequestHeader, ResponseHeader};
 
-/// The API a [`Control`] hook or a request count is keyed by.
+/// The API a [`Fault`] or a request count is keyed by.
 pub use crate::protocol::ApiKey;
+pub use presets::KafkaVersion;
 pub use state::{
     BatchMetadata, BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
     ConsumerGroupHeartbeatSeen, ConsumerGroupMemberState, GroupMember, GroupState,
@@ -147,9 +155,10 @@ const MEMORY_BUFFER: usize = 256 * 1024;
 /// malformed length prefix.
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
-/// What a control hook tells the broker to do with one request.
+/// What the broker does with a request a [`Fault`] matched.
 ///
-/// Returned from the closure registered with [`FakeBroker::on`] and friends.
+/// Given to [`Fault::then`], or returned from the closure of
+/// [`Fault::then_with`] and [`FakeBroker::on`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Control {
@@ -226,7 +235,7 @@ pub struct RecordedRequest {
     pub at: Duration,
 }
 
-/// The request a control hook is deciding about.
+/// The request a fault or control hook is deciding about.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RequestInfo {
@@ -244,32 +253,293 @@ pub struct RequestInfo {
     /// from zero. Lets a hook branch on "the third Produce" without keeping
     /// state of its own.
     pub api_call_index: u64,
+    /// Every topic the request names, in request order. Empty for an API
+    /// that names none.
+    pub topics: Vec<String>,
+    /// Every topic-partition the request names, in request order.
+    pub partitions: Vec<(String, i32)>,
+    /// The consumer or share group the request is for, if any. For
+    /// `FindCoordinator`, the first group key looked up.
+    pub group: Option<String>,
 }
 
-type HookFn = Arc<dyn Fn(&RequestInfo) -> Control + Send + Sync>;
+/// Observations a fault keeps; older ones are dropped first.
+const FAULT_OBSERVATIONS: usize = 1024;
 
-struct Hook {
-    apply: HookFn,
-    /// Remaining firings, or `None` for unlimited.
+type Respond = Arc<dyn Fn(&RequestInfo) -> Control + Send + Sync>;
+type Predicate = Arc<dyn Fn(&RequestInfo) -> bool + Send + Sync>;
+
+/// A declarative fault: which requests it matches, what the broker does with
+/// them, and how many times.
+///
+/// Every filter that is set must hold for a request to match; an unset filter
+/// matches everything. A fault without [`then`](Self::then) answers normally
+/// and only counts, which makes it a probe. Install it with
+/// [`FakeBroker::inject`], which returns a [`FaultHandle`] for its hits.
+///
+/// A matched fault's control applies to the **whole request**. A `Fetch` from
+/// a broker leading three partitions carries all three, so to fault one
+/// partition alone, give it a leader of its own with
+/// [`FakeBroker::set_leader`] on a multi-node cluster.
+///
+/// ```rust,no_run
+/// use std::time::Duration;
+/// use krafka::error::ErrorCode;
+/// use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
+///
+/// # async fn example() -> krafka::Result<()> {
+/// let broker = FakeBroker::start_cluster(3).await?;
+/// broker.create_topic("orders", 3);
+///
+/// let fault = broker.inject(
+///     Fault::new(ApiKey::Fetch)
+///         .topic("orders")
+///         .partition(1)
+///         .times(2)
+///         .then(Control::Error(ErrorCode::NotLeaderForPartition)),
+/// );
+/// // ... run the consumer ...
+/// fault.wait(2, Duration::from_secs(5)).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+#[must_use = "a fault does nothing until it is injected"]
+pub struct Fault {
+    api_key: ApiKey,
+    topic: Option<String>,
+    partition: Option<i32>,
+    group: Option<String>,
+    node: Option<i32>,
+    when: Option<Predicate>,
+    times: Option<u32>,
+    respond: Option<Respond>,
+}
+
+impl std::fmt::Debug for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fault")
+            .field("api_key", &self.api_key)
+            .field("topic", &self.topic)
+            .field("partition", &self.partition)
+            .field("group", &self.group)
+            .field("node", &self.node)
+            .field("when", &self.when.is_some())
+            .field("times", &self.times)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Fault {
+    /// A fault on every request for `api_key`, answered normally until
+    /// [`then`](Self::then) says otherwise.
+    pub fn new(api_key: ApiKey) -> Self {
+        Self {
+            api_key,
+            topic: None,
+            partition: None,
+            group: None,
+            node: None,
+            when: None,
+            times: None,
+            respond: None,
+        }
+    }
+
+    /// Match only requests naming `topic`.
+    pub fn topic(mut self, topic: impl Into<String>) -> Self {
+        self.topic = Some(topic.into());
+        self
+    }
+
+    /// Match only requests naming partition `partition` — of the
+    /// [`topic`](Self::topic) if one is set, of any topic otherwise.
+    pub fn partition(mut self, partition: i32) -> Self {
+        self.partition = Some(partition);
+        self
+    }
+
+    /// Match only requests for the consumer or share group `group`.
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Match only requests arriving at broker `node_id`.
+    pub fn node(mut self, node_id: i32) -> Self {
+        self.node = Some(node_id);
+        self
+    }
+
+    /// Match only requests for which `predicate` holds. It runs on the
+    /// broker's request path and must not block.
+    pub fn when<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&RequestInfo) -> bool + Send + Sync + 'static,
+    {
+        self.when = Some(Arc::new(predicate));
+        self
+    }
+
+    /// Fire at most `times` times (at least once), then stop matching.
+    /// Unlimited by default.
+    pub fn times(mut self, times: u32) -> Self {
+        self.times = Some(times.max(1));
+        self
+    }
+
+    /// Apply `control` to every matched request.
+    pub fn then(self, control: Control) -> Self {
+        self.then_with(move |_| control.clone())
+    }
+
+    /// Decide the control per matched request.
+    pub fn then_with<F>(mut self, respond: F) -> Self
+    where
+        F: Fn(&RequestInfo) -> Control + Send + Sync + 'static,
+    {
+        self.respond = Some(Arc::new(respond));
+        self
+    }
+
+    fn matches(&self, info: &RequestInfo) -> bool {
+        self.api_key == info.api_key
+            && self.node.is_none_or(|node| node == info.node_id)
+            && self
+                .group
+                .as_deref()
+                .is_none_or(|group| info.group.as_deref() == Some(group))
+            && self
+                .topic
+                .as_deref()
+                .is_none_or(|topic| info.topics.iter().any(|t| t == topic))
+            && self.partition.is_none_or(|partition| {
+                info.partitions.iter().any(|(t, p)| {
+                    *p == partition && self.topic.as_deref().is_none_or(|topic| t == topic)
+                })
+            })
+            && self.when.as_ref().is_none_or(|when| when(info))
+    }
+}
+
+/// What a fault's handle shares with the broker.
+struct FaultState {
+    api_key: ApiKey,
+    hits: AtomicU64,
+    fired: Notify,
+    observed: Mutex<VecDeque<RequestInfo>>,
+}
+
+/// The live side of an injected [`Fault`]: how often it fired, on what, and
+/// the switch to remove it.
+///
+/// A hit is counted when the fault matches, before its control runs. A fault
+/// that used up its [`times`](Fault::times) stops matching; its handle keeps
+/// the hits and observations. Clones share one fault.
+#[derive(Clone)]
+pub struct FaultHandle {
+    state: Arc<FaultState>,
+    shared: Weak<Shared>,
+}
+
+impl std::fmt::Debug for FaultHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaultHandle")
+            .field("api_key", &self.state.api_key)
+            .field("hits", &self.hits())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FaultHandle {
+    /// How many requests the fault has matched.
+    pub fn hits(&self) -> u64 {
+        self.state.hits.load(Ordering::Acquire)
+    }
+
+    /// Wait until the fault has matched at least `hits` requests.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Timeout`] if `timeout` passes first.
+    pub async fn wait(&self, hits: u64, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let fired = self.state.fired.notified();
+            tokio::pin!(fired);
+            fired.as_mut().enable();
+            if self.hits() >= hits {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, fired).await.is_err() {
+                return Err(KrafkaError::timeout(format!(
+                    "fault on {:?} matched {} of {hits} requests within {timeout:?}",
+                    self.state.api_key,
+                    self.hits()
+                )));
+            }
+        }
+    }
+
+    /// The requests the fault matched, oldest first; the most recent 1024.
+    pub fn observe(&self) -> Vec<RequestInfo> {
+        self.state.observed.lock().iter().cloned().collect()
+    }
+
+    /// Stop matching at once. Removing a removed or used-up fault does
+    /// nothing.
+    pub fn remove(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared
+                .faults
+                .lock()
+                .retain(|active| !Arc::ptr_eq(&active.state, &self.state));
+        }
+    }
+}
+
+struct ActiveFault {
+    fault: Fault,
     remaining: Option<u32>,
+    state: Arc<FaultState>,
 }
 
+/// Faults in registration order; the first one matching a request applies.
 #[derive(Default)]
-struct Hooks {
-    by_api: HashMap<ApiKey, Vec<Hook>>,
-}
+struct Faults(Vec<ActiveFault>);
 
-impl Hooks {
-    /// Consume the first hook registered for this API that still has firings
-    /// left, returning the control it produced.
-    fn take(&mut self, info: &RequestInfo) -> Option<Control> {
-        let hooks = self.by_api.get_mut(&info.api_key)?;
-        let hook = hooks.first_mut()?;
-        let control = (hook.apply)(info);
-        if let Some(remaining) = hook.remaining.as_mut() {
+impl Faults {
+    fn retain(&mut self, keep: impl FnMut(&ActiveFault) -> bool) {
+        self.0.retain(keep);
+    }
+
+    /// Whether any fault could match a request for `api_key`, which is when
+    /// its topics, partitions and group are worth decoding.
+    fn watches(&self, api_key: ApiKey) -> bool {
+        self.0.iter().any(|active| active.fault.api_key == api_key)
+    }
+
+    /// Fire the first fault matching `info`, returning its control.
+    fn fire(&mut self, info: &RequestInfo) -> Option<Control> {
+        let index = self.0.iter().position(|f| f.fault.matches(info))?;
+        let active = &mut self.0[index];
+        let control = active
+            .fault
+            .respond
+            .as_ref()
+            .map_or(Control::Pass, |respond| respond(info));
+        {
+            let mut observed = active.state.observed.lock();
+            if observed.len() == FAULT_OBSERVATIONS {
+                observed.pop_front();
+            }
+            observed.push_back(info.clone());
+        }
+        active.state.hits.fetch_add(1, Ordering::AcqRel);
+        active.state.fired.notify_waiters();
+        if let Some(remaining) = active.remaining.as_mut() {
             *remaining = remaining.saturating_sub(1);
             if *remaining == 0 {
-                hooks.remove(0);
+                self.0.remove(index);
             }
         }
         Some(control)
@@ -281,10 +551,14 @@ struct Shared {
     started: tokio::time::Instant,
     /// Nodes that refuse connections ([`FakeBroker::crash`]).
     crashed: Mutex<HashSet<i32>>,
+    /// How each broker is reached, by node ID.
+    listeners: Mutex<BTreeMap<i32, Listener>>,
+    /// The ID the next added broker gets.
+    next_node: AtomicI32,
     /// The serving task of every open connection, by node.
     open: Mutex<HashMap<i32, Vec<AbortHandle>>>,
     cluster: Mutex<ClusterState>,
-    hooks: Mutex<Hooks>,
+    faults: Mutex<Faults>,
     log: Mutex<Vec<RecordedRequest>>,
     sequence: AtomicU64,
     /// Next connection number.
@@ -301,9 +575,11 @@ impl Shared {
         Self {
             started: tokio::time::Instant::now(),
             crashed: Mutex::new(HashSet::new()),
+            listeners: Mutex::new(BTreeMap::new()),
+            next_node: AtomicI32::new(0),
             open: Mutex::new(HashMap::new()),
             cluster: Mutex::new(cluster),
-            hooks: Mutex::new(Hooks::default()),
+            faults: Mutex::new(Faults::default()),
             log: Mutex::new(Vec::new()),
             sequence: AtomicU64::new(0),
             connections: AtomicU64::new(0),
@@ -373,30 +649,42 @@ impl Drop for OpenConnection {
 pub struct FakeBroker {
     shared: Arc<Shared>,
     transport: Transport,
-    tasks: Vec<JoinHandle<()>>,
 }
 
 /// How clients reach the cluster.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     /// One loopback TCP listener per broker.
-    Tcp(Vec<SocketAddr>),
+    Tcp,
     /// In-memory streams; the addresses are `broker-<id>:9092`.
-    Memory(Vec<String>),
+    Memory,
+}
+
+/// Where one broker is reached.
+struct Listener {
+    /// `host:port`, as a client dials it.
+    address: String,
+    /// The bound socket, on a TCP cluster.
+    socket: Option<SocketAddr>,
+    /// The accept loop, on a TCP cluster.
+    accept: Option<AbortHandle>,
 }
 
 impl std::fmt::Debug for FakeBroker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FakeBroker")
             .field("transport", &self.transport)
+            .field("bootstrap_servers", &self.bootstrap_servers())
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for FakeBroker {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        for listener in self.shared.listeners.lock().values() {
+            if let Some(accept) = &listener.accept {
+                accept.abort();
+            }
         }
         for task in self.shared.open.lock().values().flatten() {
             task.abort();
@@ -419,39 +707,11 @@ impl FakeBroker {
     /// reconnect somewhere else, rather than being handed a different answer on
     /// the same socket.
     pub async fn start_cluster(broker_count: usize) -> Result<Self> {
-        let broker_count = broker_count.max(1);
-
-        let mut listeners = Vec::with_capacity(broker_count);
-        let mut addrs = Vec::with_capacity(broker_count);
-        for _ in 0..broker_count {
-            let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io_error)?;
-            addrs.push(listener.local_addr().map_err(io_error)?);
-            listeners.push(listener);
+        let broker = Self::empty(Transport::Tcp);
+        for _ in 0..broker_count.max(1) {
+            broker.add_node().await?;
         }
-
-        let mut cluster = ClusterState::new(broker_count);
-        for (broker, addr) in cluster.brokers.iter_mut().zip(&addrs) {
-            broker.host = addr.ip().to_string();
-            broker.port = i32::from(addr.port());
-        }
-
-        let shared = Arc::new(Shared::new(cluster));
-
-        let tasks = listeners
-            .into_iter()
-            .enumerate()
-            .map(|(index, listener)| {
-                let shared = Arc::clone(&shared);
-                let node_id = index as i32;
-                tokio::spawn(async move { accept_loop(listener, node_id, shared).await })
-            })
-            .collect();
-
-        Ok(Self {
-            shared,
-            transport: Transport::Tcp(addrs),
-            tasks,
-        })
+        Ok(broker)
     }
 
     /// Start a cluster of `broker_count` brokers that clients reach over
@@ -465,19 +725,126 @@ impl FakeBroker {
     /// can reach them, so [`FakeBroker::bootstrap_servers`] alone is not
     /// enough to connect.
     pub fn start_in_memory(broker_count: usize) -> Self {
-        let broker_count = broker_count.max(1);
-        let mut cluster = ClusterState::new(broker_count);
-        let mut addrs = Vec::with_capacity(broker_count);
-        for broker in &mut cluster.brokers {
-            broker.host = format!("broker-{}", broker.node_id);
-            broker.port = 9092;
-            addrs.push(format!("{}:{}", broker.host, broker.port));
+        let broker = Self::empty(Transport::Memory);
+        for _ in 0..broker_count.max(1) {
+            broker.add_memory_node();
         }
+        broker
+    }
+
+    fn empty(transport: Transport) -> Self {
         Self {
-            shared: Arc::new(Shared::new(cluster)),
-            transport: Transport::Memory(addrs),
-            tasks: Vec::new(),
+            shared: Arc::new(Shared::new(ClusterState::new(0))),
+            transport,
         }
+    }
+
+    /// Add a broker to the running cluster and return its node ID.
+    ///
+    /// The new broker is listed in Metadata from the next request and leads
+    /// nothing, as a broker joining a Kafka cluster does until leadership is
+    /// moved to it ([`set_leader`](Self::set_leader),
+    /// [`shuffle_leaders`](Self::shuffle_leaders)). Node IDs are never
+    /// reused.
+    ///
+    /// # Errors
+    ///
+    /// The loopback listener of a TCP cluster could not be bound.
+    pub async fn add_node(&self) -> Result<i32> {
+        if self.transport == Transport::Memory {
+            return Ok(self.add_memory_node());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io_error)?;
+        let socket = listener.local_addr().map_err(io_error)?;
+        let node_id = self.shared.next_node.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::clone(&self.shared);
+        let accept = tokio::spawn(async move { accept_loop(listener, node_id, shared).await });
+        self.register_node(
+            node_id,
+            socket.ip().to_string(),
+            socket.port(),
+            Listener {
+                address: socket.to_string(),
+                socket: Some(socket),
+                accept: Some(accept.abort_handle()),
+            },
+        );
+        Ok(node_id)
+    }
+
+    fn add_memory_node(&self) -> i32 {
+        let node_id = self.shared.next_node.fetch_add(1, Ordering::Relaxed);
+        let host = format!("broker-{node_id}");
+        let listener = Listener {
+            address: format!("{host}:9092"),
+            socket: None,
+            accept: None,
+        };
+        self.register_node(node_id, host, 9092, listener);
+        node_id
+    }
+
+    fn register_node(&self, node_id: i32, host: String, port: u16, listener: Listener) {
+        self.shared.listeners.lock().insert(node_id, listener);
+        self.shared.mutate(|state| {
+            state.brokers.push(BrokerNode {
+                node_id,
+                host,
+                port: i32::from(port),
+                rack: None,
+                online: true,
+            });
+        });
+    }
+
+    /// Remove a broker from the cluster, as decommissioning it does.
+    ///
+    /// Each partition it led moves to the lowest-numbered live in-sync
+    /// replica, or else the lowest-numbered live broker, with its leader
+    /// epoch bumped; the broker leaves every replica set. Groups and
+    /// transactional IDs it coordinated, and the controller role, move to the
+    /// lowest-numbered online broker. Its connections drop, its listener
+    /// closes, and Metadata stops listing it. Logs are cluster-wide, so no
+    /// record is lost: every broker acts as an in-sync replica.
+    ///
+    /// Use [`crash`](Self::crash) for a broker that goes away but keeps its
+    /// place in the cluster.
+    ///
+    /// # Errors
+    ///
+    /// `node_id` is not a broker of this cluster, or is its last one.
+    pub fn remove_node(&self, node_id: i32) -> Result<()> {
+        let listener = {
+            let mut listeners = self.shared.listeners.lock();
+            if !listeners.contains_key(&node_id) {
+                return Err(KrafkaError::illegal_state(format!(
+                    "fake broker: no node {node_id}"
+                )));
+            }
+            if listeners.len() == 1 {
+                return Err(KrafkaError::illegal_state(
+                    "fake broker: cannot remove the last node",
+                ));
+            }
+            listeners.remove(&node_id)
+        };
+        if let Some(accept) = listener.and_then(|l| l.accept) {
+            accept.abort();
+        }
+        self.shared.mutate(|state| state.remove_broker(node_id));
+        self.crash(node_id);
+        self.shared.crashed.lock().remove(&node_id);
+        Ok(())
+    }
+
+    /// Move partition leaders at random among the online brokers, as a
+    /// preferred-leader election after a rolling restart might.
+    ///
+    /// The same `seed` on the same cluster moves the same leaders. Every
+    /// partition whose leader changes gets a bumped leader epoch. Returns
+    /// how many partitions changed leader.
+    pub fn shuffle_leaders(&self, seed: u64) -> usize {
+        self.shared.mutate(|state| state.shuffle_leaders(seed))
     }
 
     /// A [`KafkaBuilder`](crate::KafkaBuilder) for this cluster: its
@@ -485,18 +852,19 @@ impl FakeBroker {
     /// transport.
     pub fn kafka(&self) -> crate::KafkaBuilder {
         let builder = crate::Kafka::builder(self.bootstrap_servers());
-        match &self.transport {
-            Transport::Tcp(_) => builder,
-            Transport::Memory(addrs) => {
+        match self.transport {
+            Transport::Tcp => builder,
+            Transport::Memory => {
                 let shared = Arc::downgrade(&self.shared);
-                let addrs = addrs.clone();
                 builder.connector(Arc::new(move |address: &str| {
                     let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
                     let shared = shared.upgrade().ok_or_else(refused)?;
-                    let node_id = addrs
+                    let node_id = shared
+                        .listeners
+                        .lock()
                         .iter()
-                        .position(|a| a == address)
-                        .and_then(|i| i32::try_from(i).ok())
+                        .find(|(_, l)| l.address == address)
+                        .map(|(&id, _)| id)
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::NotFound,
@@ -516,22 +884,19 @@ impl FakeBroker {
 
     /// Bootstrap string for every broker, ready to hand to a client builder.
     pub fn bootstrap_servers(&self) -> String {
-        match &self.transport {
-            Transport::Tcp(addrs) => addrs
-                .iter()
-                .map(SocketAddr::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-            Transport::Memory(addrs) => addrs.join(","),
-        }
+        self.shared
+            .listeners
+            .lock()
+            .values()
+            .map(|l| l.address.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
-    /// Address of one broker by node ID; `None` on an in-memory cluster.
+    /// Address of one broker by node ID; `None` on an in-memory cluster or
+    /// for a node that is not part of the cluster.
     pub fn broker_addr(&self, node_id: i32) -> Option<SocketAddr> {
-        match &self.transport {
-            Transport::Tcp(addrs) => addrs.get(usize::try_from(node_id).ok()?).copied(),
-            Transport::Memory(_) => None,
-        }
+        self.shared.listeners.lock().get(&node_id)?.socket
     }
 
     /// Crash a broker: drop every open connection to it and refuse new ones
@@ -551,55 +916,64 @@ impl FakeBroker {
         self.shared.crashed.lock().remove(&node_id);
     }
 
-    // -- control hooks ------------------------------------------------------
+    // -- faults -------------------------------------------------------------
 
-    /// Register a hook that applies to every request for `api_key`.
+    /// Install a fault and return its handle.
     ///
-    /// Registering a second hook for the same API queues it behind the first;
-    /// the queue is consumed in registration order as earlier hooks run out of
-    /// firings. An unlimited hook therefore blocks anything queued behind it.
-    pub fn on<F>(&self, api_key: ApiKey, hook: F)
+    /// Faults are checked in registration order and the first one matching a
+    /// request applies, so an unlimited fault shadows every later one it
+    /// overlaps.
+    pub fn inject(&self, fault: Fault) -> FaultHandle {
+        let state = Arc::new(FaultState {
+            api_key: fault.api_key,
+            hits: AtomicU64::new(0),
+            fired: Notify::new(),
+            observed: Mutex::new(VecDeque::new()),
+        });
+        self.shared.faults.lock().0.push(ActiveFault {
+            remaining: fault.times,
+            fault,
+            state: Arc::clone(&state),
+        });
+        FaultHandle {
+            state,
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+
+    /// Apply `hook` to every request for `api_key`: shorthand for
+    /// `inject(Fault::new(api_key).then_with(hook))`.
+    ///
+    /// A second hook for the same API queues behind the first and is reached
+    /// once earlier ones run out of firings, so an unlimited hook blocks
+    /// anything queued behind it.
+    pub fn on<F>(&self, api_key: ApiKey, hook: F) -> FaultHandle
     where
         F: Fn(&RequestInfo) -> Control + Send + Sync + 'static,
     {
-        self.register(api_key, hook, None);
+        self.inject(Fault::new(api_key).then_with(hook))
     }
 
-    /// Register a hook that applies to the next request for `api_key` only.
-    pub fn on_once<F>(&self, api_key: ApiKey, hook: F)
+    /// Apply `hook` to the next request for `api_key` only.
+    pub fn on_once<F>(&self, api_key: ApiKey, hook: F) -> FaultHandle
     where
         F: Fn(&RequestInfo) -> Control + Send + Sync + 'static,
     {
-        self.register(api_key, hook, Some(1));
+        self.on_times(api_key, 1, hook)
     }
 
-    /// Register a hook that applies to the next `times` requests for `api_key`.
-    pub fn on_times<F>(&self, api_key: ApiKey, times: u32, hook: F)
+    /// Apply `hook` to the next `times` requests for `api_key`.
+    pub fn on_times<F>(&self, api_key: ApiKey, times: u32, hook: F) -> FaultHandle
     where
         F: Fn(&RequestInfo) -> Control + Send + Sync + 'static,
     {
-        self.register(api_key, hook, Some(times.max(1)));
+        self.inject(Fault::new(api_key).times(times).then_with(hook))
     }
 
-    fn register<F>(&self, api_key: ApiKey, hook: F, remaining: Option<u32>)
-    where
-        F: Fn(&RequestInfo) -> Control + Send + Sync + 'static,
-    {
-        self.shared
-            .hooks
-            .lock()
-            .by_api
-            .entry(api_key)
-            .or_default()
-            .push(Hook {
-                apply: Arc::new(hook),
-                remaining,
-            });
-    }
-
-    /// Remove every registered hook.
-    pub fn clear_hooks(&self) {
-        self.shared.hooks.lock().by_api.clear();
+    /// Remove every fault, including the hooks `on` and its siblings
+    /// installed. Their handles keep their hits.
+    pub fn clear_faults(&self) {
+        self.shared.faults.lock().0.clear();
     }
 
     // -- observation --------------------------------------------------------
@@ -753,14 +1127,7 @@ impl FakeBroker {
     pub fn set_leader(&self, topic: &str, partition: i32, node_id: i32) -> bool {
         self.with_state(|cluster| match cluster.partition_mut(topic, partition) {
             Some(p) => {
-                p.leader = node_id;
-                p.leader_epoch += 1;
-                if !p.replicas.contains(&node_id) {
-                    p.replicas.push(node_id);
-                }
-                if !p.isr.contains(&node_id) {
-                    p.isr.push(node_id);
-                }
+                p.move_leader(node_id);
                 true
             }
             None => false,
@@ -959,6 +1326,26 @@ impl FakeBroker {
             .lock()
             .api_version_overrides
             .insert(api_key, (min_version, max_version));
+    }
+
+    /// Advertise the API versions a real Kafka release does.
+    ///
+    /// Each API is advertised over the range the release's recorded
+    /// `ApiVersions` answer and this broker both cover. An API the release
+    /// does not advertise, or that this broker serves only at versions the
+    /// release lacks, is not advertised at all, so the client's own
+    /// negotiation takes its older-broker path. Under
+    /// [`KafkaVersion::V3_9`] that is the classic group protocol and TV1
+    /// transactions; `TxnOffsetCommit` and `UpdateFeatures` are then not
+    /// advertised, because this broker serves them only at versions 3.9
+    /// predates.
+    ///
+    /// Ranges set with [`set_api_versions`](Self::set_api_versions) are
+    /// clipped the same way. Finalized features stay as the test sets them.
+    /// The recordings come from brokers without a client-telemetry plugin,
+    /// so the telemetry APIs are not advertised either.
+    pub fn emulate(&self, version: KafkaVersion) {
+        self.shared.mutate(|state| state.emulated = Some(version));
     }
 
     /// Act as a cluster with a client-telemetry plugin holding `subscription`
@@ -1328,14 +1715,28 @@ where
         let api_key = header.api_key;
 
         let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed);
-        let info = RequestInfo {
+        let mut info = RequestInfo {
             api_key,
             api_version: header.api_version,
             correlation_id: header.correlation_id,
             client_id: header.client_id.clone(),
             node_id,
             api_call_index: shared.api_call_index(api_key),
+            topics: Vec::new(),
+            partitions: Vec::new(),
+            group: None,
         };
+        if shared.faults.lock().watches(api_key) {
+            let scope = handlers::request_scope(
+                api_key,
+                header.api_version,
+                &frame,
+                &shared.cluster.lock(),
+            );
+            info.topics = scope.topics;
+            info.partitions = scope.partitions;
+            info.group = scope.group;
+        }
         shared.record(RecordedRequest {
             api_key,
             api_version: header.api_version,
@@ -1379,7 +1780,7 @@ where
             }
         }
 
-        let mut control = shared.hooks.lock().take(&info).unwrap_or(Control::Pass);
+        let mut control = shared.faults.lock().fire(&info).unwrap_or(Control::Pass);
         control = run_delays(control).await;
 
         let mut body = BytesMut::new();
@@ -1587,60 +1988,50 @@ mod unit_tests {
     use super::*;
     use bytes::Buf;
 
-    #[test]
-    fn once_hooks_fire_exactly_once_then_fall_through() {
-        let mut hooks = Hooks::default();
-        hooks
-            .by_api
-            .entry(ApiKey::Metadata)
-            .or_default()
-            .push(Hook {
-                apply: Arc::new(|_| Control::Error(ErrorCode::NotController)),
-                remaining: Some(1),
-            });
-
-        let info = RequestInfo {
-            api_key: ApiKey::Metadata,
+    fn info(api_key: ApiKey) -> RequestInfo {
+        RequestInfo {
+            api_key,
             api_version: 8,
             correlation_id: 1,
             client_id: None,
             node_id: 0,
             api_call_index: 0,
-        };
+            topics: Vec::new(),
+            partitions: Vec::new(),
+            group: None,
+        }
+    }
+
+    #[test]
+    fn once_hooks_fire_exactly_once_then_fall_through() {
+        let broker = FakeBroker::start_in_memory(1);
+        broker.on_once(ApiKey::Metadata, |_| {
+            Control::Error(ErrorCode::NotController)
+        });
+        let mut faults = broker.shared.faults.lock();
+        let info = info(ApiKey::Metadata);
 
         assert!(matches!(
-            hooks.take(&info),
+            faults.fire(&info),
             Some(Control::Error(ErrorCode::NotController))
         ));
-        assert!(hooks.take(&info).is_none(), "the hook must not fire twice");
+        assert!(faults.fire(&info).is_none(), "the hook must not fire twice");
     }
 
     #[test]
     fn queued_hooks_are_consumed_in_registration_order() {
-        let mut hooks = Hooks::default();
-        let entry = hooks.by_api.entry(ApiKey::Produce).or_default();
-        entry.push(Hook {
-            apply: Arc::new(|_| Control::Error(ErrorCode::NotLeaderForPartition)),
-            remaining: Some(2),
+        let broker = FakeBroker::start_in_memory(1);
+        broker.on_times(ApiKey::Produce, 2, |_| {
+            Control::Error(ErrorCode::NotLeaderForPartition)
         });
-        entry.push(Hook {
-            apply: Arc::new(|_| Control::Disconnect),
-            remaining: Some(1),
-        });
+        broker.on_once(ApiKey::Produce, |_| Control::Disconnect);
+        let mut faults = broker.shared.faults.lock();
+        let info = info(ApiKey::Produce);
 
-        let info = RequestInfo {
-            api_key: ApiKey::Produce,
-            api_version: 8,
-            correlation_id: 1,
-            client_id: None,
-            node_id: 0,
-            api_call_index: 0,
-        };
-
-        assert!(matches!(hooks.take(&info), Some(Control::Error(_))));
-        assert!(matches!(hooks.take(&info), Some(Control::Error(_))));
-        assert!(matches!(hooks.take(&info), Some(Control::Disconnect)));
-        assert!(hooks.take(&info).is_none());
+        assert!(matches!(faults.fire(&info), Some(Control::Error(_))));
+        assert!(matches!(faults.fire(&info), Some(Control::Error(_))));
+        assert!(matches!(faults.fire(&info), Some(Control::Disconnect)));
+        assert!(faults.fire(&info).is_none());
     }
 
     /// The header round-trip must agree with the client's encoder for both a

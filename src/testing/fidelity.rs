@@ -1384,3 +1384,224 @@ async fn share_rejects_unordered_or_overlapping_ranges_atomically() {
         ErrorCode::None
     );
 }
+
+// ---------------------------------------------------------------------------
+// Node churn
+//
+// Basis: a KRaft controller that unregisters a broker drops it from the
+// Metadata broker list and elects a new leader from the in-sync replicas of
+// every partition it led, bumping the leader epoch; a new broker registers
+// leading nothing until a reassignment or election moves leadership to it.
+// Named limitations: logs are cluster-wide, so every broker acts as an
+// in-sync replica and no removal loses data or leaves a partition offline;
+// a removed broker leaves the replica sets instead of being listed as an
+// offline replica.
+// ---------------------------------------------------------------------------
+
+async fn metadata(broker: &FakeBroker, node_id: i32, topic: &str) -> MetadataResponse {
+    let mut raw = Raw::connect(broker, node_id).await;
+    let mut body = raw
+        .send(ApiKey::Metadata, 12, |buf| {
+            crate::protocol::MetadataRequest::for_topics(vec![topic])
+                .encode_versioned(12, buf)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    MetadataResponse::decode_versioned(12, &mut body).unwrap()
+}
+
+/// `(leader, epoch)` per partition, in partition order.
+fn leaders(metadata: &MetadataResponse, topic: &str) -> Vec<(i32, i32)> {
+    let mut partitions = metadata.find_topic(topic).unwrap().partitions.clone();
+    partitions.sort_by_key(|p| p.partition_index);
+    partitions
+        .iter()
+        .map(|p| (p.leader_id, p.leader_epoch))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_removed_node_leaves_metadata_and_its_leaderships_move() {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.create_topic("t", 3);
+    broker.set_group_coordinator("g", 1);
+    assert_eq!(
+        leaders(&metadata(&broker, 0, "t").await, "t"),
+        vec![(0, 0), (1, 0), (2, 0)]
+    );
+    let mut stale = Raw::connect(&broker, 1).await;
+    let removed = broker.broker_addr(1).unwrap();
+
+    broker.remove_node(1).unwrap();
+
+    let after = metadata(&broker, 0, "t").await;
+    let mut nodes: Vec<i32> = after.brokers.iter().map(|b| b.node_id).collect();
+    nodes.sort_unstable();
+    assert_eq!(nodes, vec![0, 2], "Metadata no longer lists the node");
+    assert_eq!(
+        leaders(&after, "t"),
+        vec![(0, 0), (0, 1), (2, 0)],
+        "only the partition node 1 led moves, with a bumped epoch"
+    );
+    assert!(
+        after
+            .find_topic("t")
+            .unwrap()
+            .partitions
+            .iter()
+            .all(|p| !p.replica_nodes.contains(&1) && !p.isr_nodes.contains(&1))
+    );
+    assert_eq!(broker.with_state(|s| s.group_coordinator("g")), 0);
+    assert!(
+        stale.send(ApiKey::Metadata, 12, |_| {}).await.is_none(),
+        "the node's connections drop"
+    );
+    assert!(broker.broker_addr(1).is_none());
+    assert!(!broker.bootstrap_servers().contains(&removed.to_string()));
+
+    assert!(
+        broker.remove_node(1).is_err(),
+        "an unknown node is an error"
+    );
+    broker.remove_node(0).unwrap();
+    assert_eq!(broker.with_state(|s| s.controller_id), 2);
+    assert!(broker.remove_node(2).is_err(), "the last node stays");
+}
+
+#[tokio::test]
+async fn an_added_node_is_listed_and_leads_nothing() {
+    let broker = FakeBroker::start_cluster(1).await.unwrap();
+    broker.create_topic("t", 2);
+    let node = broker.add_node().await.unwrap();
+    assert_eq!(node, 1);
+    assert_eq!(broker.bootstrap_servers().split(',').count(), 2);
+
+    let metadata = metadata(&broker, node, "t").await;
+    assert!(metadata.brokers.iter().any(|b| b.node_id == node));
+    assert_eq!(leaders(&metadata, "t"), vec![(0, 0), (0, 0)]);
+
+    broker.remove_node(node).unwrap();
+    assert_eq!(broker.add_node().await.unwrap(), 2, "IDs are not reused");
+}
+
+#[tokio::test]
+async fn shuffled_leaders_follow_the_seed_and_bump_only_moved_epochs() {
+    let shuffle = |seed| async move {
+        let broker = FakeBroker::start_cluster(3).await.unwrap();
+        broker.create_topic("t", 6);
+        let before = leaders(&metadata(&broker, 0, "t").await, "t");
+        let moved = broker.shuffle_leaders(seed);
+        let after = leaders(&metadata(&broker, 0, "t").await, "t");
+        (before, moved, after)
+    };
+    let (before, moved, after) = shuffle(7).await;
+    assert_eq!(
+        shuffle(7).await.2,
+        after,
+        "the same seed moves the same leaders"
+    );
+    assert!(moved > 0);
+    let mut changed = 0;
+    for ((old_leader, old_epoch), (leader, epoch)) in before.iter().zip(&after) {
+        if old_leader == leader {
+            assert_eq!(epoch, old_epoch, "an unmoved leader keeps its epoch");
+        } else {
+            assert_eq!(*epoch, old_epoch + 1, "a moved leader bumps its epoch");
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, moved);
+}
+
+// ---------------------------------------------------------------------------
+// Release presets
+//
+// Basis: the ApiVersions v0 answers of apache/kafka 3.9.0 and 4.0.0 recorded
+// in `presets.rs`. Named limitation: an API this broker serves only at
+// versions the release lacks is not advertised.
+// ---------------------------------------------------------------------------
+
+async fn advertised(broker: &FakeBroker) -> Vec<(ApiKey, i16, i16)> {
+    let mut raw = Raw::connect(broker, 0).await;
+    let mut body = raw
+        .send(ApiKey::ApiVersions, 3, |buf| {
+            crate::protocol::ApiVersionsRequest::new()
+                .encode_v3(buf)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    crate::protocol::ApiVersionsResponse::decode_v3(&mut body)
+        .unwrap()
+        .api_keys
+        .iter()
+        .map(|v| (v.api_key, v.min_version, v.max_version))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_preset_advertises_only_what_the_release_and_the_broker_share() {
+    use super::KafkaVersion;
+
+    let broker = FakeBroker::start().await.unwrap();
+    let served = advertised(&broker).await;
+    for version in [KafkaVersion::V3_9, KafkaVersion::V4_0] {
+        broker.emulate(version);
+        let emulated = advertised(&broker).await;
+        assert!(!emulated.is_empty());
+        for &(api_key, min, max) in &emulated {
+            let (r_min, r_max) = version
+                .range(api_key.to_i16())
+                .unwrap_or_else(|| panic!("{version:?} never advertised {api_key:?}"));
+            let &(_, s_min, s_max) = served.iter().find(|(k, _, _)| *k == api_key).unwrap();
+            assert!(min <= max, "{api_key:?}");
+            assert!(
+                r_min <= min && max <= r_max,
+                "{version:?} {api_key:?} {min}..{max} outside the recording {r_min}..{r_max}"
+            );
+            assert!(
+                s_min <= min && max <= s_max,
+                "{api_key:?} outside the served range"
+            );
+        }
+        for &(api_key, s_min, s_max) in &served {
+            let shared = version
+                .range(api_key.to_i16())
+                .is_some_and(|(r_min, r_max)| s_min.max(r_min) <= s_max.min(r_max));
+            assert_eq!(
+                emulated.iter().any(|(k, _, _)| *k == api_key),
+                shared,
+                "{version:?} {api_key:?}"
+            );
+        }
+    }
+
+    broker.emulate(KafkaVersion::V3_9);
+    let v3_9 = advertised(&broker).await;
+    let range = |key| {
+        v3_9.iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|&(_, a, b)| (a, b))
+    };
+    assert_eq!(range(ApiKey::Produce), Some((10, 11)), "no TV2 Produce v12");
+    assert_eq!(range(ApiKey::EndTxn), Some((3, 4)), "no TV2 EndTxn v5");
+    assert_eq!(range(ApiKey::ConsumerGroupHeartbeat), None, "no KIP-848 v1");
+    assert_eq!(range(ApiKey::ShareFetch), None, "no share groups");
+    assert_eq!(range(ApiKey::TxnOffsetCommit), None, "served only at v5");
+
+    broker.emulate(KafkaVersion::V4_0);
+    let v4_0 = advertised(&broker).await;
+    let range = |key| {
+        v4_0.iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|&(_, a, b)| (a, b))
+    };
+    assert_eq!(range(ApiKey::Produce), Some((10, 12)));
+    assert_eq!(range(ApiKey::ConsumerGroupHeartbeat), Some((1, 1)));
+    assert_eq!(
+        range(ApiKey::ShareFetch),
+        None,
+        "share groups are 4.1 and later"
+    );
+}

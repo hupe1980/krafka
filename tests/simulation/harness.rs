@@ -180,7 +180,7 @@ where
         if finished.is_err() {
             history.not_terminated(RUN_LIMIT);
         }
-        sim.broker.clear_hooks();
+        sim.broker.clear_faults();
         for node in 0..i32::try_from(brokers).expect("broker count fits i32") {
             sim.broker.restart(node);
         }
