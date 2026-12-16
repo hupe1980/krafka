@@ -13,6 +13,8 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.36.0] — 2026-12-16
+
 ### Breaking
 
 - Consumer groups default to `GroupProtocol::Auto`: KIP-848 where the
@@ -2017,7 +2019,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.35.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.36.0...HEAD
+[0.36.0]: https://github.com/hupe1980/krafka/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/hupe1980/krafka/compare/v0.34.1...v0.35.0
 [0.34.1]: https://github.com/hupe1980/krafka/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/hupe1980/krafka/compare/v0.33.1...v0.34.0
