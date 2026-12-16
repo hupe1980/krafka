@@ -1829,8 +1829,13 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let endpoint = format!("https://127.0.0.1:{port}/token");
-        let error = provider_for(&endpoint, true)
+        // Windows retries a refused SYN for about two seconds before reporting
+        // it, so this test waits longer than the shared 500 ms.
+        let error = OidcTokenProvider::builder(format!("https://127.0.0.1:{port}/token"))
+            .credentials(ClientCredentials::secret("id", "SENTINEL-SECRET"))
+            .request_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
             .fetch_token()
             .await
             .unwrap_err();
