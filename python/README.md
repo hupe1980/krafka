@@ -1,8 +1,9 @@
 # krafka
 
-An asyncio Apache Kafka client for Python, backed by the Rust crate
-[krafka](https://crates.io/crates/krafka): producer, transactions, consumer groups, topic
-administration and an in-process fake broker for tests.
+An async Apache Kafka client for Python, written in Rust, with no librdkafka:
+`krafka` is an asyncio producer, transactional producer, consumer (classic and KIP-848 groups),
+admin client and in-process fake broker, built on the Rust crate
+[krafka](https://crates.io/crates/krafka). It supports Apache Kafka 3.9+ and Redpanda.
 
 - **asyncio-native.** Every call is a coroutine. The client runs on a Tokio runtime without
   holding the GIL, so the event loop never blocks on Kafka.
@@ -70,6 +71,14 @@ async with krafka.TransactionalProducer(config, "orders-tx") as producer:
     async with producer.transaction():  # commits, or aborts if the block raises
         await producer.send("orders", b"payload")
         await producer.send_offsets({("input", 0): next_offset}, consumer)
+```
+
+## Admin
+
+```python
+async with krafka.AdminClient(config) as admin:
+    await admin.create_topics([krafka.NewTopic("orders", partitions=3, replication_factor=3)])
+    print(await admin.list_topics())
 ```
 
 ## Errors
