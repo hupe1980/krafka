@@ -149,7 +149,7 @@ def main() -> int:
                 failures.append((rel, m.group(1), text[: m.start()].count("\n") + 1))
 
         # Only the runnable cookbook adapter uses the schemreg builder.
-        external = {"registry", "schema", "try_encode_ser", "try_encode_ser_with_header"}
+        external = {"registry", "schema", "placement", "try_encode"}
         for m in re.finditer(r"^\s*\.(\w+)\(", text, re.M):
             if doc.name == "cookbook.md" and m.group(1) in external:
                 continue

@@ -421,60 +421,57 @@ the read side is [Build an in-memory table from a compacted topic](#build-an-in-
 
 ## Use a schema registry
 
-Use [schemreg](https://crates.io/crates/schemreg/0.11.0) 0.11.0 with its `avro`
+Use [schemreg](https://crates.io/crates/schemreg) 0.12 with its `avro`
 feature, `serde` with `derive`, and `bytes` 1. The
 [runnable example](https://github.com/hupe1980/krafka/tree/main/examples/schemreg)
-uses an in-memory registry and krafka’s fake broker. It adapts the
-[schemreg 0.11.0 example](https://github.com/hupe1980/schemreg/blob/v0.11.0/examples/krafka/src/main.rs)
-and sends real records through `TypedProducer` in both framing modes.
+uses an in-memory registry and krafka’s fake broker, and sends records through
+`TypedProducer` with the schema ID in a prefix and in a header.
 
 ```sh
 cargo run --locked --manifest-path examples/schemreg/Cargo.toml
 ```
 
-### Prepare the producer
+### The adapter
 
-Build an `AvroSchemaEncoder` with your registry and writer schema. Call
-`encoder.prepare("orders", EncodeTarget::Value).await?` on that same
-encoder before moving it into `AvroValue`. Prepare each subject you send to.
-Resolution follows your registration policy. A cache miss in the synchronous
-hook returns `SchemaRegError::NotCached` before the adapter maps it to
-`Serialization`. Repeating a send alone cannot populate that cache.
-
-Set `header: true` to put the ID in `__value_schema_id`, or `false` to
-prefix the payload. This adapter is for **values**. For keys use
-`EncodeTarget::Key` throughout.
+krafka's serializer hook is synchronous and hands over the record's headers.
+schemreg's `try_encode` frames a value from the encoder's cache and keeps the
+schema-ID header in sync: a prefix encoding removes a `__value_schema_id`
+header copied from an upstream record, a header encoding replaces it.
+`RegistryHeaders` lets it edit `krafka::Headers`.
 
 ```rust
 use bytes::Bytes;
 use krafka::{Headers, KrafkaError};
 use krafka::serdes::Serializer;
-use schemreg::{AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, Result,
+use schemreg::{AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, RecordHeaders, Result,
     SchemaRegError, SchemaRegistryClient, WireRecord};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Order { quantity: i32 }
 
-struct AvroValue<C> {
-    encoder: AvroSchemaEncoder<C>,
-    header: bool,
-}
+/// The encoder's placement decides between a prefix and a header.
+struct AvroValue<C>(AvroSchemaEncoder<C>);
 
 impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C> {
     fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
-        let target = EncodeTarget::Value;
-        if self.header {
-            let frame = self
-                .encoder
-                .try_encode_ser_with_header(value, topic, target)
-                .map_err(registry_error)?;
-            headers.append(frame.header_name, Some(frame.header_value));
-            Ok(frame.payload)
-        } else {
-            self.encoder
-                .try_encode_ser(value, topic, target)
-                .map_err(registry_error)
-        }
+        self.0
+            .try_encode(value, topic, EncodeTarget::Value, RegistryHeaders(headers))
+            .map_err(registry_error)
+    }
+}
+
+/// Lets the encoder replace or remove the record's schema-id header.
+struct RegistryHeaders<'a>(&'a mut Headers);
+
+impl RecordHeaders for RegistryHeaders<'_> {
+    fn remove_header(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    fn push_header(&mut self, name: &'static str, value: Bytes) {
+        self.0.append(name, Some(value));
+    }
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).flatten().map(Bytes::as_ref)
     }
 }
 
@@ -491,43 +488,43 @@ async fn decode_order<C: SchemaRegistryClient>(
     headers: &Headers,
     payload: Bytes,
 ) -> Result<Order> {
-    let wire = WireRecord::from_headers(
+    let wire = WireRecord::from_header_iter(
         EncodeTarget::Value,
         payload,
-        headers
-            .iter()
-            .filter_map(|(name, value)| Some((name, value?))),
+        headers.iter().map(|(name, value)| (name, value.map(Bytes::as_ref))),
     );
-    decoder.decode_de(wire).await
+    decoder.decode(wire).await
 }
 ```
 
-For a connected `kafka` handle, a shared registry client and the Avro
-schema string `SCHEMA`, prepare the subject before the first send.
+### Prepare the producer
+
+Build the encoder with your registry, writer schema and placement, and
+`prepare` each subject before the first send: the hook cannot reach the
+registry, so a cold subject fails with `SchemaRegError::NotCached`, mapped to
+`Serialization`. For keys use `EncodeTarget::Key` throughout.
 
 ```rust
 use krafka::producer::TypedProducer;
 use krafka::serdes::Utf8;
+use schemreg::SchemaIdPlacement;
 
 let encoder = AvroSchemaEncoder::builder()
     .registry(registry.clone())
     .schema(SCHEMA)
+    .placement(SchemaIdPlacement::Header) // or Prefix, the default
     .build()?;
 encoder.prepare("orders", EncodeTarget::Value).await?;
-let producer = TypedProducer::new(
-    kafka.producer().build().await?,
-    Utf8,
-    AvroValue { encoder, header: true },
-);
+let producer = TypedProducer::new(kafka.producer().build().await?, Utf8, AvroValue(encoder));
 let order = Order { quantity: 3 };
 let _ = producer.record("orders").key("id").value(&order).send().await?;
 producer.close().await?;
 ```
 
-### Decode a cold writer ID
+### Decode
 
-With a byte consumer, decode after polling. Reuse the decoder so each
-writer ID is fetched once while cached. Handle tombstones separately.
+With a byte consumer, decode after polling. Reuse the decoder so each writer
+ID is fetched once.
 
 ```rust
 let decoder = AvroSchemaDecoder::new(registry.clone());
@@ -538,9 +535,7 @@ for record in consumer.poll(std::time::Duration::from_secs(1)).await? {
 }
 ```
 
-Polling advances the byte consumer’s position before decoding. If you need
-a decode failure to hold the position, use the async typed hook instead.
-Keep `poll` if you prefer to decode after fetching a batch.
+To keep a record in place when its decode fails, use the async typed hook:
 
 ```rust
 use krafka::serdes::TypedDeserializer;
@@ -564,20 +559,14 @@ impl<C: SchemaRegistryClient> TypedDeserializer for Orders<C> {
 }
 ```
 
-Use `consumer.typed(Raw, Orders(AvroSchemaDecoder::new(registry)))` after
-subscribing. The resulting [typed consumer](@/docs/consumer.md#typed-keys-and-values)
-keeps byte keys. `WireRecord::from_headers` selects the last matching
-non-null header from this iterator. Without one the decoder reads the
-payload prefix. `decode_de` resolves unseen writer IDs asynchronously and
-reuses cached schemas. Use `try_decode_de` only for cache-only decoding.
-On `NotCached`, populate the cache before retrying.
+`consumer.typed(Raw, Orders(AvroSchemaDecoder::new(registry)))` returns a
+[typed consumer](@/docs/consumer.md#typed-keys-and-values) with byte keys.
+The decoder reads the last `__value_schema_id` header, or the payload prefix
+without one, and fetches an unseen writer schema once.
 
-If the registry is temporarily unavailable, the adapter preserves retry
-classification. Check `is_retriable()` before deciding to
-[skip a record](@/docs/errors.md#handling-poll-errors). Set a deadline
-on registry requests and use bounded backoff. Stop on authorization or
-configuration failures. This adapter can wrap several failures as
-`Serialization`, so that variant alone cannot identify malformed input.
+A registry outage maps to a retriable `Network` error, anything else to
+`Serialization`. Check `is_retriable()` before deciding to
+[skip a record](@/docs/errors.md#handling-poll-errors).
 
 ### Beyond schemas
 

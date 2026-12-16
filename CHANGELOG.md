@@ -59,8 +59,9 @@ not a complete record.
 - `Headers` is a type, no longer `Vec<(String, Option<Bytes>)>`. Its keys
   are `HeaderKey`s that borrow the fetched bytes. `iter()` and `&headers`
   yield `(&str, Option<&Bytes>)`. Use `append(key, value)` instead of
-  `push((key, value))`, `get`, `get_str` and `get_all` for lookups, and
-  `Headers::from(vec)` or `collect()` to build from pairs.
+  `push((key, value))`, `remove(key)` to drop a key, `get`, `get_str` and
+  `get_all` for lookups, and `Headers::from(vec)` or `collect()` to build
+  from pairs.
   `Record::header`, `Record::null_header`, `TypedRecord::header` and
   `TypedRecord::null_header` take `impl Into<HeaderKey>` (`&'static str` or
   `String`). `ConsumerRecord::header`, `header_str` and `headers_by_key` are

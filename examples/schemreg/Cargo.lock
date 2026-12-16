@@ -865,9 +865,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "schemreg"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1775f9790237dd3936e0987e164556ec3d2bc62395649e4ea4b67592dc3fdc6"
+checksum = "a23bb9f6414158d9907e90d211600e9ff3cba6aea09dcd21c62224c10da3a6d2"
 dependencies = [
  "apache-avro",
  "bytes",

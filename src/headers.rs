@@ -197,6 +197,13 @@ impl Headers {
         self.0.push((key.into(), value));
     }
 
+    /// Remove every header named `key`; whether any was removed.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(k, _)| *k != key);
+        self.0.len() != before
+    }
+
     /// The headers as stored, for encoding.
     #[inline]
     pub(crate) fn entries(&self) -> &[(HeaderKey, Option<Bytes>)] {
@@ -297,6 +304,18 @@ mod tests {
         headers.append("k", None);
         assert_eq!(headers.len(), 1);
         assert!(!headers.is_empty());
+    }
+
+    #[test]
+    fn remove_drops_every_header_with_the_key() {
+        let mut headers = Headers::new();
+        headers.append("id", None);
+        headers.append("other", Some(Bytes::from_static(b"x")));
+        headers.append("id", Some(Bytes::from_static(b"v")));
+        assert!(headers.remove("id"));
+        assert!(!headers.remove("id"));
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get_str("other"), Some("x"));
     }
 
     #[test]

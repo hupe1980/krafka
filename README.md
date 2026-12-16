@@ -215,7 +215,7 @@ A decode error leaves the record in place for a retry. The
 [cookbook](https://hupe1980.github.io/krafka/docs/cookbook/#process-partitions-concurrently-and-commit-what-finished)
 keeps partitions in order and shuts down cleanly. The
 [Avro example](examples/schemreg/) pairs typed decoding with `TypedProducer`
-and schemreg 0.11.0.
+and schemreg 0.12.
 
 `poll(timeout)` returns a batch. A partition's position is the next record to
 hand out; `commit()` commits the positions, `commit_offsets(offsets)` the

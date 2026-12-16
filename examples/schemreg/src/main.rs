@@ -9,8 +9,9 @@ use krafka::serdes::{Raw, Serializer, TypedDeserializer, Utf8};
 use krafka::testing::FakeBroker;
 use krafka::{Headers, Kafka, KrafkaError};
 use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, Result, Schema, SchemaId, SchemaReference,
-    SchemaRegError, SchemaRegistryClient, SchemaType, SchemaVersion, WireRecord,
+    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, RecordHeaders, Result, Schema, SchemaId,
+    SchemaIdPlacement, SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType,
+    SchemaVersion, WireRecord,
 };
 
 const SCHEMA: &str =
@@ -21,26 +22,29 @@ struct Order {
     quantity: i32,
 }
 
-struct AvroValue<C> {
-    encoder: AvroSchemaEncoder<C>,
-    header: bool,
-}
+/// The encoder's placement decides between a prefix and a header.
+struct AvroValue<C>(AvroSchemaEncoder<C>);
 
 impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C> {
     fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
-        let target = EncodeTarget::Value;
-        if self.header {
-            let frame = self
-                .encoder
-                .try_encode_ser_with_header(value, topic, target)
-                .map_err(registry_error)?;
-            headers.append(frame.header_name, Some(frame.header_value));
-            Ok(frame.payload)
-        } else {
-            self.encoder
-                .try_encode_ser(value, topic, target)
-                .map_err(registry_error)
-        }
+        self.0
+            .try_encode(value, topic, EncodeTarget::Value, RegistryHeaders(headers))
+            .map_err(registry_error)
+    }
+}
+
+/// Lets the encoder replace or remove the record's schema-id header.
+struct RegistryHeaders<'a>(&'a mut Headers);
+
+impl RecordHeaders for RegistryHeaders<'_> {
+    fn remove_header(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    fn push_header(&mut self, name: &'static str, value: Bytes) {
+        self.0.append(name, Some(value));
+    }
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).flatten().map(Bytes::as_ref)
     }
 }
 
@@ -57,14 +61,12 @@ async fn decode_order<C: SchemaRegistryClient>(
     headers: &Headers,
     payload: Bytes,
 ) -> Result<Order> {
-    let wire = WireRecord::from_headers(
+    let wire = WireRecord::from_header_iter(
         EncodeTarget::Value,
         payload,
-        headers
-            .iter()
-            .filter_map(|(name, value)| Some((name, value?))),
+        headers.iter().map(|(name, value)| (name, value.map(Bytes::as_ref))),
     );
-    decoder.decode_de(wire).await
+    decoder.decode(wire).await
 }
 
 struct Orders<C>(AvroSchemaDecoder<C>);
@@ -127,21 +129,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     consumer.assign("orders", vec![0]).await?;
     consumer.seek("orders", 0, 0).await?;
 
-    for (header, quantities) in [(false, [1, 2]), (true, [3, 4])] {
+    for (placement, quantities) in [
+        (SchemaIdPlacement::Prefix, [1, 2]),
+        (SchemaIdPlacement::Header, [3, 4]),
+    ] {
         let encoder = AvroSchemaEncoder::builder()
             .registry(registry.clone())
             .schema(SCHEMA)
+            .placement(placement)
             .build()?;
         let order = Order { quantity: 3 };
         assert!(matches!(
-            encoder.try_encode_ser(&order, "orders", EncodeTarget::Value),
+            encoder.try_encode(&order, "orders", EncodeTarget::Value, ()),
             Err(SchemaRegError::NotCached(_))
         ));
         encoder.prepare("orders", EncodeTarget::Value).await?;
         let producer = TypedProducer::new(
             kafka.producer().build().await?,
             Utf8,
-            AvroValue { encoder, header },
+            AvroValue(encoder),
         );
         for quantity in quantities {
             let order = Order { quantity };
@@ -149,6 +155,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .record("orders")
                 .key("id")
                 .value(&order)
+                // Copied from an upstream record: the encoder removes or replaces it.
+                .header("__value_schema_id", Bytes::from_static(b"stale"))
                 .send()
                 .await?;
         }

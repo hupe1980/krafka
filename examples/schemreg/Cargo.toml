@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 krafka = { path = "../..", features = ["test-broker"] }
-schemreg = { version = "0.11", features = ["avro"] }
+schemreg = { version = "0.12", features = ["avro"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
