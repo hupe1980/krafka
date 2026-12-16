@@ -882,3 +882,87 @@ fn a_hand_edit_to_the_region_is_drift() {
     assert_ne!(with_region(&edited, &guide_table()).unwrap(), edited);
     assert_eq!(with_region(&page, &guide_table()).unwrap(), page);
 }
+
+#[test]
+#[cfg(feature = "oauth-oidc")]
+fn assertion_keys_select_client_assertion_or_the_jwt_bearer_grant() {
+    let base = [
+        ("security.protocol", "SASL_SSL"),
+        ("sasl.mechanism", "OAUTHBEARER"),
+        (
+            "sasl.oauthbearer.token.endpoint.url",
+            "https://idp.example/token",
+        ),
+        ("sasl.oauthbearer.assertion.file", "/var/run/secrets/jwt"),
+    ];
+    for extra in [
+        &[][..],
+        &[("sasl.oauthbearer.client.credentials.client.id", "app")][..],
+        &[(
+            "sasl.oauthbearer.jwt.retriever.class",
+            "org.apache.kafka.common.security.oauthbearer.JwtBearerJwtRetriever",
+        )][..],
+        &[
+            (
+                "sasl.oauthbearer.jwt.retriever.class",
+                "org.apache.kafka.common.security.oauthbearer.JwtBearerJwtRetriever",
+            ),
+            ("sasl.oauthbearer.client.credentials.client.id", "app"),
+            ("sasl.oauthbearer.client.credentials.client.secret", "s"),
+        ][..],
+    ] {
+        let mut all = base.to_vec();
+        all.extend_from_slice(extra);
+        let config = auth(&all).unwrap();
+        assert!(config.oauthbearer_provider().is_some(), "{extra:?}");
+    }
+
+    let mut both = base.to_vec();
+    both.push((
+        "sasl.oauthbearer.client.credentials.client.secret",
+        "s3cr3t-sentinel",
+    ));
+    let err = auth(&both).unwrap_err().to_string();
+    assert!(err.contains("not both"), "{err}");
+    assert!(!err.contains("s3cr3t-sentinel"), "{err}");
+
+    let err = auth(&[
+        ("security.protocol", "SASL_SSL"),
+        ("sasl.mechanism", "OAUTHBEARER"),
+        (
+            "sasl.oauthbearer.token.endpoint.url",
+            "https://idp.example/token",
+        ),
+        (
+            "sasl.oauthbearer.jwt.retriever.class",
+            "org.apache.kafka.common.security.oauthbearer.JwtBearerJwtRetriever",
+        ),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("sasl.oauthbearer.assertion.file"),
+        "{err}"
+    );
+
+    let mut unknown = base.to_vec();
+    unknown.push((
+        "sasl.oauthbearer.jwt.retriever.class",
+        "com.example.Retriever",
+    ));
+    assert!(auth(&unknown).is_err());
+}
+
+#[test]
+fn local_assertion_signing_keys_are_refused_with_the_pre_signed_route() {
+    for key in [
+        "sasl.oauthbearer.assertion.private.key.file",
+        "sasl.oauthbearer.assertion.algorithm",
+        "sasl.oauthbearer.assertion.claim.iss",
+    ] {
+        let err = handle().set(key, "x").unwrap_err().to_string();
+        assert!(
+            err.contains("sasl.oauthbearer.assertion.file"),
+            "{key}: {err}"
+        );
+    }
+}

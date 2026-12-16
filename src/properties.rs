@@ -698,6 +698,8 @@ fn acquire_mode(key: &str, value: &str) -> Result<AcquireMode> {
 
 const NO_JAVA_CLASSES: &str =
     "krafka loads no Java classes; register the Rust implementation on the builder in code";
+const PRE_SIGNED: &str = "krafka does not sign assertions: write the signed JWT to the file named by \
+     sasl.oauthbearer.assertion.file, which is re-read on every token request";
 const PEM_ONLY: &str = "krafka reads PEM only: convert the JKS or PKCS#12 store with keytool \
      and openssl, then use ssl.truststore.certificates or ssl.keystore.certificate.chain and \
      ssl.keystore.key, or the librdkafka ssl.*.location files";
@@ -739,6 +741,12 @@ static ROWS: &[Row] = &[
         aliases: &[],
         target: Target::Handle(|b, k, v| Ok(b.metadata_topic_cache_ttl(Some(millis(k, v)?)))),
         doc: "`KafkaBuilder::metadata_topic_cache_ttl`",
+    },
+    Row {
+        key: "bootstrap.resolve.timeout.ms",
+        aliases: &[],
+        target: Target::Handle(|b, k, v| Ok(b.bootstrap_resolve_timeout(millis(k, v)?))),
+        doc: "`KafkaBuilder::bootstrap_resolve_timeout`",
     },
     Row {
         key: "metadata.recovery.strategy",
@@ -858,6 +866,34 @@ static ROWS: &[Row] = &[
         aliases: &[],
         target: Target::Security,
         doc: "`OidcTokenProviderBuilder::scope` (`oauth-oidc`)",
+    },
+    Row {
+        key: "sasl.oauthbearer.assertion.file",
+        aliases: &[],
+        target: Target::Security,
+        doc: "`AssertionSource::file`: a client assertion, or the jwt-bearer grant (`oauth-oidc`)",
+    },
+    Row {
+        key: "sasl.oauthbearer.jwt.retriever.class",
+        aliases: &[],
+        target: Target::Security,
+        doc: "accepted: `JwtBearerJwtRetriever` selects the jwt-bearer grant, `ClientCredentialsJwtRetriever` the default",
+    },
+    Row {
+        key: "sasl.oauthbearer.assertion.private.key.file",
+        aliases: &[
+            "sasl.oauthbearer.assertion.private.key.passphrase",
+            "sasl.oauthbearer.assertion.algorithm",
+            "sasl.oauthbearer.assertion.template.file",
+            "sasl.oauthbearer.assertion.claim.iss",
+            "sasl.oauthbearer.assertion.claim.sub",
+            "sasl.oauthbearer.assertion.claim.aud",
+            "sasl.oauthbearer.assertion.claim.exp.seconds",
+            "sasl.oauthbearer.assertion.claim.nbf.seconds",
+            "sasl.oauthbearer.assertion.claim.jti.include",
+        ],
+        target: Target::Unsupported(PRE_SIGNED),
+        doc: "refused: krafka sends pre-signed assertions",
     },
     Row {
         key: "sasl.oauthbearer.method",
@@ -1474,6 +1510,8 @@ fn sasl_config(props: &Properties, tls: bool) -> Result<AuthConfig> {
                 "sasl.oauthbearer.client.credentials.client.id",
                 "sasl.oauthbearer.client.credentials.client.secret",
                 "sasl.oauthbearer.scope",
+                "sasl.oauthbearer.assertion.file",
+                "sasl.oauthbearer.jwt.retriever.class",
             ],
         ),
         "AWS_MSK_IAM" => (MSK_MODULE, &[]),
@@ -1566,7 +1604,7 @@ fn sasl_config(props: &Properties, tls: bool) -> Result<AuthConfig> {
 
 #[cfg(feature = "oauth-oidc")]
 fn oidc(props: &Properties, jaas: Option<&Jaas>) -> Result<AuthConfig> {
-    use crate::auth::{ClientCredentials, OidcTokenProvider};
+    use crate::auth::{AssertionSource, ClientCredentials, OidcTokenProvider};
 
     let endpoint = props
         .get("sasl.oauthbearer.token.endpoint.url")
@@ -1582,23 +1620,77 @@ fn oidc(props: &Properties, jaas: Option<&Jaas>) -> Result<AuthConfig> {
             .map(|v| Zeroizing::new(v.trim().to_string()))
             .or_else(|| jaas.and_then(|j| j.get(option)))
     };
-    let id =
-        pick("sasl.oauthbearer.client.credentials.client.id", "clientId").ok_or_else(|| {
-            KrafkaError::config(
-                "sasl.mechanism OAUTHBEARER needs sasl.oauthbearer.client.credentials.client.id",
-            )
-        })?;
+    let jwt_bearer = match props
+        .get("sasl.oauthbearer.jwt.retriever.class")
+        .map(|class| class.trim())
+    {
+        None => false,
+        Some(class) if class.ends_with("JwtBearerJwtRetriever") => true,
+        Some(class)
+            if class.ends_with("ClientCredentialsJwtRetriever")
+                || class.ends_with("DefaultJwtRetriever") =>
+        {
+            false
+        }
+        Some(_) => {
+            return Err(invalid(
+                "sasl.oauthbearer.jwt.retriever.class",
+                "JwtBearerJwtRetriever or ClientCredentialsJwtRetriever",
+            ));
+        }
+    };
+    let assertion = props
+        .get("sasl.oauthbearer.assertion.file")
+        .map(|path| AssertionSource::file(path.trim()));
+    let id = pick("sasl.oauthbearer.client.credentials.client.id", "clientId");
     let secret = pick(
         "sasl.oauthbearer.client.credentials.client.secret",
         "clientSecret",
-    )
-    .ok_or_else(|| {
-        KrafkaError::config(
-            "sasl.mechanism OAUTHBEARER needs sasl.oauthbearer.client.credentials.client.secret",
-        )
-    })?;
-    let mut builder = OidcTokenProvider::builder(endpoint.trim())
-        .credentials(ClientCredentials::secret(id.as_str(), secret.as_str()));
+    );
+    let mut builder = OidcTokenProvider::builder(endpoint.trim());
+    if jwt_bearer {
+        let assertion = assertion.ok_or_else(|| {
+            KrafkaError::config("JwtBearerJwtRetriever needs sasl.oauthbearer.assertion.file")
+        })?;
+        builder = builder.jwt_bearer(assertion);
+        builder = match (id, secret) {
+            (Some(id), Some(secret)) => {
+                builder.credentials(ClientCredentials::secret(id.as_str(), secret.as_str()))
+            }
+            (Some(id), None) => builder.client_id(id.as_str()),
+            (None, None) => builder,
+            (None, Some(_)) => {
+                return Err(KrafkaError::config(
+                    "sasl.oauthbearer.client.credentials.client.secret needs \
+                     sasl.oauthbearer.client.credentials.client.id",
+                ));
+            }
+        };
+    } else if let Some(assertion) = assertion {
+        if secret.is_some() {
+            return Err(KrafkaError::config(
+                "set either sasl.oauthbearer.assertion.file or \
+                 sasl.oauthbearer.client.credentials.client.secret, not both",
+            ));
+        }
+        builder = builder.credentials(ClientCredentials::assertion(assertion));
+        if let Some(id) = id {
+            builder = builder.client_id(id.as_str());
+        }
+    } else {
+        let id = id.ok_or_else(|| {
+            KrafkaError::config(
+                "sasl.mechanism OAUTHBEARER needs sasl.oauthbearer.client.credentials.client.id \
+                 or sasl.oauthbearer.assertion.file",
+            )
+        })?;
+        let secret = secret.ok_or_else(|| {
+            KrafkaError::config(
+                "sasl.mechanism OAUTHBEARER needs sasl.oauthbearer.client.credentials.client.secret",
+            )
+        })?;
+        builder = builder.credentials(ClientCredentials::secret(id.as_str(), secret.as_str()));
+    }
     if let Some(scope) = pick("sasl.oauthbearer.scope", "scope") {
         builder = builder.scope(scope.as_str());
     }

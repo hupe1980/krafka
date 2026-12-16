@@ -33,6 +33,10 @@ not a complete record.
 
 ### Added
 
+- `sasl.oauthbearer.assertion.file` configures a client assertion, or with
+  `JwtBearerJwtRetriever` the jwt-bearer grant; `bootstrap.resolve.timeout.ms`
+  maps to `KafkaBuilder::bootstrap_resolve_timeout`.
+
 - Exchange a workload JWT for an access token with the jwt-bearer grant
   (KIP-1139): `OidcTokenProviderBuilder::jwt_bearer`.
 - Without `expires_in`, the `exp` claim of a JWT access token within the next

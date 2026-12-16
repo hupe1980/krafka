@@ -64,6 +64,7 @@ setting. Durations are milliseconds.
 | `socket.connection.setup.timeout.ms` | — | `KafkaBuilder::connect_timeout` |
 | `metadata.max.age.ms` | `topic.metadata.refresh.interval.ms` | `KafkaBuilder::metadata_max_age` |
 | `metadata.max.idle.ms` | — | `KafkaBuilder::metadata_topic_cache_ttl` |
+| `bootstrap.resolve.timeout.ms` | — | `KafkaBuilder::bootstrap_resolve_timeout` |
 | `metadata.recovery.strategy` | — | `KafkaBuilder::metadata_recovery_strategy` |
 | `metadata.recovery.rebootstrap.trigger.ms` | — | `KafkaBuilder::metadata_recovery_rebootstrap_trigger` |
 | `allow.auto.create.topics` | — | `KafkaBuilder::allow_auto_create_topics` |
@@ -82,6 +83,9 @@ setting. Durations are milliseconds.
 | `sasl.oauthbearer.client.credentials.client.id` | `sasl.oauthbearer.client.id` | `ClientCredentials::secret` (`oauth-oidc`) |
 | `sasl.oauthbearer.client.credentials.client.secret` | `sasl.oauthbearer.client.secret` | `ClientCredentials::secret` (`oauth-oidc`) |
 | `sasl.oauthbearer.scope` | — | `OidcTokenProviderBuilder::scope` (`oauth-oidc`) |
+| `sasl.oauthbearer.assertion.file` | — | `AssertionSource::file`: a client assertion, or the jwt-bearer grant (`oauth-oidc`) |
+| `sasl.oauthbearer.jwt.retriever.class` | — | accepted: `JwtBearerJwtRetriever` selects the jwt-bearer grant, `ClientCredentialsJwtRetriever` the default |
+| `sasl.oauthbearer.assertion.private.key.file` | `sasl.oauthbearer.assertion.private.key.passphrase`, `sasl.oauthbearer.assertion.algorithm`, `sasl.oauthbearer.assertion.template.file`, `sasl.oauthbearer.assertion.claim.iss`, `sasl.oauthbearer.assertion.claim.sub`, `sasl.oauthbearer.assertion.claim.aud`, `sasl.oauthbearer.assertion.claim.exp.seconds`, `sasl.oauthbearer.assertion.claim.nbf.seconds`, `sasl.oauthbearer.assertion.claim.jti.include` | refused: krafka sends pre-signed assertions |
 | `sasl.oauthbearer.method` | — | accepted: `oidc` |
 | `sasl.login.callback.handler.class` | — | accepted: the OAuth login handler, built in |
 | `sasl.client.callback.handler.class` | — | accepted: the MSK IAM handler, built in |

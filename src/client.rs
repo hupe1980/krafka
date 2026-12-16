@@ -590,7 +590,7 @@ impl KafkaBuilder {
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> String {
         format!(
-            "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             self.bootstrap_servers,
             self.client_id,
             self.security.is_some(),
@@ -599,6 +599,7 @@ impl KafkaBuilder {
             self.metadata_max_age,
             self.metadata_recovery_strategy,
             self.metadata_recovery_rebootstrap_trigger,
+            self.bootstrap_resolve_timeout,
             self.metadata_topic_cache_ttl,
             self.allow_auto_create_topics,
             self.transport,
