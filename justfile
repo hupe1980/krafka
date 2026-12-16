@@ -450,12 +450,13 @@ doc:
 doc-open:
     cargo doc --no-deps --all-features --open
 
-# Supply-chain audit: advisories, license policy, banned crates, sources.
+# Supply-chain audit: advisories, license policy, banned crates, sources, over
+# every workspace member (the crate and the Python package's).
 deny:
     #!/usr/bin/env bash
     set -euo pipefail
     {{require}} cargo-deny "cargo install --locked cargo-deny" || exit 0
-    cargo deny check advisories bans licenses sources
+    cargo deny --workspace check advisories bans licenses sources
 
 # Integration tests against a real Kafka in Docker.
 #
@@ -688,9 +689,27 @@ release-check: ci-full
 version:
     @grep -m1 '^version' Cargo.toml | cut -d'"' -f2
 
+# The Python package (`python/`): clippy, an in-place build, ruff, mypy --strict,
+# stubtest and pytest, which also runs the examples against the fake broker.
+# `.github/workflows/python.yml` runs the same script and builds every wheel.
+[doc("The Python package: lint, type-check and test (needs uv)")]
+python:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{require}} uv "https://docs.astral.sh/uv/getting-started/installation/" || exit 0
+    tools/python-check.sh
+
+# Build the Python source distribution, install it alone and run the examples.
+[doc("Install the Python sdist in isolation and run the examples (needs uv)")]
+python-sdist:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{require}} uv "https://docs.astral.sh/uv/getting-started/installation/" || exit 0
+    tools/python-sdist.sh
+
 # Package the release `.crate` and its CycloneDX SBOM into `dir`, and check
 # the SBOM names every package of the default graph. Releases are published
-# only by `.github/workflows/publish.yml`, through crates.io Trusted Publishing.
+# only by `.github/workflows/release.yml`, through crates.io Trusted Publishing.
 [doc("Package the .crate and its SBOM (release workflow)")]
 release-package dir="target/release-artifacts":
     #!/usr/bin/env bash

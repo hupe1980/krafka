@@ -57,7 +57,8 @@ MUST_BLOCK = {
 # evidence whose failure is a reason to look, not to refuse a
 # merge) or as not a check (release, deploy, report).
 WORKFLOWS = {
-    "publish.yml": ("not-a-check", "release: packages, attests and publishes a tagged commit whose CI passed"),
+    "release.yml": ("not-a-check", "release: packages, attests and publishes a tagged commit whose CI passed, to crates.io and PyPI"),
+    "python.yml": ("non-blocking", "the Python package's wheels, sdist and `just python`, on changes to what they build from"),
     "pages.yml": ("not-a-check", "deploy: publishes the site from main; CI's `site` job builds and checks it"),
 }
 CLASSES = {"non-blocking", "not-a-check"}

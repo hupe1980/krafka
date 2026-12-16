@@ -17,7 +17,7 @@ receives security fixes; upgrade to it to get them.
 
 ## Verifying a release
 
-Every release is published to crates.io from `.github/workflows/publish.yml`
+Every release is published to crates.io from `.github/workflows/release.yml`
 through crates.io Trusted Publishing, after the tagged commit passes CI. The workflow attests build
 provenance for the exact `.crate` it publishes and for the release's CycloneDX
 SBOM, then checks that crates.io serves those bytes.
@@ -29,8 +29,11 @@ VERSION=x.y.z   # the release to verify
 curl -sSfLO "https://static.crates.io/crates/krafka/krafka-$VERSION.crate"
 gh attestation verify "krafka-$VERSION.crate" \
   --repo hupe1980/krafka \
-  --signer-workflow hupe1980/krafka/.github/workflows/publish.yml
+  --signer-workflow hupe1980/krafka/.github/workflows/release.yml
 ```
+
+Releases up to 0.35.0 were published by `.github/workflows/publish.yml`; name
+that file as the signer workflow for them.
 
 Verification succeeds only for the exact bytes the workflow attested; a crate
 with any byte changed fails. The provenance names the tagged commit.

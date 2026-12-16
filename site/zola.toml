@@ -49,7 +49,7 @@ pages = ["getting-started", "cookbook", "configuration", "upgrading", "migrating
 
 [[extra.nav]]
 title = "Clients"
-pages = ["producer", "consumer", "share-consumer", "admin"]
+pages = ["producer", "consumer", "share-consumer", "admin", "python"]
 
 [[extra.nav]]
 title = "Integration"

@@ -209,6 +209,12 @@ name = "msk_iam"
 required-features = ["aws-msk"]
 
 
+# `python` is the Python package `krafka` (PyPI), not published to crates.io.
+# Without `default-members`, cargo commands at the root act on this package only.
+[workspace]
+members = ["python"]
+exclude = ["examples/schemreg", "fuzz"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
