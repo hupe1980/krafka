@@ -421,11 +421,11 @@ the read side is [Build an in-memory table from a compacted topic](#build-an-in-
 
 ## Use a schema registry
 
-Use [schemreg](https://crates.io/crates/schemreg/0.9.0) 0.9.0 with its `avro`
+Use [schemreg](https://crates.io/crates/schemreg/0.11.0) 0.11.0 with its `avro`
 feature, `serde` with `derive`, and `bytes` 1. The
 [runnable example](https://github.com/hupe1980/krafka/tree/main/examples/schemreg)
 uses an in-memory registry and krafka’s fake broker. It adapts the
-[schemreg 0.9.0 example](https://github.com/hupe1980/schemreg/blob/v0.9.0/examples/krafka/src/main.rs)
+[schemreg 0.11.0 example](https://github.com/hupe1980/schemreg/blob/v0.11.0/examples/krafka/src/main.rs)
 and sends real records through `TypedProducer` in both framing modes.
 
 ```sh

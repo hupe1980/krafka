@@ -215,7 +215,7 @@ A decode error leaves the record in place for a retry. The
 [cookbook](https://hupe1980.github.io/krafka/docs/cookbook/#process-partitions-concurrently-and-commit-what-finished)
 keeps partitions in order and shuts down cleanly. The
 [Avro example](examples/schemreg/) pairs typed decoding with `TypedProducer`
-and schemreg 0.9.0.
+and schemreg 0.11.0.
 
 `poll(timeout)` returns a batch. A partition's position is the next record to
 hand out; `commit()` commits the positions, `commit_offsets(offsets)` the
@@ -360,6 +360,41 @@ output. Share-group tests can advance Tokio time to expire a 30-second lock.
 The default producer moves keyless traffic away from a lost leader as soon
 as metadata reflects the change. Keys retain Java-compatible placement across
 all partitions.
+
+## Status
+
+krafka is pre-1.0: a minor release may change the API. Every change is in
+the [CHANGELOG](CHANGELOG.md) and the
+[upgrade guide](https://hupe1980.github.io/krafka/docs/upgrading/).
+
+**Proven, with the command that reruns it:**
+
+- Produce, consume, transactions, both group protocols, share groups (where
+  the broker serves them) and admin calls against Apache Kafka 3.9, 4.0, 4.1, 4.2, 4.3 and 4.4 and
+  Redpanda, over plaintext, SASL and TLS (`just integration-matrix`,
+  `just integration-sasl-matrix`, `just integration-redpanda`). The
+  [broker matrix](https://hupe1980.github.io/krafka/docs/protocol/#tested-broker-operations)
+  records the results (`just broker-record`).
+- Client behaviour under broker faults, leader moves, coordinator loss and
+  rebalances, against the in-process fake broker on every change (`just ci`).
+- The API version table matches Kafka 4.4.0's message schemas
+  (`just protocol-parity`). Response decoding, record batches, compression
+  and SASL exchanges are fuzzed (`just fuzz-matrix`).
+- Defaults and the documented guarantees are checked by tests named in the
+  [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support)
+  table.
+
+**Not proven:**
+
+- Production use at scale. No deployment report exists yet.
+- Throughput and latency against librdkafka or the Java client. The
+  benchmarks in `benches/` measure krafka alone.
+- Amazon MSK IAM and EKS Pod Identity against a real AWS account. They are
+  tested locally with the AWS SDK and TLS fixtures.
+- Kafka 4.5, which is not released.
+
+Not implemented: SASL/GSSAPI (Kerberos), in-band SASL re-authentication, and
+the other limits under [Scope](#-scope).
 
 ## 📐 Scope
 

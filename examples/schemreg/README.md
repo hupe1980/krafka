@@ -1,4 +1,4 @@
-# Avro with schemreg 0.9.0
+# Avro with schemreg 0.11.0
 
 From the repository root, run
 
