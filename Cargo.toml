@@ -14,7 +14,7 @@ keywords = ["kafka", "apache-kafka", "tokio", "async", "streaming"]
 categories = ["network-programming", "asynchronous"]
 # The library, its examples and the files crates.io shows. Tests, benches,
 # fuzz targets, the site and tooling stay in the repository.
-include = ["src/**/*", "examples/*.rs", "examples/concurrent/*.rs", "examples/producer_page/*.rs", "README.md", "CHANGELOG.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md"]
+include = ["/src/**/*", "/examples/*.rs", "/examples/concurrent/*.rs", "/examples/producer_page/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT", "/SECURITY.md"]
 
 [dependencies]
 # Async runtime

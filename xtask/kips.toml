@@ -425,7 +425,7 @@ id = "KIP-1274"
 title = "Deprecate and remove support for the classic rebalance protocol in KafkaConsumer"
 status = "implemented"
 evidence = ["symbol:krafka::consumer::GroupProtocol::Classic", "symbol:krafka::consumer::GroupProtocol::Consumer"]
-reason = "As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it."
+reason = "The client part is a deprecation warning for the classic protocol, which krafka logs once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it."
 
 [[kip]]
 id = "KIP-1288"

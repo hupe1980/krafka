@@ -279,7 +279,7 @@ table is edited by hand. Tracked against
 | KIP-1226 | Share partition lag persistence and retrieval | implemented | `DescribeShareGroupOffsets` v1+, `admin::SharePartitionOffset` |  |
 | KIP-1242 | Detection and handling of misrouted connections | implemented | `ApiVersions` v5+, test `network_correctness::a_misrouted_leader_gets_no_request_and_the_send_recovers` |  |
 | KIP-1258 | Add support for OAuth client assertion to client_credentials grant type | implemented | feature `oauth-oidc`, `auth::AssertionSource`, `ClientCredentials::Assertion` |  |
-| KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it. |
+| KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | The client part is a deprecation warning for the classic protocol, which krafka logs once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it. |
 | KIP-1288 | SSL certificate hot reload | implemented | `Kafka::refresh_tls`, `KafkaBuilder::tls_reload_interval` |  |
 <!-- /generated -->
 
