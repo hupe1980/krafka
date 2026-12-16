@@ -4,7 +4,7 @@ name = "krafka-python"
 version = "0.35.0"
 edition = "2024"
 rust-version = "1.95"
-description = "The Python package krafka: the crate behind a typed asyncio module"
+description = "Native module of the krafka Python package, an asyncio Apache Kafka client written in Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/krafka"
 # The PyPI description (`readme` is dynamic in pyproject.toml: a static one would resolve to
