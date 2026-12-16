@@ -917,8 +917,8 @@ async fn controller_removal_requires_negotiation_and_never_replays_a_lost_reply(
     use krafka::admin::UnregisterControllerOptions;
     for supported in [false, true] {
         let broker = FakeBroker::start().await.unwrap();
-        if supported {
-            broker.set_api_versions(ApiKey::UnregisterController, 0, 0);
+        if !supported {
+            broker.set_node_api_versions(0, ApiKey::UnregisterController, None);
         }
         let (_client, admin) = shared(&broker).await;
         broker.on(ApiKey::UnregisterController, |_| Control::Disconnect);

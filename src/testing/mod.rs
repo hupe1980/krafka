@@ -71,15 +71,39 @@
 //! selects between the TV1 and KIP-890 TV2 protocols the same way a real
 //! cluster does.
 //!
+//! Every admin API the client sends is served too, against state the other
+//! APIs share:
+//!
+//! - logs and partitions: `DeleteRecords` (the log start moves, and a fetch
+//!   below it is `OFFSET_OUT_OF_RANGE`), `OffsetForLeaderEpoch` over a real
+//!   epoch history, `CreatePartitions`, `ElectLeaders`,
+//!   `AlterPartitionReassignments` and `ListPartitionReassignments` (held
+//!   until [`complete_reassignments`](crate::testing::FakeBroker::complete_reassignments)),
+//!   `DescribeLogDirs`, `AlterReplicaLogDirs` and `DescribeTopicPartitions`;
+//! - groups and transactions: `ListGroups`, `DeleteGroups` (a group with
+//!   members is `NON_EMPTY_GROUP`), `OffsetDelete`, `ConsumerGroupDescribe`,
+//!   `DescribeTransactions`, `ListTransactions`, `DescribeProducers`,
+//!   `WriteTxnMarkers` and the share-group offset APIs;
+//! - cluster state: `DescribeConfigs` and `IncrementalAlterConfigs` (topic,
+//!   broker and group configs over Kafka's defaults), `ListConfigResources`,
+//!   ACLs (stored and matched, not enforced), client quotas, SCRAM credentials
+//!   (mechanism and iteration count only), delegation tokens (on a broker that
+//!   [requires SASL](crate::testing::FakeBroker::require_sasl_plain)),
+//!   `DescribeQuorum` and `UnregisterController`.
+//!
+//! [`truncate`](crate::testing::FakeBroker::truncate) cuts a log back under a
+//! new leader epoch, as an unclean election does, so a consumer's KIP-320
+//! validation runs against it.
+//!
 //! The rules a client depends on are a broker's: partition leaders keep
 //! per-producer state (de-duplication over the last five batches, sequence
 //! and epoch checks), the transaction coordinator runs Kafka's state table,
 //! share sessions are epoch-checked, and a `Fetch` with nothing to return is
 //! held for its `max_wait_ms`.
 //!
-//! Logs are in memory, per topic-partition, and nothing is persisted. Any other
-//! API is simply not advertised in `ApiVersions`, so the client's own version
-//! negotiation refuses it before a request is sent.
+//! Logs are in memory, per topic-partition, and nothing is persisted. An API
+//! no client sends is not advertised in `ApiVersions`, so the client's own
+//! version negotiation refuses it before a request is sent.
 //!
 //! # Stability
 //!
@@ -89,11 +113,12 @@
 //!
 //! # Versions
 //!
-//! Most APIs are advertised with `min == max`, which pins the client onto the
-//! one version this broker implements. `Produce`, `InitProducerId`, `EndTxn`,
-//! `ShareFetch` and `ShareAcknowledge` are served over a range, because their
-//! version carries semantics a test needs to reach. See the `wire` module for
-//! the codecs.
+//! Most data-path and group APIs are advertised with `min == max`, which pins
+//! the client onto the one version this broker implements. `Produce`,
+//! `InitProducerId`, `EndTxn`, `ShareFetch` and `ShareAcknowledge` are served
+//! over a range, because their version carries semantics a test needs to
+//! reach. The admin APIs are served over every version the client speaks.
+//! See the `wire` module for the codecs.
 //!
 //! # Determinism and its limits
 //!
@@ -110,6 +135,7 @@
 //! draws seeded by [`seed_rng`](crate::testing::seed_rng) and Tokio's runtime seeded too, the same test
 //! sends the same requests at the same simulated times on every run.
 
+mod admin;
 mod handlers;
 mod presets;
 mod state;
@@ -145,13 +171,14 @@ use crate::protocol::{RequestHeader, ResponseHeader};
 pub use crate::protocol::ApiKey;
 pub use presets::KafkaVersion;
 pub use state::{
-    BatchMetadata, BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
-    ConsumerGroupHeartbeatSeen, ConsumerGroupMemberState, GroupMember, GroupState,
+    AclEntry, BatchMetadata, BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState,
+    CommittedOffset, ConsumerGroupHeartbeatSeen, ConsumerGroupMemberState, GroupMember, GroupState,
     LeaveGroupMemberSeen, ListOffsetsLookup, PartitionState, ProducerEntry, ShareAckType,
     ShareGroupState, ShareMemberState, SharePartitionState, ShareSession, ShareSessionClose,
     StreamsGroupState, StreamsMemberState, TelemetryPush, TelemetrySubscription, TopicState,
     TxnStatus,
 };
+pub use state::{FakeDelegationToken, QuotaEntity, ReassignmentState};
 
 /// Bytes an in-memory connection buffers in each direction.
 const MEMORY_BUFFER: usize = 256 * 1024;
@@ -1145,11 +1172,31 @@ impl FakeBroker {
     pub fn bump_leader_epoch(&self, topic: &str, partition: i32) -> bool {
         self.with_state(|cluster| match cluster.partition_mut(topic, partition) {
             Some(p) => {
-                p.leader_epoch += 1;
+                p.bump_epoch();
                 true
             }
             None => false,
         })
+    }
+
+    /// Cut a partition's log back to `offset` and bump its leader epoch, as
+    /// an unclean leader election leaves a partition.
+    ///
+    /// Whole batches are kept, so a batch spanning `offset` goes with
+    /// everything after it. The new epoch starts at the new log end, so
+    /// `OffsetForLeaderEpoch` reports where each older epoch now ends and a
+    /// consumer positioned past the cut rewinds to it (KIP-320). Returns the
+    /// new log end, or `None` if the topic-partition does not exist.
+    pub fn truncate(&self, topic: &str, partition: i32, offset: i64) -> Option<i64> {
+        self.with_state(|cluster| cluster.truncate(topic, partition, offset))
+    }
+
+    /// Complete every partition reassignment `AlterPartitionReassignments`
+    /// started: each target replica set takes effect, and a leader outside it
+    /// moves to the target's first replica. Until then the reassignments are
+    /// listed by `ListPartitionReassignments`. Returns how many completed.
+    pub fn complete_reassignments(&self) -> usize {
+        self.with_state(ClusterState::complete_reassignments)
     }
 
     /// Point a consumer group's coordinator at `node_id`.

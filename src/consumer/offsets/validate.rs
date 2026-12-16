@@ -21,7 +21,8 @@ use crate::{Offset, PartitionId};
 #[derive(Debug, PartialEq, Eq)]
 enum Validation {
     /// The position exists in the leader's log, or cannot be checked (no
-    /// leader epoch known, or the broker does not serve the API).
+    /// epoch for the position or the leader, or the broker does not serve
+    /// the API).
     Valid,
     /// The leader's log ends at this offset for the position's epoch; the
     /// position is beyond it.
@@ -104,9 +105,11 @@ impl Consumer {
 
     /// Ask the leader where the epoch of the position ends.
     ///
-    /// The request pairs the epoch the position came from (falling back to
-    /// the current leader epoch when nothing has been consumed yet) with the
-    /// current leader epoch.
+    /// The request pairs the epoch the position came from with the current
+    /// leader epoch. A position with no epoch (from a seek or a reset) has
+    /// nothing to check, as in the Java client: an offset past the log end
+    /// then fails the fetch with `OFFSET_OUT_OF_RANGE` and the reset policy
+    /// applies.
     async fn validate_position(
         &self,
         key: &PartitionKey,
@@ -114,6 +117,9 @@ impl Consumer {
         position_epoch: Option<i32>,
     ) -> Result<Validation> {
         let (topic, partition): (&str, PartitionId) = (&key.0, key.1);
+        let Some(position_epoch) = position_epoch.filter(|e| *e >= 0) else {
+            return Ok(Validation::Valid);
+        };
         let Some(leader_epoch) = self.metadata.leader_epoch(topic, partition) else {
             return Ok(Validation::Valid);
         };
@@ -148,7 +154,7 @@ impl Consumer {
                 partitions: vec![OffsetForLeaderEpochPartition {
                     partition,
                     current_leader_epoch: leader_epoch,
-                    leader_epoch: position_epoch.filter(|e| *e >= 0).unwrap_or(leader_epoch),
+                    leader_epoch: position_epoch,
                 }],
             }],
         };

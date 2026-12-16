@@ -38,6 +38,16 @@ async def test_describe_cluster() -> None:
         assert all(b.host and b.port > 0 for b in cluster.brokers)
 
 
+@run_async
+async def test_describe_topics_follows_the_partition_cursor() -> None:
+    async with FakeBroker() as broker, krafka.AdminClient(broker.config) as admin:
+        broker.create_topic("wide", 2500)
+        broker.create_topic("narrow", 1)
+        described = await admin.describe_topics(["wide", "narrow"])
+        assert [p.partition for p in described["wide"].partitions] == list(range(2500))
+        assert len(described["narrow"].partitions) == 1
+
+
 def test_new_topic_validates_its_arguments() -> None:
     with pytest.raises(krafka.ConfigError, match="num_partitions"):
         krafka.NewTopic("t", partitions=0)

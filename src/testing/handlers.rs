@@ -37,7 +37,7 @@ use super::wire::*;
 /// `EndTxn` versions select between the TV1 and TV2 transaction protocols and
 /// KIP-360 recovery, and the share APIs' v2 adds KIP-1206 and KIP-1222.
 pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
-    vec![
+    let mut versions = vec![
         // The range here is ignored for ApiVersions: it is advertised as
         // `API_VERSIONS_RANGE` instead. See that constant.
         (ApiKey::ApiVersions, 0, 0),
@@ -103,7 +103,25 @@ pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
         // v4 is the newest non-flexible DescribeGroups, and the newest one
         // carrying `group_instance_id`.
         (ApiKey::DescribeGroups, 4, 4),
-    ]
+    ];
+    // The admin APIs, each over the client's whole version range.
+    versions.extend(super::admin::supported_versions());
+    versions
+}
+
+/// [`supported_versions`] plus the APIs served only when configured: client
+/// telemetry once a subscription is set, SASL once it is required.
+pub(crate) fn served_versions(state: &ClusterState) -> Vec<(ApiKey, i16, i16)> {
+    let mut versions = supported_versions();
+    if state.telemetry.is_some() {
+        versions.push((ApiKey::GetTelemetrySubscriptions, 0, 0));
+        versions.push((ApiKey::PushTelemetry, 0, 0));
+    }
+    if state.sasl_plain.is_some() {
+        versions.push((ApiKey::SaslHandshake, 1, 1));
+        versions.push((ApiKey::SaslAuthenticate, 1, 1));
+    }
+    versions
 }
 
 /// Long-poll state carried across the attempts of one `Fetch` or
@@ -163,7 +181,9 @@ pub(crate) fn dispatch(
         ApiKey::LeaveGroup => leave_group(body, node_id, state, out),
         ApiKey::OffsetCommit => offset_commit(body, api_version, node_id, state, out),
         ApiKey::OffsetFetch => offset_fetch(body, api_version, node_id, state, out),
-        ApiKey::ConsumerGroupHeartbeat => consumer_group_heartbeat(body, node_id, state, out),
+        ApiKey::ConsumerGroupHeartbeat => {
+            consumer_group_heartbeat(body, node_id, client_id, state, out)
+        }
         ApiKey::InitProducerId => init_producer_id(body, api_version, node_id, state, out),
         ApiKey::AddPartitionsToTxn => add_partitions_to_txn(body, api_version, node_id, state, out),
         ApiKey::AddOffsetsToTxn => add_offsets_to_txn(body, api_version, node_id, state, out),
@@ -183,10 +203,13 @@ pub(crate) fn dispatch(
         ApiKey::DescribeCluster => describe_cluster(body, api_version, state, out),
         ApiKey::GetTelemetrySubscriptions => get_telemetry_subscriptions(body, state, out),
         ApiKey::PushTelemetry => push_telemetry(body, state, out),
-        other => Err(crate::error::KrafkaError::protocol_kind(
-            crate::error::ProtocolErrorKind::UnknownApiVersion,
-            format!("fake broker has no handler for {other:?}"),
-        )),
+        other => super::admin::dispatch(other, api_version, body, node_id, state, out)
+            .unwrap_or_else(|| {
+                Err(crate::error::KrafkaError::protocol_kind(
+                    crate::error::ProtocolErrorKind::UnknownApiVersion,
+                    format!("fake broker has no handler for {other:?}"),
+                ))
+            }),
     }?;
     Ok(Served::Done)
 }
@@ -238,13 +261,13 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    fn topic(&mut self, topic: &str) {
+    pub(crate) fn topic(&mut self, topic: &str) {
         if !self.topics.iter().any(|t| t == topic) {
             self.topics.push(topic.to_string());
         }
     }
 
-    fn partitions(&mut self, topic: &str, partitions: impl IntoIterator<Item = i32>) {
+    pub(crate) fn partitions(&mut self, topic: &str, partitions: impl IntoIterator<Item = i32>) {
         self.topic(topic);
         self.partitions
             .extend(partitions.into_iter().map(|p| (topic.to_string(), p)));
@@ -371,7 +394,11 @@ fn read_scope(
             scope.share(state, &req.topics);
             scope.group = req.group_id;
         }
-        _ => {}
+        other => {
+            if let Some(admin) = super::admin::scope(other, api_version, body) {
+                *scope = admin?;
+            }
+        }
     }
     Ok(())
 }
@@ -757,10 +784,14 @@ pub(crate) fn dispatch_error(
             write_error(out, code);
             write_empty_tagged_fields(out)
         }
-        other => Err(crate::error::KrafkaError::protocol_kind(
-            crate::error::ProtocolErrorKind::UnknownApiVersion,
-            format!("fake broker cannot synthesize an error for {other:?}"),
-        )),
+        other => {
+            super::admin::dispatch_error(other, api_version, body, code, out).unwrap_or_else(|| {
+                Err(crate::error::KrafkaError::protocol_kind(
+                    crate::error::ProtocolErrorKind::UnknownApiVersion,
+                    format!("fake broker cannot synthesize an error for {other:?}"),
+                ))
+            })
+        }
     }
 }
 
@@ -885,15 +916,7 @@ fn api_versions(
     }
 
     let flexible = request_version >= 3;
-    let mut versions = supported_versions();
-    if state.telemetry.is_some() {
-        versions.push((ApiKey::GetTelemetrySubscriptions, 0, 0));
-        versions.push((ApiKey::PushTelemetry, 0, 0));
-    }
-    if state.sasl_plain.is_some() {
-        versions.push((ApiKey::SaslHandshake, 1, 1));
-        versions.push((ApiKey::SaslAuthenticate, 1, 1));
-    }
+    let mut versions = served_versions(state);
     // An override for an API with no handler is still advertised, so a test
     // can observe where the client routes a request this broker cannot serve.
     for (&api_key, &(lo, hi)) in &state.api_version_overrides {
@@ -1505,7 +1528,10 @@ fn fetch_inner(
                         ErrorCode::UnknownLeaderEpoch
                     })
                 }
-                Some(p) if partition.fetch_offset > p.next_offset => {
+                Some(p)
+                    if partition.fetch_offset > p.next_offset
+                        || partition.fetch_offset < p.log_start_offset =>
+                {
                     Some(ErrorCode::OffsetOutOfRange)
                 }
                 Some(_) => None,
@@ -1661,6 +1687,7 @@ fn share_deadline(now: tokio::time::Instant) -> tokio::time::Instant {
 fn consumer_group_heartbeat(
     body: &mut Bytes,
     node_id: i32,
+    client_id: Option<&str>,
     state: &mut ClusterState,
     out: &mut BytesMut,
 ) -> Result<()> {
@@ -1854,6 +1881,9 @@ fn consumer_group_heartbeat(
         member.subscribed_names = names;
         member.subscribed_regex = regex;
         member.last_heartbeat = Some(now);
+        if is_new || rejoining {
+            member.client_id = client_id.unwrap_or_default().to_string();
+        }
         if let Some(owned) = reported_owned {
             member.owned = owned;
         }
@@ -2289,7 +2319,11 @@ fn find_coordinator(
 
 /// Reject a group request that arrived at a broker which is not the group's
 /// coordinator.
-fn coordinator_check(state: &ClusterState, group_id: &str, node_id: i32) -> Option<ErrorCode> {
+pub(super) fn coordinator_check(
+    state: &ClusterState,
+    group_id: &str,
+    node_id: i32,
+) -> Option<ErrorCode> {
     let coordinator = state.group_coordinator(group_id);
     if coordinator == node_id {
         None
@@ -3369,7 +3403,15 @@ fn create_topics(
                 [0; 16]
             } else {
                 state.create_topic(&topic.name, partitions);
-                state.topics[&topic.name].topic_id
+                let created = state.topics.get_mut(&topic.name);
+                created.map_or([0; 16], |created| {
+                    created.configs = topic
+                        .configs
+                        .iter()
+                        .filter_map(|(key, value)| Some((key.clone(), value.clone()?)))
+                        .collect();
+                    created.topic_id
+                })
             };
             CreatedTopicEntry {
                 name: &topic.name,
@@ -3387,7 +3429,7 @@ fn create_topics(
 }
 
 /// Kafka's internal topics, reported with `is_internal` set as a broker does.
-fn is_internal_topic(name: &str) -> bool {
+pub(super) fn is_internal_topic(name: &str) -> bool {
     matches!(name, "__consumer_offsets" | "__transaction_state")
 }
 
@@ -4434,6 +4476,7 @@ fn raft_voter_change(
             std::collections::btree_map::Entry::Occupied(_) => ErrorCode::DuplicateVoter,
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(req.directory_id);
+                state.controller_registrations.insert(req.voter_id);
                 ErrorCode::None
             }
         }
