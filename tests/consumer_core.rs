@@ -20,7 +20,7 @@ use krafka::metrics::GroupHealth;
 use krafka::producer::TypedProducer;
 use krafka::serdes::{Json, Raw, Utf8};
 use krafka::testing::ApiKey;
-use krafka::testing::{Control, FakeBroker};
+use krafka::testing::{Control, FakeBroker, Fault};
 
 const T: Duration = Duration::from_secs(2);
 
@@ -1759,7 +1759,7 @@ impl krafka::serdes::Serializer<Order> for Tagged {
         headers: &mut krafka::Headers,
         value: &Order,
     ) -> krafka::Result<bytes::Bytes> {
-        headers.insert("content-type", Some(bytes::Bytes::from_static(b"json")));
+        headers.append("content-type", Some(bytes::Bytes::from_static(b"json")));
         Json::new().serialize(topic, headers, value)
     }
 }
@@ -2348,5 +2348,59 @@ async fn headers_round_trip_with_order_duplicates_and_nulls() {
     );
     assert_eq!(record.headers.get_str("k"), Some("2"));
     assert_eq!(record.headers.get("empty"), Some(Some(&empty)));
+    consumer.close().await.unwrap();
+}
+
+/// A classic member follows a moved coordinator with its member ID and
+/// generation, as the group's state moves with it: no rejoin, so no
+/// rebalance, and commits keep working through the new coordinator.
+#[tokio::test]
+async fn a_classic_member_follows_a_moved_coordinator_without_rejoining() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("events", 2);
+    broker.set_group_coordinator("follow", 0);
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("follow")
+        .group_protocol(GroupProtocol::Classic)
+        .heartbeat_interval(Duration::from_millis(100))
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["events"]).await.unwrap();
+    wait_assigned(&consumer).await;
+    wait_stable(&consumer).await;
+    let before = consumer.group_metadata().await.unwrap();
+    let joins = broker.inject(Fault::new(ApiKey::JoinGroup));
+
+    broker.set_group_coordinator("follow", 1);
+    let moved = broker.inject(
+        Fault::new(ApiKey::OffsetCommit)
+            .group("follow")
+            .node(0)
+            .times(1)
+            .then(Control::Error(ErrorCode::NotCoordinator)),
+    );
+    consumer.commit().await.unwrap();
+    assert!(
+        broker
+            .wait_for_request_on_node(ApiKey::Heartbeat, 1, T)
+            .await,
+        "heartbeats follow the coordinator"
+    );
+    for _ in 0..3 {
+        let _ = consumer.poll(Duration::from_millis(100)).await.unwrap();
+    }
+    consumer.commit().await.unwrap();
+
+    let after = consumer.group_metadata().await.unwrap();
+    assert_eq!(moved.hits(), 1);
+    assert_eq!(joins.hits(), 0, "no rejoin after the coordinator moved");
+    assert_eq!(after.member_id(), before.member_id());
+    assert_eq!(after.generation_id(), before.generation_id());
     consumer.close().await.unwrap();
 }

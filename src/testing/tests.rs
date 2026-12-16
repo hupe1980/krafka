@@ -551,7 +551,7 @@ async fn an_error_without_a_leader_hint_still_forces_a_metadata_refresh() {
 
 /// When a group's coordinator moves to another broker mid-session, the client
 /// must re-run FindCoordinator and reach the *new* broker rather than looping
-/// against the stale one.
+/// against the stale one, keeping its membership.
 ///
 /// The move is real: a two-broker cluster with two listeners, and the decisive
 /// assertion is that group traffic actually arrived at node 1.
@@ -589,6 +589,19 @@ async fn a_group_coordinator_move_is_rediscovered_on_the_new_broker() {
         "the first join must go to the original coordinator"
     );
 
+    // Only a member in the group heartbeats: move the coordinator after that.
+    let poll_until_member = async {
+        loop {
+            let _ = consumer.poll(Duration::from_millis(50)).await;
+            if broker.request_nodes(ApiKey::Heartbeat).contains(&0) {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(SETTLE, poll_until_member)
+        .await
+        .expect("the member should heartbeat the original coordinator");
+
     // Move the coordinator. Node 0 now answers NOT_COORDINATOR for this group,
     // which is what should push the client back through FindCoordinator.
     broker.clear_requests();
@@ -606,12 +619,10 @@ async fn a_group_coordinator_move_is_rediscovered_on_the_new_broker() {
     let rediscovered = broker
         .wait_for_requests(ApiKey::FindCoordinator, 1, SETTLE)
         .await;
-    // Wait for a join *on node 1* specifically. A join that was already in
-    // flight against node 0 when the coordinator moved can land after
-    // `clear_requests`, and counting joins on any node would let that stale
-    // one end the wait before the real one arrives.
+    // The member keeps its identity: its next group traffic is a heartbeat on
+    // node 1, not a rejoin.
     let reached_new_node = broker
-        .wait_for_request_on_node(ApiKey::JoinGroup, 1, SETTLE)
+        .wait_for_request_on_node(ApiKey::Heartbeat, 1, SETTLE)
         .await;
     poller.abort();
 
@@ -621,12 +632,11 @@ async fn a_group_coordinator_move_is_rediscovered_on_the_new_broker() {
     );
     assert!(
         reached_new_node,
-        "the client never re-joined after the coordinator moved"
+        "the client never heartbeated the new coordinator"
     );
     assert!(
-        broker.request_nodes(ApiKey::JoinGroup).contains(&1),
-        "the client kept talking to the old coordinator; join hits were {:?}",
-        broker.request_nodes(ApiKey::JoinGroup)
+        !broker.request_nodes(ApiKey::JoinGroup).contains(&1),
+        "the member rejoined instead of following the coordinator"
     );
 }
 
@@ -5378,7 +5388,7 @@ async fn on_acknowledgement_sees_headers_written_later_in_the_chain() {
         ) -> crate::interceptor::InterceptorResult {
             record
                 .headers
-                .insert("added-last", Some(bytes::Bytes::from_static(b"1")));
+                .append("added-last", Some(bytes::Bytes::from_static(b"1")));
             Ok(())
         }
     }

@@ -103,9 +103,9 @@ impl fmt::Display for HeaderKey {
 /// use krafka::Headers;
 ///
 /// let mut headers = Headers::new();
-/// headers.insert("trace-id", Some(Bytes::from_static(b"a")));
-/// headers.insert("trace-id", Some(Bytes::from_static(b"b")));
-/// headers.insert("flag", None);
+/// headers.append("trace-id", Some(Bytes::from_static(b"a")));
+/// headers.append("trace-id", Some(Bytes::from_static(b"b")));
+/// headers.append("flag", None);
 ///
 /// assert_eq!(headers.len(), 3);
 /// assert_eq!(headers.get_str("trace-id"), Some("b"));
@@ -190,9 +190,10 @@ impl Headers {
             .and_then(|v| std::str::from_utf8(v).ok())
     }
 
-    /// Append a header. An existing header with the same key is kept.
+    /// Append a header. An existing header with the same key is kept, as
+    /// Kafka allows repeated keys.
     #[inline]
-    pub fn insert(&mut self, key: impl Into<HeaderKey>, value: Option<Bytes>) {
+    pub fn append(&mut self, key: impl Into<HeaderKey>, value: Option<Bytes>) {
         self.0.push((key.into(), value));
     }
 
@@ -293,18 +294,18 @@ mod tests {
         assert_eq!(headers.len(), 0);
         let mut headers = Headers::with_capacity(4);
         assert!(headers.is_empty());
-        headers.insert("k", None);
+        headers.append("k", None);
         assert_eq!(headers.len(), 1);
         assert!(!headers.is_empty());
     }
 
     #[test]
-    fn insert_appends_and_get_returns_the_last() {
+    fn append_keeps_repeats_and_get_returns_the_last() {
         let mut headers = Headers::new();
-        headers.insert("trace-id", b("first"));
-        headers.insert(String::from("trace-id"), b("second"));
-        headers.insert("other", b("x"));
-        assert_eq!(headers.len(), 3, "insert appends, it does not replace");
+        headers.append("trace-id", b("first"));
+        headers.append(String::from("trace-id"), b("second"));
+        headers.append("other", b("x"));
+        assert_eq!(headers.len(), 3, "append keeps repeated keys");
         assert_eq!(headers.get("trace-id"), Some(b("second").as_ref()));
         assert_eq!(headers.get_str("trace-id"), Some("second"));
         assert_eq!(headers.get("missing"), None);
@@ -323,8 +324,8 @@ mod tests {
     #[test]
     fn null_is_not_empty() {
         let mut headers = Headers::new();
-        headers.insert("null", None);
-        headers.insert("empty", Some(Bytes::new()));
+        headers.append("null", None);
+        headers.append("empty", Some(Bytes::new()));
         assert_eq!(headers.get("null"), Some(None));
         assert_eq!(headers.get("empty"), Some(Some(&Bytes::new())));
         assert_eq!(headers.get_str("null"), None);
@@ -334,7 +335,7 @@ mod tests {
     #[test]
     fn get_str_is_none_for_non_utf8_values() {
         let mut headers = Headers::new();
-        headers.insert("bin", Some(Bytes::from_static(b"\xff")));
+        headers.append("bin", Some(Bytes::from_static(b"\xff")));
         assert_eq!(headers.get_str("bin"), None);
         assert!(headers.get("bin").is_some());
     }

@@ -68,7 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut extra: Headers = [("content-type", Some(Bytes::from_static(b"json")))]
         .into_iter()
         .collect();
-    extra.insert("schema-id", Some(Bytes::from_static(b"7")));
+    extra.append("schema-id", Some(Bytes::from_static(b"7")));
     assert_eq!(extra.get_str("schema-id"), Some("7"));
 
     consumer.close().await?;

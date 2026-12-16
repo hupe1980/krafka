@@ -91,7 +91,7 @@ header keys point into the fetched bytes instead of being copied.
 
 | Before | Now |
 |---|---|
-| `headers.push(("k".to_string(), Some(v)))` | `headers.insert("k", Some(v))` |
+| `headers.push(("k".to_string(), Some(v)))` | `headers.append("k", Some(v))` |
 | `for (k, v) in &headers` (`&String`, `&Option<Bytes>`) | `for (k, v) in &headers` (`&str`, `Option<&Bytes>`) |
 | `headers[i]`, `headers.iter().find(..)` | `headers.get(k)`, `get_str(k)`, `get_all(k)`, `iter()` |
 | `record.header(k)`, `header_str(k)` | `record.headers.get(k)`, `get_str(k)` |
@@ -99,7 +99,7 @@ header keys point into the fetched bytes instead of being copied.
 | `let h: Headers = vec![..]` | `Headers::from(vec![..])` or `.collect()` |
 
 `get` and `get_str` return the last header with the key, as Java's
-`lastHeader` does; `record.header` returned the first. `insert` appends.
+`lastHeader` does; `record.header` returned the first. `append` keeps repeated keys.
 `Record::header` and `null_header` take a `&'static str` or a `String` key,
 without copying it; pass `key.to_owned()` for a borrowed one. The
 [`headers` example](https://github.com/hupe1980/krafka/blob/main/examples/headers.rs)

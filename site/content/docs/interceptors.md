@@ -90,7 +90,7 @@ impl ProducerInterceptor for TracingInterceptor {
     fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
         // Use your tracer's id here; a counter keeps the sample dependency-free.
         let trace_id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-        record.headers.insert("x-trace-id", Some(trace_id.into_bytes().into()));
+        record.headers.append("x-trace-id", Some(trace_id.into_bytes().into()));
         Ok(())
     }
 
@@ -226,7 +226,7 @@ impl ProducerInterceptor for SpanInterceptor {
         let entered = span.enter();
         record
             .headers
-            .insert("traceparent", Some(current_traceparent().into()));
+            .append("traceparent", Some(current_traceparent().into()));
         drop(entered);
         ctx.insert(ProduceSpan(span));
         Ok(())

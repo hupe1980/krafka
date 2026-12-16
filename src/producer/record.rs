@@ -150,7 +150,7 @@ impl Record {
     /// *null* rather than zero-length. A `&'static str` or `String` key is
     /// not copied.
     pub fn header(mut self, key: impl Into<crate::HeaderKey>, value: impl Into<Bytes>) -> Self {
-        self.headers.insert(key, Some(value.into()));
+        self.headers.append(key, Some(value.into()));
         self
     }
 
@@ -161,7 +161,7 @@ impl Record {
     /// flag. `header(k, Bytes::new())` produces the zero-length form
     /// instead.
     pub fn null_header(mut self, key: impl Into<crate::HeaderKey>) -> Self {
-        self.headers.insert(key, None);
+        self.headers.append(key, None);
         self
     }
 
@@ -172,7 +172,7 @@ impl Record {
     /// use krafka::{Headers, Record};
     ///
     /// let mut headers = Headers::new();
-    /// headers.insert("trace", Some("abc".into()));
+    /// headers.append("trace", Some("abc".into()));
     /// let record = Record::new("orders", "v").key("order-1").headers(headers);
     /// assert_eq!(record.headers.len(), 1);
     /// ```

@@ -102,6 +102,7 @@ PLANTS = {
     "regex-clear": Plant("topic_patterns", "switching_from_a_broker_pattern_to_names_clears_it", "only pat-a assigned after the switch"),
     "has-subscription": Plant("topic_patterns", "a_broker_pattern_is_sent_and_follows_new_topics", "pat-a assigned by the coordinator"),
     "shared-coordination": Plant("coordinator_connection", "a_parked_join_does_not_stall_another_member_on_the_same_handle", "behind group A's parked join"),
+    "coordinator-move-rejoin": Plant("consumer_core", "a_classic_member_follows_a_moved_coordinator_without_rejoining", "no rejoin after the coordinator moved"),
     "stale-join": Plant("topic_patterns", "a_classic_subscription_changed_during_a_join_is_not_lost", "b to be assigned after the in-flight join"),
     "send-span-level": Plant("producer_overhead", "span_send_is_not_built_at_info", "no send span at info"),
     "settle-early": Plant("producer_overhead", "settle_flush_waits_for_every_caller", "flush returned before every caller was answered"),

@@ -1,0 +1,13 @@
+--- a/src/consumer/group/mod.rs
++++ b/src/consumer/group/mod.rs
+@@ -905,6 +905,10 @@
+                 "Group coordinator for '{}' moved from node {} to node {}",
+                 self.group_id, old_id, find_response.node_id
+             );
++            if !self.is_consumer_protocol() {
++                self.reset_member_identity();
++                self.request_rejoin("the group coordinator moved");
++            }
+         }
+ 
+         info!(

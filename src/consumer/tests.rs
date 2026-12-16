@@ -279,8 +279,8 @@ async fn typed_fields_preserve_headers_metadata_and_nulls() {
         let r = &mut guard.records_mut()[0];
         r.key = Some(Bytes::from_static(&[42]));
         r.value = None;
-        r.headers.insert("id", None);
-        r.headers.insert("id", Some(Bytes::from_static(b"v")));
+        r.headers.append("id", None);
+        r.headers.append("id", Some(Bytes::from_static(b"v")));
         r.timestamp = 123;
         r.leader_epoch = Some(8);
     }

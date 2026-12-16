@@ -286,7 +286,7 @@ record:
 use krafka::producer::Record;
 
 let mut headers = krafka::Headers::new();
-headers.insert("X-Source", Some("api".into()));
+headers.append("X-Source", Some("api".into()));
 let record = Record::new("events", b"payload".to_vec())
     .key("order-1")
     .headers(headers);
@@ -988,7 +988,7 @@ impl Serializer<u64> for BigEndian {
         headers: &mut Headers,
         value: &u64,
     ) -> krafka::Result<Bytes> {
-        headers.insert("content-type", Some(Bytes::from_static(b"u64-be")));
+        headers.append("content-type", Some(Bytes::from_static(b"u64-be")));
         Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
     }
 }
@@ -1022,7 +1022,7 @@ struct AuditInterceptor;
 impl ProducerInterceptor for AuditInterceptor {
     fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
         // Add a tracing header to every record
-        record.headers.insert("x-trace-id", Some(bytes::Bytes::from_static(b"abc123")));
+        record.headers.append("x-trace-id", Some(bytes::Bytes::from_static(b"abc123")));
         Ok(())
     }
 

@@ -945,7 +945,7 @@ mod tests {
             // Add a tracing header
             record
                 .headers
-                .insert("x-intercepted", Some(bytes::Bytes::from_static(b"true")));
+                .append("x-intercepted", Some(bytes::Bytes::from_static(b"true")));
             Ok(())
         }
 
@@ -1316,7 +1316,7 @@ mod tests {
 
         impl ProducerInterceptor for HeaderAdder {
             fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
-                record.headers.insert(
+                record.headers.append(
                     self.0,
                     Some(bytes::Bytes::copy_from_slice(self.0.as_bytes())),
                 );
@@ -1429,7 +1429,7 @@ mod tests {
             fn on_send(&self, record: &mut Record, _ctx: &mut RecordContext) -> InterceptorResult {
                 record.partition = Some(5);
                 record.value = Some(bytes::Bytes::from_static(b"new"));
-                record.headers.insert("added", Some(bytes::Bytes::new()));
+                record.headers.append("added", Some(bytes::Bytes::new()));
                 Ok(())
             }
         }

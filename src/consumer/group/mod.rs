@@ -893,23 +893,18 @@ impl GroupCoordinator {
         let old_coordinator_id = self.coordinator_id.lock().replace(find_response.node_id);
         *self.coordinator_addr.write() = Some(coordinator_addr.clone());
 
-        // A new classic coordinator does not know the previous generation;
-        // rejoin rather than commit or heartbeat with a stale one. A KIP-848
-        // group's members and epochs move with the group, so the member keeps
-        // its id and epoch.
+        // The group's state moves with its coordinator: a classic group's
+        // members and generation are loaded from `__consumer_offsets`, a
+        // KIP-848 group's members and epochs from the group's log. The member
+        // keeps its identity and follows; a coordinator that does not know it
+        // answers UNKNOWN_MEMBER_ID or ILLEGAL_GENERATION, and that rejoins.
         if let Some(old_id) = old_coordinator_id
             && old_id != find_response.node_id
-            && !self.is_consumer_protocol()
         {
             info!(
-                "Group coordinator for '{}' changed from node {} to node {}; rejoining",
+                "Group coordinator for '{}' moved from node {} to node {}",
                 self.group_id, old_id, find_response.node_id
             );
-            self.reset_member_identity();
-            self.request_rejoin(format!(
-                "the group coordinator moved from node {old_id} to node {}",
-                find_response.node_id
-            ));
         }
 
         info!(

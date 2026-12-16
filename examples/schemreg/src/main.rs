@@ -34,7 +34,7 @@ impl<T: serde::Serialize, C: SchemaRegistryClient> Serializer<T> for AvroValue<C
                 .encoder
                 .try_encode_ser_with_header(value, topic, target)
                 .map_err(registry_error)?;
-            headers.insert(frame.header_name, Some(frame.header_value));
+            headers.append(frame.header_name, Some(frame.header_value));
             Ok(frame.payload)
         } else {
             self.encoder

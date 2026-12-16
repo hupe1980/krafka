@@ -100,7 +100,7 @@ fmt:
 
 # Lint every target and feature. Warnings are errors, matching CI.
 clippy:
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Type-check every target and feature.
 check:

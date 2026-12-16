@@ -70,19 +70,19 @@ pub fn record_for(dlq_topic: &str, original: &ConsumerRecord, error: &dyn fmt::D
     let mut headers = original.headers.clone();
 
     // Append provenance headers after original headers.
-    headers.insert(
+    headers.append(
         HEADER_ORIGINAL_TOPIC,
         Some(Bytes::copy_from_slice(original.topic.as_bytes())),
     );
-    headers.insert(
+    headers.append(
         HEADER_ORIGINAL_PARTITION,
         Some(Bytes::from(original.partition.to_string())),
     );
-    headers.insert(
+    headers.append(
         HEADER_ORIGINAL_OFFSET,
         Some(Bytes::from(original.offset.to_string())),
     );
-    headers.insert(
+    headers.append(
         HEADER_EXCEPTION_MESSAGE,
         Some(Bytes::from(error.to_string())),
     );
@@ -147,7 +147,7 @@ mod tests {
         let mut original = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("v")));
         original
             .headers
-            .insert("x-trace-id", Some(Bytes::from("abc123")));
+            .append("x-trace-id", Some(Bytes::from("abc123")));
 
         let record = record_for("t.DLQ", &original, &"error");
 
@@ -191,8 +191,8 @@ mod tests {
     #[test]
     fn test_record_for_preserves_null_header_value() {
         let mut original = ConsumerRecord::new("t", 0, 0, None, Some(Bytes::from("v")));
-        original.headers.insert("null-hdr", None);
-        original.headers.insert("empty-hdr", Some(Bytes::new()));
+        original.headers.append("null-hdr", None);
+        original.headers.append("empty-hdr", Some(Bytes::new()));
 
         let record = record_for("t.DLQ", &original, &"error");
 

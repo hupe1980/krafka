@@ -58,7 +58,7 @@ not a complete record.
 
 - `Headers` is a type, no longer `Vec<(String, Option<Bytes>)>`. Its keys
   are `HeaderKey`s that borrow the fetched bytes. `iter()` and `&headers`
-  yield `(&str, Option<&Bytes>)`. Use `insert(key, value)` instead of
+  yield `(&str, Option<&Bytes>)`. Use `append(key, value)` instead of
   `push((key, value))`, `get`, `get_str` and `get_all` for lookups, and
   `Headers::from(vec)` or `collect()` to build from pairs.
   `Record::header`, `Record::null_header`, `TypedRecord::header` and
@@ -189,6 +189,11 @@ not a complete record.
 
 - `ConfigEntry::is_default` is true for broker defaults on
   DescribeConfigs v1 and later.
+
+- A classic group member keeps its member ID and generation when its
+  coordinator moves, as the group's state moves with it. It no longer
+  rejoins, so a coordinator failover no longer rebalances the group, and a
+  commit retried through the new coordinator is not refused.
 
 - A consumer-protocol member whose coordinator stops serving
   `ConsumerGroupHeartbeat` now fails with its partitions released instead of

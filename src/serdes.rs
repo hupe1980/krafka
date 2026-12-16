@@ -115,7 +115,7 @@ where
 ///         headers: &mut Headers,
 ///         value: &u64,
 ///     ) -> krafka::Result<Bytes> {
-///         headers.insert("content-type", Some(Bytes::from_static(b"u64-be")));
+///         headers.append("content-type", Some(Bytes::from_static(b"u64-be")));
 ///         Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
 ///     }
 /// }

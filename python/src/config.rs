@@ -86,7 +86,7 @@ pub(crate) fn headers(value: &Bound<'_, PyAny>) -> PyResult<Headers> {
             .extract()
             .map_err(|_| PyTypeError::new_err("headers must be (str, bytes | str | None) pairs"))?;
         let value = optional_payload(Some(&value), "a header value")?;
-        headers.push((key, value));
+        headers.append(key, value);
     }
     Ok(headers)
 }
@@ -98,7 +98,7 @@ pub(crate) fn headers_to_py<'py>(
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
     let items: Vec<(&str, Option<Bound<'py, PyBytes>>)> = headers
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_ref().map(|v| PyBytes::new(py, v))))
+        .map(|(k, v)| (k, v.map(|v| PyBytes::new(py, v))))
         .collect();
     pyo3::types::PyList::new(py, items)
 }
