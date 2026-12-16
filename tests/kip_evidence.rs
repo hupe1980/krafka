@@ -46,6 +46,8 @@ fn evidence() {
     { use krafka::interceptor::ProducerInterceptor as _; }
     // KIP-518
     let _ = krafka::admin::ListConsumerGroupsOptions::states;
+    // KIP-525
+    { use krafka::admin::CreatedTopic as _; }
     // KIP-554
     { use krafka::admin::ScramCredentialInfo as _; }
     // KIP-554
@@ -88,6 +90,10 @@ fn evidence() {
     { use krafka::admin::ConsumerGroupDescription as _; }
     // KIP-853
     { use krafka::admin::QuorumNode as _; }
+    // KIP-853
+    { use krafka::admin::AddRaftVoterOptions as _; }
+    // KIP-853
+    { use krafka::admin::RemoveRaftVoterOptions as _; }
     // KIP-890
     { use krafka::producer::TransactionVersion as _; }
     // KIP-899

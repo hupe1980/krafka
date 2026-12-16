@@ -331,7 +331,7 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 60 implemented · 7 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071, KIP-1242). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 62 implemented · 5 partial (KIP-368, KIP-794, KIP-800, KIP-1071, KIP-1242). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -344,10 +344,8 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
-- **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
-- **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed

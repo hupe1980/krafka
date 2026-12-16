@@ -39,7 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     for (name, result) in created {
         match result {
-            Ok(()) => println!("created {name}"),
+            Ok(topic) => println!(
+                "created {name}: {:?} partitions, replication factor {:?}",
+                topic.num_partitions, topic.replication_factor
+            ),
             Err(error) => println!("create {name}: {error}"),
         }
     }

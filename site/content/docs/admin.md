@@ -73,7 +73,7 @@ let results = admin
     .await?;
 for (topic, result) in results {
     match result {
-        Ok(()) => println!("created {topic}"),
+        Ok(created) => println!("created {topic} with ID {:?}", created.topic_id),
         Err(KrafkaError::Broker { code: ErrorCode::TopicAlreadyExists, .. }) => {
             println!("{topic} already exists");
         }
@@ -191,11 +191,23 @@ let topics = [
 ];
 let results = admin.create_topics(topics, CreateTopicsOptions::default()).await?;
 for (topic, result) in &results {
-    if let Err(e) = result {
-        eprintln!("{topic}: {e}");
+    match result {
+        Ok(created) => println!(
+            "{topic}: id {:?}, {:?} partitions, replication factor {:?}",
+            created.topic_id, created.num_partitions, created.replication_factor
+        ),
+        Err(e) => eprintln!("{topic}: {e}"),
     }
 }
 ```
+
+Each created topic is a `CreatedTopic` carrying what the controller reports:
+the topic ID, the partition count, the replication factor and `configs`, the
+topic's effective configuration. A `validate_only` request returns the same
+shape without a topic ID, so a dry run shows the defaults the controller
+would apply. A caller allowed to create a topic but not to describe its
+configs gets `configs: Err(..)` with `TopicAuthorizationFailed` while the
+topic itself succeeds. Sensitive values are `None`.
 
 `NewTopic::with_replica_assignment` places replicas explicitly (partition →
 broker IDs, the first being the preferred leader).
@@ -827,6 +839,59 @@ for voter in &quorum.voters {
 
 From `DescribeQuorum` v2 (KIP-853) voters carry a directory ID and `nodes`
 lists each node's listeners.
+
+### Adding and removing voters (KIP-853)
+
+A cluster with a dynamic quorum (`kraft.version` 1) changes its controller
+voters at runtime. `add_raft_voter` promotes a controller that runs as an
+observer, and `remove_raft_voter` removes a voter. Take the replica ID,
+directory ID and listeners from `describe_metadata_quorum`:
+
+```rust,compile
+use krafka::admin::{AddRaftVoterOptions, DescribeMetadataQuorumOptions, RemoveRaftVoterOptions};
+
+let quorum = admin
+    .describe_metadata_quorum(DescribeMetadataQuorumOptions::default())
+    .await?;
+for observer in &quorum.observers {
+    let node = quorum.nodes.iter().find(|n| n.node_id == observer.replica_id);
+    if let (Some(directory_id), Some(node)) = (observer.directory_id, node) {
+        admin
+            .add_raft_voter(
+                observer.replica_id,
+                directory_id,
+                node.listeners.clone(),
+                AddRaftVoterOptions::default(),
+            )
+            .await?;
+    }
+}
+
+if let Some(directory_id) = quorum.voters[0].directory_id {
+    admin
+        .remove_raft_voter(
+            quorum.voters[0].replica_id,
+            directory_id,
+            RemoveRaftVoterOptions::default(),
+        )
+        .await?;
+}
+```
+
+`QuorumListener::new(name, host, port)` builds an endpoint by hand. Both
+calls return once the controller commits the new voter set. `cluster_id` on
+either options struct makes a controller of any other cluster refuse the
+change with `INCONSISTENT_CLUSTER_ID`.
+
+The arguments are checked and the API version is negotiated before anything
+is sent. Invalid arguments are a negative ID, an all-zero directory ID, no
+listener, or a listener without a name, a host or a port. A repeated listener
+name is also invalid. A change is sent once. `NOT_CONTROLLER` and the other
+answers that mean "not applied" are retried within the deadline. A lost
+reply, a deadline that passes after sending, or `REQUEST_TIMED_OUT` fail the
+call with the outcome unknown. Describe the quorum before trying again,
+because a blind retry can report `DUPLICATE_VOTER` or `VOTER_NOT_FOUND` for a
+change that succeeded.
 
 ## Common topic configurations
 

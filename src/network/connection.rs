@@ -4929,17 +4929,18 @@ mod tests {
     fn test_the_peeked_value_agrees_with_the_real_decoders() {
         use crate::protocol::VersionedDecode;
 
-        // CreateTopics v4: throttle_time_ms, then an i32 array length.
+        // CreateTopics v5 (flexible): throttle_time_ms, compact array, tags.
         let mut body = BytesMut::new();
         body.put_i32(777);
-        body.put_i32(0);
+        body.put_u8(1);
+        body.put_u8(0);
         let body = body.freeze();
         assert_eq!(
-            leading_throttle_time_ms(ApiKey::CreateTopics, 4, &body),
+            leading_throttle_time_ms(ApiKey::CreateTopics, 5, &body),
             Some(777)
         );
         let decoded =
-            crate::protocol::CreateTopicsResponse::decode_versioned(4, &mut body.clone()).unwrap();
+            crate::protocol::CreateTopicsResponse::decode_versioned(5, &mut body.clone()).unwrap();
         assert_eq!(decoded.throttle_time_ms, 777);
 
         // DeleteGroups v2 (flexible): throttle_time_ms, compact array, tags.

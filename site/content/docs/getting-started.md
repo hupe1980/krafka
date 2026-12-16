@@ -182,7 +182,10 @@ async fn main() -> krafka::Result<()> {
     // One result per topic.
     for (name, result) in results {
         match result {
-            Ok(()) => println!("Created topic: {name}"),
+            Ok(created) => println!(
+                "Created topic {name} with {:?} partitions",
+                created.num_partitions
+            ),
             Err(e) => println!("Failed to create {name}: {e}"),
         }
     }

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::metadata::TopicInfo;
 use crate::protocol::{
-    ApiKey, CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig,
+    ApiKey, CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig, CreatableTopicResult,
     CreatePartitionsRequest, CreatePartitionsResponse, CreatePartitionsTopic, CreateTopicsRequest,
     CreateTopicsResponse, DeleteTopicState, DeleteTopicsRequest, DeleteTopicsResponse,
     DescribeTopicPartitionsCursor, DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse,
@@ -13,8 +13,9 @@ use crate::protocol::{
 };
 use crate::{BrokerId, PartitionId};
 
+use super::configs::DEFAULT_CONFIG_SOURCE;
 use super::driver::{Mode, Target, answer, exchange, negotiate};
-use super::{AdminClient, validate_topics};
+use super::{AdminClient, ConfigEntry, validate_topics};
 
 /// Partitions per `DescribeTopicPartitions` page.
 const RESPONSE_PARTITION_LIMIT: i32 = 2000;
@@ -213,6 +214,56 @@ admin_options! {
     DescribeTopicsOptions {}
 }
 
+/// What the controller reports for a created or validated topic
+/// (`CreateTopics` v5+, KIP-525).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct CreatedTopic {
+    /// Topic ID; `None` when the controller assigned none, as for a
+    /// validate-only request.
+    pub topic_id: Option<[u8; 16]>,
+    /// Partition count; `None` when the controller withheld it.
+    pub num_partitions: Option<i32>,
+    /// Replication factor; `None` when the controller withheld it.
+    pub replication_factor: Option<i16>,
+    /// The topic's effective configuration, or the broker's reason for
+    /// withholding it: `TopicAuthorizationFailed` when the caller may create
+    /// the topic but not describe its configs. Sensitive values are `None`.
+    pub configs: Result<Vec<ConfigEntry>>,
+}
+
+impl CreatedTopic {
+    fn from_wire(topic: CreatableTopicResult) -> Self {
+        let configs = match (topic.topic_config_error_code, topic.configs) {
+            (ErrorCode::None, configs) => Ok(configs
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| ConfigEntry {
+                    is_default: c.config_source == DEFAULT_CONFIG_SOURCE,
+                    name: c.name,
+                    value: c.value,
+                    read_only: c.read_only,
+                    is_sensitive: c.is_sensitive,
+                    config_source: c.config_source,
+                    synonyms: Vec::new(),
+                    config_type: 0,
+                    documentation: None,
+                })
+                .collect()),
+            (code, _) => Err(KrafkaError::broker(
+                code,
+                format!("{code:?}: the controller withheld the topic's configs"),
+            )),
+        };
+        Self {
+            topic_id: topic.topic_id,
+            num_partitions: (topic.num_partitions >= 0).then_some(topic.num_partitions),
+            replication_factor: (topic.replication_factor >= 0).then_some(topic.replication_factor),
+            configs,
+        }
+    }
+}
+
 /// A described topic.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -294,8 +345,23 @@ fn unique<'a>(what: &str, names: impl IntoIterator<Item = &'a str>) -> Result<()
 impl AdminClient {
     /// Create topics (controller).
     ///
-    /// Returns a result per topic name. An existing topic is
+    /// Returns a result per topic name: the [`CreatedTopic`] with its ID,
+    /// partition count, replication factor and effective configuration, also
+    /// for a [`validate_only`](CreateTopicsOptions::validate_only) request. An
+    /// existing topic is
     /// `Err(KrafkaError::Broker { code: ErrorCode::TopicAlreadyExists, .. })`.
+    ///
+    /// ```no_run
+    /// # use krafka::admin::{AdminClient, CreateTopicsOptions, NewTopic};
+    /// # async fn example(admin: &AdminClient) -> Result<(), krafka::error::KrafkaError> {
+    /// let created = admin
+    ///     .create_topics([NewTopic::new("orders", 6, 3)?], CreateTopicsOptions::default())
+    ///     .await?;
+    /// let orders = created["orders"].as_ref().map_err(Clone::clone)?;
+    /// println!("{:?} partitions", orders.num_partitions);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -304,7 +370,7 @@ impl AdminClient {
         &self,
         topics: impl IntoIterator<Item = NewTopic>,
         options: CreateTopicsOptions,
-    ) -> Result<HashMap<String, Result<()>>> {
+    ) -> Result<HashMap<String, Result<CreatedTopic>>> {
         let topics: HashMap<String, NewTopic> = {
             let list: Vec<NewTopic> = topics.into_iter().collect();
             unique("topic", list.iter().map(|t| t.name.as_str()))?;
@@ -335,7 +401,12 @@ impl AdminClient {
                     Ok(response
                         .topics
                         .into_iter()
-                        .map(|t| (t.name, answer(t.error_code, t.error_message)))
+                        .map(|t| {
+                            let name = t.name.clone();
+                            let result = answer(t.error_code, t.error_message.clone())
+                                .map(|()| CreatedTopic::from_wire(t));
+                            (name, result)
+                        })
                         .collect())
                 },
             )
@@ -663,7 +734,7 @@ async fn describe_topic_partitions(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::protocol::VersionedEncode;
+    use crate::protocol::{CreatableTopicConfigs, VersionedEncode};
 
     #[test]
     fn test_new_topic() {
@@ -741,6 +812,67 @@ mod tests {
             .encode_versioned(versions::CREATE_TOPICS_MAX, &mut buf)
             .unwrap();
         assert!(!buf.is_empty());
+    }
+
+    fn wire_result(
+        code: ErrorCode,
+        configs: Option<Vec<CreatableTopicConfigs>>,
+    ) -> CreatableTopicResult {
+        CreatableTopicResult {
+            name: "orders".into(),
+            topic_id: Some([1; 16]),
+            error_code: ErrorCode::None,
+            error_message: None,
+            num_partitions: -1,
+            replication_factor: 3,
+            configs,
+            topic_config_error_code: code,
+        }
+    }
+
+    #[test]
+    fn withheld_configs_are_a_typed_error_not_an_empty_list() {
+        let created =
+            CreatedTopic::from_wire(wire_result(ErrorCode::TopicAuthorizationFailed, None));
+        assert!(matches!(
+            created.configs,
+            Err(KrafkaError::Broker {
+                code: ErrorCode::TopicAuthorizationFailed,
+                ..
+            })
+        ));
+        assert_eq!(created.num_partitions, None);
+        assert_eq!(created.replication_factor, Some(3));
+        assert_eq!(created.topic_id, Some([1; 16]));
+    }
+
+    #[test]
+    fn returned_configs_keep_source_and_sensitivity() {
+        let created = CreatedTopic::from_wire(wire_result(
+            ErrorCode::None,
+            Some(vec![
+                CreatableTopicConfigs {
+                    name: "retention.ms".into(),
+                    value: Some("604800000".into()),
+                    read_only: false,
+                    config_source: DEFAULT_CONFIG_SOURCE,
+                    is_sensitive: false,
+                },
+                CreatableTopicConfigs {
+                    name: "secret".into(),
+                    value: None,
+                    read_only: false,
+                    config_source: 1,
+                    is_sensitive: true,
+                },
+            ]),
+        ));
+        let configs = created.configs.unwrap();
+        assert!(configs[0].is_default);
+        assert_eq!(
+            configs[1].config_value(),
+            crate::admin::ConfigValue::Sensitive
+        );
     }
 
     #[test]

@@ -155,6 +155,11 @@ impl std::fmt::Display for ConfigParseError {
 
 impl std::error::Error for ConfigParseError {}
 
+/// `ConfigSource` of a value that comes from the broker's static default
+/// (`DEFAULT_CONFIG`). From DescribeConfigs v1 the source replaces the
+/// `is_default` flag.
+pub(super) const DEFAULT_CONFIG_SOURCE: i8 = 5;
+
 /// A configuration entry.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -415,7 +420,8 @@ impl AdminClient {
                                         name: c.name,
                                         value: c.value,
                                         read_only: c.read_only,
-                                        is_default: c.is_default,
+                                        is_default: c.is_default
+                                            || c.config_source == DEFAULT_CONFIG_SOURCE,
                                         is_sensitive: c.is_sensitive,
                                         config_source: c.config_source,
                                         synonyms: c

@@ -13,6 +13,24 @@ not a complete record.
 
 ## [Unreleased]
 
+### Added
+
+- Add and remove KRaft controller voters with `AdminClient::add_raft_voter`
+  and `AdminClient::remove_raft_voter` (KIP-853). A change is never re-sent
+  after a lost reply. `QuorumListener::new` builds an endpoint.
+
+### Fixed
+
+- `ConfigEntry::is_default` is true for broker defaults on
+  DescribeConfigs v1 and later.
+
+### Breaking
+
+- `create_topics` returns `Result<CreatedTopic>` per topic, with the topic ID,
+  partition count, replication factor and effective configs (KIP-525).
+  Replace `Ok(())` with `Ok(_)` or read the fields. CreateTopics needs v5,
+  which every supported broker serves.
+
 ## [0.35.0] — 2026-12-16
 
 ### Added

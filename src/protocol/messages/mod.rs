@@ -210,6 +210,9 @@ pub use share_group_offsets::*;
 mod unregister_controller;
 pub use unregister_controller::*;
 
+mod raft_voter;
+pub use raft_voter::*;
+
 mod streams_group_describe;
 pub use streams_group_describe::*;
 

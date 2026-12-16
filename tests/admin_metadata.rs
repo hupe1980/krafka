@@ -731,6 +731,57 @@ async fn an_unanswered_write_is_not_retried() {
     assert_eq!(broker.request_count(ApiKey::CreateTopics), 1);
 }
 
+/// A created topic reports its ID, partition count, replication factor and
+/// configs (KIP-525); a validate-only request reports the same shape without
+/// an ID; v5 has no ID but still carries the rest.
+#[tokio::test]
+async fn created_topics_report_id_counts_and_configs() {
+    for version in [5, 7] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.set_api_versions(ApiKey::CreateTopics, version, version);
+        let (_client, admin) = shared(&broker).await;
+
+        let created = admin
+            .create_topics(
+                [NewTopic::new("orders", 3, 2)
+                    .unwrap()
+                    .with_config("cleanup.policy", "compact")],
+                CreateTopicsOptions::default(),
+            )
+            .await
+            .unwrap();
+        let orders = created["orders"].as_ref().unwrap();
+        assert_eq!(orders.num_partitions, Some(3));
+        assert_eq!(orders.replication_factor, Some(2));
+        let expected_id = (version >= 7).then(|| broker.topic_id("orders").unwrap());
+        assert_eq!(orders.topic_id, expected_id);
+        let configs = orders.configs.as_ref().unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].name, "cleanup.policy");
+        assert_eq!(configs[0].value.as_deref(), Some("compact"));
+        assert!(!configs[0].is_default);
+
+        let validated = admin
+            .create_topics(
+                [NewTopic::new("dry", 4, 1).unwrap()],
+                CreateTopicsOptions::default().validate_only(true),
+            )
+            .await
+            .unwrap();
+        let dry = validated["dry"].as_ref().unwrap();
+        assert_eq!(dry.num_partitions, Some(4));
+        assert_eq!(dry.topic_id, None);
+        assert!(broker.topic_id("dry").is_none());
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .filter(|r| r.api_key == ApiKey::CreateTopics)
+                .all(|r| r.api_version == version)
+        );
+    }
+}
+
 /// Creating an existing topic reports `TOPIC_ALREADY_EXISTS` for that topic
 /// only.
 #[tokio::test]
@@ -884,6 +935,220 @@ async fn controller_removal_requires_negotiation_and_never_replays_a_lost_reply(
             usize::from(supported)
         );
     }
+}
+
+const VOTER_DIR: [u8; 16] = [7; 16];
+
+fn voter_endpoint() -> Vec<krafka::admin::QuorumListener> {
+    vec![krafka::admin::QuorumListener::new("CONTROLLER", "c3", 9093)]
+}
+
+fn add_options() -> krafka::admin::AddRaftVoterOptions {
+    krafka::admin::AddRaftVoterOptions::default().timeout(Duration::from_secs(2))
+}
+
+fn remove_options() -> krafka::admin::RemoveRaftVoterOptions {
+    krafka::admin::RemoveRaftVoterOptions::default().timeout(Duration::from_secs(2))
+}
+
+fn voter_requests(broker: &FakeBroker) -> usize {
+    broker.request_count(ApiKey::AddRaftVoter) + broker.request_count(ApiKey::RemoveRaftVoter)
+}
+
+/// Every invalid voter argument, and a broker with no supported version,
+/// fail before anything reaches the wire.
+#[tokio::test]
+async fn voter_changes_validate_and_negotiate_before_sending() {
+    use krafka::admin::QuorumListener;
+    let broker = FakeBroker::start().await.unwrap();
+    let (_client, admin) = shared(&broker).await;
+
+    let invalid: Vec<(i32, [u8; 16], Vec<QuorumListener>)> = vec![
+        (-1, VOTER_DIR, voter_endpoint()),
+        (3, [0; 16], voter_endpoint()),
+        (3, VOTER_DIR, vec![]),
+        (3, VOTER_DIR, vec![QuorumListener::new("", "c3", 9093)]),
+        (
+            3,
+            VOTER_DIR,
+            vec![QuorumListener::new("CONTROLLER", "", 9093)],
+        ),
+        (
+            3,
+            VOTER_DIR,
+            vec![QuorumListener::new("CONTROLLER", "c3", 0)],
+        ),
+        (
+            3,
+            VOTER_DIR,
+            vec![
+                QuorumListener::new("CONTROLLER", "c3", 9093),
+                QuorumListener::new("CONTROLLER", "c3b", 9094),
+            ],
+        ),
+    ];
+    for (voter_id, directory_id, listeners) in invalid {
+        let err = admin
+            .add_raft_voter(voter_id, directory_id, listeners, add_options())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
+    }
+    for (voter_id, directory_id) in [(-1, VOTER_DIR), (3, [0; 16])] {
+        let err = admin
+            .remove_raft_voter(voter_id, directory_id, remove_options())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
+    }
+    assert_eq!(voter_requests(&broker), 0);
+
+    // A broker advertising only versions newer than the client speaks.
+    let broker = FakeBroker::start().await.unwrap();
+    broker.set_api_versions(ApiKey::AddRaftVoter, 2, 2);
+    broker.set_api_versions(ApiKey::RemoveRaftVoter, 1, 1);
+    let (_client, admin) = shared(&broker).await;
+    let add = admin
+        .add_raft_voter(3, VOTER_DIR, voter_endpoint(), add_options())
+        .await
+        .unwrap_err();
+    let remove = admin
+        .remove_raft_voter(3, VOTER_DIR, remove_options())
+        .await
+        .unwrap_err();
+    for err in [add, remove] {
+        assert_eq!(
+            err.protocol_error_kind(),
+            Some(krafka::error::ProtocolErrorKind::UnknownApiVersion),
+            "{err:?}"
+        );
+    }
+    assert_eq!(voter_requests(&broker), 0);
+}
+
+/// A valid add and remove change the controller's voter set, on v0 and v1,
+/// and a cluster ID guard naming another cluster changes nothing.
+#[tokio::test]
+async fn voter_changes_reach_the_voter_set() {
+    for add_version in [0, 1] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.set_api_versions(ApiKey::AddRaftVoter, add_version, add_version);
+        let (_client, admin) = shared(&broker).await;
+
+        let wrong_cluster = admin
+            .add_raft_voter(
+                3,
+                VOTER_DIR,
+                voter_endpoint(),
+                add_options().cluster_id("another-cluster".into()),
+            )
+            .await;
+        assert!(is_code(&wrong_cluster, ErrorCode::InconsistentClusterId));
+        assert!(broker.raft_voters().is_empty());
+
+        let cluster_id = broker.with_state(|s| s.cluster_id.clone());
+        admin
+            .add_raft_voter(
+                3,
+                VOTER_DIR,
+                voter_endpoint(),
+                add_options().cluster_id(cluster_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(broker.raft_voters(), vec![(3, VOTER_DIR)]);
+
+        let wrong_directory = admin.remove_raft_voter(3, [8; 16], remove_options()).await;
+        assert!(is_code(&wrong_directory, ErrorCode::VoterNotFound));
+        admin
+            .remove_raft_voter(3, VOTER_DIR, remove_options())
+            .await
+            .unwrap();
+        assert!(broker.raft_voters().is_empty());
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .filter(|r| r.api_key == ApiKey::AddRaftVoter)
+                .all(|r| r.api_version == add_version)
+        );
+    }
+}
+
+/// A voter change applied and then unanswered fails after one request: the
+/// change happened, so a re-send would report `DUPLICATE_VOTER` or
+/// `VOTER_NOT_FOUND` for a change that succeeded.
+#[tokio::test]
+async fn an_applied_voter_change_with_a_lost_reply_is_not_resent() {
+    let broker = FakeBroker::start().await.unwrap();
+    let (_client, admin) = shared(&broker).await;
+
+    broker.on_once(ApiKey::AddRaftVoter, |_| {
+        Control::ApplyThen(Box::new(Control::Disconnect))
+    });
+    let add = admin
+        .add_raft_voter(3, VOTER_DIR, voter_endpoint(), add_options())
+        .await;
+    assert!(matches!(add, Err(KrafkaError::Network(_))), "{add:?}");
+    assert_eq!(broker.request_count(ApiKey::AddRaftVoter), 1);
+    assert_eq!(broker.raft_voters(), vec![(3, VOTER_DIR)]);
+
+    broker.on_once(ApiKey::RemoveRaftVoter, |_| {
+        Control::ApplyThen(Box::new(Control::Silence))
+    });
+    let remove = admin
+        .remove_raft_voter(
+            3,
+            VOTER_DIR,
+            krafka::admin::RemoveRaftVoterOptions::default().timeout(Duration::from_millis(500)),
+        )
+        .await;
+    assert!(
+        matches!(
+            remove,
+            Err(KrafkaError::Timeout { .. } | KrafkaError::Network(_))
+        ),
+        "{remove:?}"
+    );
+    assert_eq!(broker.request_count(ApiKey::RemoveRaftVoter), 1);
+    assert!(broker.raft_voters().is_empty());
+}
+
+/// "Not applied" answers are retried within the deadline; answers that
+/// decide the outcome, or leave it unknown, are returned after one request.
+#[tokio::test]
+async fn voter_change_answers_are_classified_per_code() {
+    let broker = FakeBroker::start().await.unwrap();
+    let (_client, admin) = shared(&broker).await;
+
+    broker.on_once(ApiKey::AddRaftVoter, |_| {
+        Control::Error(ErrorCode::NotController)
+    });
+    admin
+        .add_raft_voter(3, VOTER_DIR, voter_endpoint(), add_options())
+        .await
+        .unwrap();
+    assert_eq!(broker.request_count(ApiKey::AddRaftVoter), 2);
+
+    let duplicate = admin
+        .add_raft_voter(3, VOTER_DIR, voter_endpoint(), add_options())
+        .await;
+    assert!(
+        is_code(&duplicate, ErrorCode::DuplicateVoter),
+        "{duplicate:?}"
+    );
+    assert_eq!(broker.request_count(ApiKey::AddRaftVoter), 3);
+
+    for code in [ErrorCode::RequestTimedOut, ErrorCode::UnsupportedVersion] {
+        broker.clear_requests();
+        broker.on_once(ApiKey::RemoveRaftVoter, move |_| Control::Error(code));
+        let remove = admin
+            .remove_raft_voter(3, VOTER_DIR, remove_options())
+            .await;
+        assert!(is_code(&remove, code), "{remove:?}");
+        assert_eq!(broker.request_count(ApiKey::RemoveRaftVoter), 1);
+    }
+    assert_eq!(broker.raft_voters(), vec![(3, VOTER_DIR)]);
 }
 
 #[tokio::test]

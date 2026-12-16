@@ -297,6 +297,8 @@ impl ApiKey {
             | Self::DescribeShareGroupOffsets
             | Self::AlterShareGroupOffsets
             | Self::DeleteShareGroupOffsets
+            | Self::AddRaftVoter
+            | Self::RemoveRaftVoter
             | Self::UnregisterController => 0,
             _ => return None,
         };

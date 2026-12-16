@@ -130,9 +130,8 @@ evidence = ["api:ListGroups@4", "symbol:krafka::admin::ListConsumerGroupsOptions
 [[kip]]
 id = "KIP-525"
 title = "Return topic metadata and configs in CreateTopics response"
-status = "partial"
-evidence = ["api:CreateTopics@5"]
-reason = "CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced."
+status = "implemented"
+evidence = ["api:CreateTopics@5", "symbol:krafka::admin::CreatedTopic"]
 
 [[kip]]
 id = "KIP-554"
@@ -229,10 +228,8 @@ evidence = ["api:ConsumerGroupHeartbeat@0", "api:ConsumerGroupDescribe@0", "api:
 [[kip]]
 id = "KIP-853"
 title = "KRaft controller membership changes"
-status = "partial"
-evidence = ["api:DescribeQuorum@2", "api:Fetch@17", "symbol:krafka::admin::QuorumNode"]
-reason = "Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented."
-absent = ["AddRaftVoter", "RemoveRaftVoter"]
+status = "implemented"
+evidence = ["api:DescribeQuorum@2", "api:Fetch@17", "api:AddRaftVoter@1", "api:RemoveRaftVoter@0", "symbol:krafka::admin::QuorumNode", "symbol:krafka::admin::AddRaftVoterOptions", "symbol:krafka::admin::RemoveRaftVoterOptions"]
 
 [[kip]]
 id = "KIP-890"

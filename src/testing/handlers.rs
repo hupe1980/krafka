@@ -79,7 +79,8 @@ pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
         // from the version, as Kafka does: v5 is TV2 and bumps the epoch at
         // every completion, v4 and below is TV1 and does not.
         (ApiKey::EndTxn, 3, 5),
-        (ApiKey::CreateTopics, 4, 4),
+        // v5 is the floor: the KIP-525 fields. v7 adds the topic ID.
+        (ApiKey::CreateTopics, 5, 7),
         (ApiKey::DeleteTopics, 3, 3),
         // KIP-932 share groups. ShareFetch and ShareAcknowledge v2 add
         // ShareAcquireMode (KIP-1206) and IsRenewAck (KIP-1222).
@@ -91,6 +92,10 @@ pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
         // `Results` array; overriding this down to v0 is how a test reaches
         // the client's "validate_only needs v1+" refusal.
         (ApiKey::UpdateFeatures, 2, 2),
+        // KIP-853 controller membership, forwarded to the controller by any
+        // broker. v1 adds AckWhenCommitted.
+        (ApiKey::AddRaftVoter, 0, 1),
+        (ApiKey::RemoveRaftVoter, 0, 0),
         // KIP-1071, describe half only — see `streams_group_describe`.
         (ApiKey::StreamsGroupDescribe, 0, 0),
         // v4 is the newest non-flexible DescribeGroups, and the newest one
@@ -162,12 +167,15 @@ pub(crate) fn dispatch(
         ApiKey::AddOffsetsToTxn => add_offsets_to_txn(body, api_version, node_id, state, out),
         ApiKey::TxnOffsetCommit => txn_offset_commit(body, api_version, node_id, state, out),
         ApiKey::EndTxn => end_txn(body, api_version, node_id, state, out),
-        ApiKey::CreateTopics => create_topics(body, node_id, state, out),
+        ApiKey::CreateTopics => create_topics(body, api_version, node_id, state, out),
         ApiKey::DeleteTopics => delete_topics(body, node_id, state, out),
         ApiKey::ShareGroupHeartbeat => share_group_heartbeat(body, node_id, state, out),
         ApiKey::ShareGroupDescribe => share_group_describe(body, node_id, state, out),
         ApiKey::ShareAcknowledge => share_acknowledge(body, api_version, node_id, state, out),
         ApiKey::UpdateFeatures => update_features(body, api_version, node_id, state, out),
+        ApiKey::AddRaftVoter | ApiKey::RemoveRaftVoter => {
+            raft_voter_change(api_key, body, api_version, state, out)
+        }
         ApiKey::StreamsGroupDescribe => streams_group_describe(body, node_id, state, out),
         ApiKey::DescribeGroups => describe_groups(body, node_id, state, out),
         ApiKey::GetTelemetrySubscriptions => get_telemetry_subscriptions(body, state, out),
@@ -493,6 +501,10 @@ pub(crate) fn dispatch_error(
             write_compact_array_len(out, 0)?;
             write_empty_tagged_fields(out)
         }
+        ApiKey::AddRaftVoter | ApiKey::RemoveRaftVoter => {
+            RaftVoterReq::read(api_key, api_version, body)?;
+            write_raft_voter_response(out, code)
+        }
         ApiKey::UpdateFeatures => {
             let req = UpdateFeaturesReq::read(body, api_version)?;
             out.put_i32(0);
@@ -538,14 +550,20 @@ pub(crate) fn dispatch_error(
         }
         ApiKey::CreateTopics => {
             let req = CreateTopicsReq::read(body)?;
-            out.put_i32(0);
-            write_array_len(out, req.topics.len())?;
-            for topic in &req.topics {
-                write_string(out, &topic.name)?;
-                write_error(out, code);
-                write_nullable_string(out, Some("injected by the fake broker"))?;
-            }
-            Ok(())
+            let entries: Vec<_> = req
+                .topics
+                .iter()
+                .map(|topic| CreatedTopicEntry {
+                    name: &topic.name,
+                    topic_id: [0; 16],
+                    error: code,
+                    message: Some("injected by the fake broker"),
+                    num_partitions: -1,
+                    replication_factor: -1,
+                    configs: None,
+                })
+                .collect();
+            write_create_topics_response(out, api_version, &entries)
         }
         ApiKey::DeleteTopics => {
             let req = DeleteTopicsReq::read(body)?;
@@ -3128,6 +3146,7 @@ fn end_txn_outcome(
 
 fn create_topics(
     body: &mut Bytes,
+    api_version: i16,
     node_id: i32,
     state: &mut ClusterState,
     out: &mut BytesMut,
@@ -3138,37 +3157,63 @@ fn create_topics(
     // anywhere else is what exercises the admin client's controller
     // re-resolution path.
     if state.controller_id != node_id {
-        out.put_i32(0);
-        write_array_len(out, req.topics.len())?;
-        for topic in &req.topics {
-            write_string(out, &topic.name)?;
-            write_error(out, ErrorCode::NotController);
-            write_nullable_string(out, Some("this broker is not the controller"))?;
-        }
-        return Ok(());
+        let entries: Vec<_> = req
+            .topics
+            .iter()
+            .map(|topic| CreatedTopicEntry {
+                name: &topic.name,
+                topic_id: [0; 16],
+                error: ErrorCode::NotController,
+                message: Some("this broker is not the controller"),
+                num_partitions: -1,
+                replication_factor: -1,
+                configs: None,
+            })
+            .collect();
+        return write_create_topics_response(out, api_version, &entries);
     }
 
-    out.put_i32(0); // throttle_time_ms
-    write_array_len(out, req.topics.len())?;
+    // As Kafka does, a created or validated topic reports its partition
+    // count, replication factor and configs (KIP-525). The configs echo the
+    // requested overrides; a real broker also lists every default.
+    let mut entries = Vec::with_capacity(req.topics.len());
     for topic in &req.topics {
         let partitions = if topic.num_partitions > 0 {
             topic.num_partitions
         } else {
             state.default_partitions
         };
-        let (code, message) = if state.topics.contains_key(&topic.name) {
-            (ErrorCode::TopicAlreadyExists, Some("topic already exists"))
-        } else {
-            if !req.validate_only {
-                state.create_topic(&topic.name, partitions);
+        let replication_factor = topic.replication_factor.max(1);
+        let entry = if state.topics.contains_key(&topic.name) {
+            CreatedTopicEntry {
+                name: &topic.name,
+                topic_id: [0; 16],
+                error: ErrorCode::TopicAlreadyExists,
+                message: Some("topic already exists"),
+                num_partitions: -1,
+                replication_factor: -1,
+                configs: None,
             }
-            (ErrorCode::None, None)
+        } else {
+            let topic_id = if req.validate_only {
+                [0; 16]
+            } else {
+                state.create_topic(&topic.name, partitions);
+                state.topics[&topic.name].topic_id
+            };
+            CreatedTopicEntry {
+                name: &topic.name,
+                topic_id,
+                error: ErrorCode::None,
+                message: None,
+                num_partitions: partitions,
+                replication_factor,
+                configs: Some(&topic.configs),
+            }
         };
-        write_string(out, &topic.name)?;
-        write_error(out, code);
-        write_nullable_string(out, message)?;
+        entries.push(entry);
     }
-    Ok(())
+    write_create_topics_response(out, api_version, &entries)
 }
 
 /// Kafka's internal topics, reported with `is_internal` set as a broker does.
@@ -4134,6 +4179,49 @@ fn write_share_partitions(
 /// The updates are recorded on the cluster so a test can assert what the
 /// controller was actually asked to do — including, when `validate_only` is
 /// set, that it was asked to do nothing.
+/// `AddRaftVoter` and `RemoveRaftVoter` (KIP-853), served as the active
+/// controller would after forwarding: a cluster ID other than this cluster's
+/// is `INCONSISTENT_CLUSTER_ID`, adding a present replica is
+/// `DUPLICATE_VOTER`, and removing a replica not in the set with that
+/// directory ID is `VOTER_NOT_FOUND`.
+fn raft_voter_change(
+    api_key: ApiKey,
+    body: &mut Bytes,
+    api_version: i16,
+    state: &mut ClusterState,
+    out: &mut BytesMut,
+) -> Result<()> {
+    let req = RaftVoterReq::read(api_key, api_version, body)?;
+    let code = if req
+        .cluster_id
+        .as_ref()
+        .is_some_and(|id| *id != state.cluster_id)
+    {
+        ErrorCode::InconsistentClusterId
+    } else if api_key == ApiKey::AddRaftVoter {
+        match state.raft_voters.entry(req.voter_id) {
+            std::collections::btree_map::Entry::Occupied(_) => ErrorCode::DuplicateVoter,
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(req.directory_id);
+                ErrorCode::None
+            }
+        }
+    } else if state.raft_voters.get(&req.voter_id) == Some(&req.directory_id) {
+        state.raft_voters.remove(&req.voter_id);
+        ErrorCode::None
+    } else {
+        ErrorCode::VoterNotFound
+    };
+    write_raft_voter_response(out, code)
+}
+
+fn write_raft_voter_response(out: &mut BytesMut, code: ErrorCode) -> Result<()> {
+    out.put_i32(0); // throttle_time_ms
+    write_error(out, code);
+    write_compact_nullable_string(out, None)?;
+    write_empty_tagged_fields(out)
+}
+
 fn update_features(
     body: &mut Bytes,
     api_version: i16,
