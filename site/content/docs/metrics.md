@@ -184,8 +184,9 @@ krafka_consumer_last_poll_age_seconds
 
 `krafka_consumer_last_poll_age_seconds` is the time since a `poll` or `recv`
 round last started or returned. An idle `recv` starts a round every second, so
-waiting on an empty topic does not count as drift. The age is measured from
-the build before the first poll.
+waiting on an empty topic does not count as drift. It is zero before the
+first poll, which is what joins the group: a consumer that has not polled
+yet reads live and not ready.
 
 ### OpenTelemetry names
 

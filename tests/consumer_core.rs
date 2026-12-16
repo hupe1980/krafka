@@ -540,6 +540,14 @@ async fn stall_on(
         .build()
         .await
         .unwrap();
+    // Before the first poll nothing has joined: a slow start is live, not ready.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let before = consumer.health();
+    assert_eq!(before.last_poll_age, None, "{protocol:?}: no poll yet");
+    assert!(
+        before.is_live() && !before.is_ready(),
+        "{protocol:?}: a consumer that has not polled is live and not ready"
+    );
     consumer.subscribe(&["events"]).await.unwrap();
     wait_assigned(&consumer).await;
     assert!(

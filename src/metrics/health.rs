@@ -75,7 +75,8 @@ pub struct Health {
     /// consumer without a `group_id`.
     pub group: Option<GroupHealth>,
     /// Time since a `poll`/`recv` round last started or returned; `None`
-    /// for a producer or an admin client.
+    /// for a producer or an admin client, and for a consumer before its first
+    /// poll, which is what joins the group.
     pub last_poll_age: Option<Duration>,
     /// The configured `max_poll_interval` of a group member.
     pub max_poll_interval: Option<Duration>,

@@ -340,9 +340,9 @@ pub struct ConsumerMetrics {
     pub fetch_latency: Latency,
     /// Duration of successful offset or acknowledgement commits.
     pub commit_latency: Latency,
-    /// Time since a `poll`/`recv` round last started or returned, measured
-    /// from the build before the first one (a gauge). An idle `recv` starts a
-    /// round every second.
+    /// Time since a `poll`/`recv` round last started or returned; zero
+    /// before the first, which joins the group (a gauge). An idle `recv`
+    /// starts a round every second.
     pub last_poll_age: Duration,
     /// The configured `max_poll_interval`; zero without a consumer group.
     /// Alert on `last_poll_age / max_poll_interval` approaching one.
@@ -1411,7 +1411,7 @@ impl MetricsSource {
         let mut health = Health::connectivity(&self.pool, &self.metadata);
         if let Some(consumer) = &self.consumer {
             let now = Instant::now();
-            health.last_poll_age = Some(consumer.last_poll_age(now));
+            health.last_poll_age = consumer.last_poll_age(now);
             health.last_commit_age = consumer.last_commit_age(now);
             let interval = consumer.max_poll_interval();
             health.max_poll_interval = (!interval.is_zero()).then_some(interval);
@@ -1748,12 +1748,6 @@ impl Stamp {
             ),
         }
     }
-
-    /// Time since the last mark, or since the recorder was built.
-    pub(crate) fn age_or_since_built(&self, now: Instant) -> Duration {
-        self.age(now)
-            .unwrap_or_else(|| now.saturating_duration_since(self.origin))
-    }
 }
 
 /// Per-topic producer counters.
@@ -1990,8 +1984,10 @@ impl ConsumerRecorder {
         self.last_commit.mark();
     }
 
-    pub(crate) fn last_poll_age(&self, now: Instant) -> Duration {
-        self.last_poll.age_or_since_built(now)
+    /// Time since a poll round last started or returned; `None` before the
+    /// first, when the consumer has not joined a group and nothing waits on it.
+    pub(crate) fn last_poll_age(&self, now: Instant) -> Option<Duration> {
+        self.last_poll.age(now)
     }
 
     pub(crate) fn last_commit_age(&self, now: Instant) -> Option<Duration> {
@@ -2058,7 +2054,7 @@ impl ConsumerRecorder {
             poll_latency: self.poll_latency.snapshot(),
             fetch_latency: self.fetch_latency.snapshot(),
             commit_latency: self.commit_latency.snapshot(),
-            last_poll_age: self.last_poll_age(Instant::now()),
+            last_poll_age: self.last_poll_age(Instant::now()).unwrap_or_default(),
             max_poll_interval: self.max_poll_interval,
             lagging_partitions: Vec::new(),
             lag_series_omitted: 0,
