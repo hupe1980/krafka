@@ -152,9 +152,9 @@ succeed again), `fatal` (rebuild the client) and `code` (the broker's error code
 | Exception | Also a | Raised for |
 |---|---|---|
 | `ConfigError` | `ValueError` | An unknown, unsupported or invalid setting. |
-| `NetworkError` | `ConnectionError` | A refused or lost connection. |
+| `NetworkError` | `ConnectionError` | A refused or lost connection, or an identity provider that is down or answers 408, 429 or 5xx. |
 | `KafkaTimeoutError` | `TimeoutError` | An operation or a delivery that ran out of time. |
-| `AuthenticationError` | | Failed TLS or SASL authentication. |
+| `AuthenticationError` | | Failed TLS or SASL authentication, or a credential the identity provider refused. |
 | `AuthorizationError` | | An ACL denial. |
 | `BrokerError` | | Any other broker error code. |
 | `UnknownTopicError` | `BrokerError` | A missing topic or partition. |

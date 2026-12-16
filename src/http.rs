@@ -20,7 +20,13 @@
 //!   hostile server cannot exhaust memory by streaming an endless "header".
 //! - A wall-clock timeout always applies (see `DEFAULT_HTTP_TIMEOUT`), so a
 //!   slowloris peer cannot pin a task forever.
+//! - Failures say what they are: a connection that fails or closes early is a
+//!   retriable `Network` error, a TLS verdict or an unacceptable response is
+//!   `Auth`. Every message names the endpoint by `host:port` only, never its
+//!   path or query.
 
+use std::fmt;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +63,67 @@ const MAX_TRAILERS: usize = 32;
 /// minute is indistinguishable from a hung peer.
 pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Why a request failed, before the endpoint is named.
+#[derive(Debug)]
+enum HttpError {
+    /// The connection failed or closed below HTTP; the endpoint may answer
+    /// later.
+    Transport {
+        step: &'static str,
+        source: io::Error,
+    },
+    /// The TLS handshake failed: a verdict or a transport failure under it.
+    Tls(io::Error),
+    /// The endpoint answered, with something that is not an acceptable HTTP
+    /// response.
+    Invalid(String),
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport { step, source } => write!(f, "{step} failed: {source}"),
+            Self::Tls(source) => write!(f, "TLS handshake failed: {source}"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl HttpError {
+    /// The connection closed where `step` still needed bytes.
+    fn eof(step: &'static str) -> Self {
+        Self::Transport {
+            step,
+            source: io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before the response was complete",
+            ),
+        }
+    }
+
+    fn io(step: &'static str) -> impl FnOnce(io::Error) -> Self {
+        move |source| Self::Transport { step, source }
+    }
+
+    /// Classify for the caller: transport failures and TLS failures that are
+    /// not a TLS verdict are retriable `Network` errors, the rest `Auth`.
+    fn into_krafka(self, authority: &str) -> KrafkaError {
+        let message = format!("token endpoint {authority}: {self}");
+        match self {
+            Self::Transport { source, .. } => {
+                KrafkaError::network_caused(source.kind(), message, source)
+            }
+            Self::Tls(source) if crate::auth::tls::is_tls_verdict(&source) => {
+                KrafkaError::auth_with_source(message, source)
+            }
+            Self::Tls(source) => KrafkaError::network_caused(source.kind(), message, source),
+            Self::Invalid(_) => KrafkaError::auth(message),
+        }
+    }
+}
+
+type HttpResult<T> = std::result::Result<T, HttpError>;
+
 /// Read one newline-terminated line, rejecting anything longer than
 /// `MAX_LINE_BYTES`.
 ///
@@ -69,20 +136,30 @@ pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 async fn read_line_bounded<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     line: &mut String,
-    what: &str,
-) -> Result<usize> {
+    step: &'static str,
+) -> HttpResult<usize> {
     line.clear();
     let mut limited = (&mut *reader).take(MAX_LINE_BYTES + 1);
-    let n = limited
-        .read_line(line)
-        .await
-        .map_err(|e| KrafkaError::auth_with_source(format!("reading {what} failed: {e}"), e))?;
+    let n = limited.read_line(line).await.map_err(HttpError::io(step))?;
     if n as u64 > MAX_LINE_BYTES {
-        return Err(KrafkaError::auth(format!(
-            "{what} exceeds the {MAX_LINE_BYTES}-byte line limit"
+        return Err(HttpError::Invalid(format!(
+            "{step}: line exceeds the {MAX_LINE_BYTES}-byte line limit"
         )));
     }
     Ok(n)
+}
+
+/// [`read_line_bounded`] where the response cannot end: EOF is a transport
+/// failure, as a server that closes early is one.
+async fn read_required_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    line: &mut String,
+    step: &'static str,
+) -> HttpResult<()> {
+    match read_line_bounded(reader, line, step).await? {
+        0 => Err(HttpError::eof(step)),
+        _ => Ok(()),
+    }
 }
 
 // ── URL parser ────────────────────────────────────────────────────────────
@@ -93,6 +170,18 @@ struct ParsedUrl {
     port: u16,
     /// Path with leading `/`, including query string if any.
     path_and_query: String,
+}
+
+impl fmt::Display for ParsedUrl {
+    /// `host:port`, an IPv6 literal bracketed: what error messages name, so
+    /// they never carry the path or query.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
 }
 
 impl ParsedUrl {
@@ -116,57 +205,67 @@ impl ParsedUrl {
 }
 
 impl ParsedUrl {
+    /// Parse an absolute `http` or `https` URL. Errors never echo the URL:
+    /// its path or query may carry a secret.
     fn parse(url: &str) -> Result<Self> {
         let (is_https, rest) = if let Some(s) = url.strip_prefix("https://") {
             (true, s)
         } else if let Some(s) = url.strip_prefix("http://") {
             (false, s)
         } else {
-            return Err(KrafkaError::config(format!(
-                "URL must start with http:// or https://, got: {url}"
-            )));
+            return Err(KrafkaError::config(
+                "token endpoint URL must start with http:// or https://",
+            ));
         };
 
-        let path_start = rest.find('/').unwrap_or(rest.len());
+        let path_start = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..path_start];
-        let path_and_query = if path_start < rest.len() {
-            rest[path_start..].to_string()
-        } else {
-            "/".to_string()
+        let path_and_query = match &rest[path_start..] {
+            "" => "/".to_string(),
+            query if query.starts_with('?') => format!("/{query}"),
+            path => path.to_string(),
         };
+        if authority.contains('@') {
+            return Err(KrafkaError::config(
+                "token endpoint URL must not contain user info; pass credentials \
+                 with ClientCredentials",
+            ));
+        }
 
         let default_port: u16 = if is_https { 443 } else { 80 };
-        let (host, port) = if authority.starts_with('[') {
-            // IPv6 literal: `[::1]:8081`
-            let bracket_end = authority
-                .find(']')
-                .ok_or_else(|| KrafkaError::config(format!("unclosed '[' in URL: {url}")))?;
-            let ipv6_host = authority[1..bracket_end].to_string();
-            let after = &authority[bracket_end + 1..];
-            let port = if let Some(p) = after.strip_prefix(':') {
-                p.parse::<u16>()
-                    .map_err(|_| KrafkaError::config(format!("invalid port in URL: {url}")))?
-            } else {
-                default_port
-            };
-            (ipv6_host, port)
-        } else if let Some(colon) = authority.rfind(':') {
-            let port_str = &authority[colon + 1..];
-            if port_str.bytes().all(|b| b.is_ascii_digit()) && !port_str.is_empty() {
-                let port = port_str
-                    .parse::<u16>()
-                    .map_err(|_| KrafkaError::config(format!("invalid port in URL: {url}")))?;
-                (authority[..colon].to_string(), port)
-            } else {
-                (authority.to_string(), default_port)
-            }
-        } else {
-            (authority.to_string(), default_port)
+        let invalid_port = || {
+            KrafkaError::config(format!(
+                "token endpoint URL has an invalid port: {authority}"
+            ))
         };
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            // IPv6 literal: `[::1]:8081`
+            let (host, after) = bracketed.split_once(']').ok_or_else(|| {
+                KrafkaError::config(format!(
+                    "token endpoint URL has an unclosed '[': {authority}"
+                ))
+            })?;
+            let port = match after {
+                "" => default_port,
+                _ => after
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .ok_or_else(invalid_port)?,
+            };
+            (host, port)
+        } else {
+            match authority.split_once(':') {
+                None => (authority, default_port),
+                Some((host, port)) => (host, port.parse::<u16>().map_err(|_| invalid_port())?),
+            }
+        };
+        if host.is_empty() {
+            return Err(KrafkaError::config("token endpoint URL has no host"));
+        }
 
         Ok(Self {
             is_https,
-            host,
+            host: host.to_string(),
             port,
             path_and_query,
         })
@@ -237,12 +336,15 @@ pub(crate) struct HttpResponse {
     pub body: Zeroizing<Vec<u8>>,
 }
 
-/// Minimal async HTTP/1.1 client.
+/// Minimal async HTTP/1.1 client for one endpoint.
 ///
 /// Opens one new connection per request (no pooling). Sends a form-encoded
 /// `POST` over HTTP or HTTPS and reads `Content-Length`, chunked or
 /// read-to-close response bodies.
 pub(crate) struct HttpClient {
+    url: ParsedUrl,
+    /// The TLS server name, for an `https` endpoint.
+    server_name: Option<ServerName<'static>>,
     tls_config: Arc<rustls::ClientConfig>,
     /// Wall-clock budget for one request (connect + TLS + write + read).
     ///
@@ -253,22 +355,46 @@ pub(crate) struct HttpClient {
 }
 
 impl HttpClient {
-    /// Build a client that connects over `tls_config`.
+    /// Build a client for `url` that connects over `tls_config`.
     ///
     /// `timeout` bounds the whole request. `None` selects
     /// `DEFAULT_HTTP_TIMEOUT` rather than disabling the bound. A response
     /// body larger than `max_body_bytes` fails the request after at most that
     /// many body bytes (plus one read buffer) have been read.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] if `url` is not an absolute `http` or `https`
+    /// URL with a host, a valid port and, for `https`, a valid server name.
     pub fn new(
+        url: &str,
         tls_config: Arc<rustls::ClientConfig>,
         timeout: Option<Duration>,
         max_body_bytes: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let url = ParsedUrl::parse(url)?;
+        let server_name = if url.is_https {
+            let name = ServerName::try_from(url.host.clone()).map_err(|_| {
+                KrafkaError::config(format!(
+                    "token endpoint {url} is not a valid TLS server name"
+                ))
+            })?;
+            Some(name)
+        } else {
+            None
+        };
+        Ok(Self {
+            url,
+            server_name,
             tls_config,
             timeout: timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT),
             max_body_bytes,
-        }
+        })
+    }
+
+    /// The endpoint as `host:port`, without path or query.
+    pub fn authority(&self) -> String {
+        self.url.to_string()
     }
 
     /// Reject header values that could smuggle additional headers.
@@ -292,115 +418,99 @@ impl HttpClient {
         Ok(())
     }
 
-    /// `POST` an `application/x-www-form-urlencoded` body to `url` and return
-    /// the parsed response.
+    /// `POST` an `application/x-www-form-urlencoded` body to the endpoint and
+    /// return the parsed response.
     ///
     /// `auth_header` is a pre-formatted `Authorization` header value, e.g.
     /// `"Basic dXNlcjpwYXNz"`; `None` omits the header.
     ///
     /// # Errors
     ///
-    /// Returns [`KrafkaError::Config`] if `auth_header` contains a byte outside
-    /// printable ASCII (CRLF header injection), and [`KrafkaError::Timeout`] if
-    /// the request exceeds the client timeout.
-    pub async fn post_form(
-        &self,
-        url: &str,
-        form: &[u8],
-        auth_header: Option<&str>,
-    ) -> Result<HttpResponse> {
+    /// - [`KrafkaError::Config`] if `auth_header` contains a byte outside
+    ///   printable ASCII (CRLF header injection).
+    /// - [`KrafkaError::Network`] if the connection fails or closes before the
+    ///   response is complete, including a TLS failure that is not a verdict.
+    /// - [`KrafkaError::Timeout`] if the request exceeds the client timeout.
+    /// - [`KrafkaError::Auth`] for a TLS verdict (an untrusted certificate) or
+    ///   a response that is malformed or over its limits.
+    pub async fn post_form(&self, form: &[u8], auth_header: Option<&str>) -> Result<HttpResponse> {
         // Reject CRLF (and every other control byte) before it can reach the
         // hand-rolled request serialiser.
         if let Some(auth) = auth_header {
             Self::validate_header_value("Authorization", auth)?;
         }
+        let request = self.request(form, auth_header);
+        match tokio::time::timeout(self.timeout, request).await {
+            Ok(result) => result.map_err(|e| e.into_krafka(&self.authority())),
+            Err(_) => Err(KrafkaError::timeout(format!(
+                "token endpoint {} did not answer within {:?}",
+                self.url, self.timeout
+            ))),
+        }
+    }
 
-        let parsed = ParsedUrl::parse(url)?;
-        let fut = do_request(
-            &self.tls_config,
-            &parsed,
-            form,
-            auth_header,
-            self.max_body_bytes,
-        );
-        tokio::time::timeout(self.timeout, fut)
+    async fn request(&self, body: &[u8], auth_header: Option<&str>) -> HttpResult<HttpResponse> {
+        let url = &self.url;
+        let tcp = crate::network::connector::dial_http(url.host.as_str(), url.port)
             .await
-            .map_err(|_| KrafkaError::timeout("HTTP request timed out"))?
+            .map_err(HttpError::io("connect"))?;
+
+        let stream = match &self.server_name {
+            Some(server_name) => {
+                let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+                let tls = connector
+                    .connect(server_name.clone(), tcp)
+                    .await
+                    .map_err(HttpError::Tls)?;
+                HttpStream::Tls(Box::new(tls))
+            }
+            None => HttpStream::Plain(tcp),
+        };
+
+        // Serialise the request head into a single buffer to minimise write calls.
+        // The buffer carries the `Authorization` header, so it is sized exactly
+        // up front (no reallocation leaves a copy behind) and zeroized on drop.
+        let host = url.host_header();
+        let content_length = body.len().to_string();
+        let mut parts: Vec<&str> = vec![
+            "POST ",
+            &url.path_and_query,
+            " HTTP/1.1\r\nHost: ",
+            &host,
+            "\r\nConnection: close\r\n",
+        ];
+        if let Some(auth) = auth_header {
+            parts.extend(["Authorization: ", auth, "\r\n"]);
+        }
+        parts.extend([
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Accept: application/json\r\n",
+            "Content-Length: ",
+            &content_length,
+            "\r\n\r\n",
+        ]);
+        let mut req = Zeroizing::new(String::with_capacity(parts.iter().map(|p| p.len()).sum()));
+        for part in parts {
+            req.push_str(part);
+        }
+
+        let mut stream = stream;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(HttpError::io("writing the request"))?;
+        stream
+            .write_all(body)
+            .await
+            .map_err(HttpError::io("writing the request"))?;
+        stream
+            .flush()
+            .await
+            .map_err(HttpError::io("writing the request"))?;
+
+        let mut reader = BufReader::new(stream);
+        read_response(&mut reader, self.max_body_bytes).await
     }
-}
-
-// ── Connection and request ────────────────────────────────────────────────
-
-async fn do_request(
-    tls_config: &Arc<rustls::ClientConfig>,
-    url: &ParsedUrl,
-    body: &[u8],
-    auth_header: Option<&str>,
-    max_body_bytes: usize,
-) -> Result<HttpResponse> {
-    let tcp = crate::network::connector::dial_http(url.host.as_str(), url.port)
-        .await
-        .map_err(|e| {
-            KrafkaError::auth_with_source(
-                format!("connect to {}:{} failed: {e}", url.host, url.port),
-                e,
-            )
-        })?;
-
-    let stream = if url.is_https {
-        let server_name = ServerName::try_from(url.host.as_str())
-            .map_err(|e| KrafkaError::config(format!("invalid server name '{}': {e}", url.host)))?
-            .to_owned();
-        let connector = TlsConnector::from(Arc::clone(tls_config));
-        let tls = connector.connect(server_name, tcp).await.map_err(|e| {
-            KrafkaError::auth_with_source(format!("TLS handshake with {} failed: {e}", url.host), e)
-        })?;
-        HttpStream::Tls(Box::new(tls))
-    } else {
-        HttpStream::Plain(tcp)
-    };
-
-    // Serialise the request head into a single buffer to minimise write calls.
-    // The buffer carries the `Authorization` header, so it is sized exactly
-    // up front (no reallocation leaves a copy behind) and zeroized on drop.
-    let host = url.host_header();
-    let content_length = body.len().to_string();
-    let mut parts: Vec<&str> = vec![
-        "POST ",
-        &url.path_and_query,
-        " HTTP/1.1\r\nHost: ",
-        &host,
-        "\r\nConnection: close\r\n",
-    ];
-    if let Some(auth) = auth_header {
-        parts.extend(["Authorization: ", auth, "\r\n"]);
-    }
-    parts.extend([
-        "Content-Type: application/x-www-form-urlencoded\r\n",
-        "Accept: application/json\r\n",
-        "Content-Length: ",
-        &content_length,
-        "\r\n\r\n",
-    ]);
-    let mut req = Zeroizing::new(String::with_capacity(parts.iter().map(|p| p.len()).sum()));
-    for part in parts {
-        req.push_str(part);
-    }
-
-    let mut stream = stream;
-    stream.write_all(req.as_bytes()).await.map_err(|e| {
-        KrafkaError::auth_with_source(format!("writing request headers failed: {e}"), e)
-    })?;
-    stream.write_all(body).await.map_err(|e| {
-        KrafkaError::auth_with_source(format!("writing request body failed: {e}"), e)
-    })?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| KrafkaError::auth_with_source(format!("flushing request failed: {e}"), e))?;
-
-    let mut reader = BufReader::new(stream);
-    read_response(&mut reader, max_body_bytes).await
 }
 
 // ── Response parsing ──────────────────────────────────────────────────────
@@ -414,10 +524,10 @@ async fn do_request(
 async fn read_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_body_bytes: usize,
-) -> Result<HttpResponse> {
+) -> HttpResult<HttpResponse> {
     // Status line: `HTTP/1.1 200 OK\r\n`
     let mut line = String::new();
-    read_line_bounded(reader, &mut line, "HTTP status line").await?;
+    read_required_line(reader, &mut line, "reading the status line").await?;
     let status = parse_status_line(&line)?;
 
     // Headers
@@ -425,13 +535,13 @@ async fn read_response<R: AsyncRead + Unpin>(
     let mut is_chunked = false;
     let mut header_count = 0usize;
     loop {
-        let n = read_line_bounded(reader, &mut line, "HTTP header line").await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        read_required_line(reader, &mut line, "reading the headers").await?;
+        if line == "\r\n" || line == "\n" {
             break;
         }
         header_count += 1;
         if header_count > MAX_HEADERS {
-            return Err(KrafkaError::auth(format!(
+            return Err(HttpError::Invalid(format!(
                 "response contains more than {MAX_HEADERS} headers"
             )));
         }
@@ -448,14 +558,15 @@ async fn read_response<R: AsyncRead + Unpin>(
         read_chunked_body(reader, max_body_bytes).await?
     } else if let Some(n) = content_length {
         if n > max_body_bytes {
-            return Err(KrafkaError::auth(format!(
+            return Err(HttpError::Invalid(format!(
                 "response Content-Length {n} exceeds {max_body_bytes}-byte limit"
             )));
         }
         let mut buf = Zeroizing::new(vec![0u8; n]);
-        reader.read_exact(&mut buf).await.map_err(|e| {
-            KrafkaError::auth_with_source(format!("reading response body failed: {e}"), e)
-        })?;
+        reader
+            .read_exact(&mut buf)
+            .await
+            .map_err(HttpError::io("reading the body"))?;
         buf
     } else {
         // No Content-Length and not chunked — read to EOF (`Connection: close`).
@@ -468,15 +579,10 @@ async fn read_response<R: AsyncRead + Unpin>(
             let n = match reader.read(&mut block).await {
                 Ok(0) => break Ok(()),
                 Ok(n) => n,
-                Err(e) => {
-                    break Err(KrafkaError::auth_with_source(
-                        format!("reading response body failed: {e}"),
-                        e,
-                    ));
-                }
+                Err(e) => break Err(HttpError::io("reading the body")(e)),
             };
             if buf.len() + n > max_body_bytes {
-                break Err(KrafkaError::auth(format!(
+                break Err(HttpError::Invalid(format!(
                     "response body exceeds {max_body_bytes}-byte limit"
                 )));
             }
@@ -502,19 +608,23 @@ pub fn read_response_from_bytes(bytes: &[u8], max_body_bytes: usize) -> Result<(
     let mut reader = BufReader::new(bytes);
     let future = std::pin::pin!(read_response(&mut reader, max_body_bytes));
     match future.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(response) => response.map(|r| (r.status, r.body.len())),
+        Poll::Ready(response) => response
+            .map(|r| (r.status, r.body.len()))
+            .map_err(|e| e.into_krafka("in-memory")),
         Poll::Pending => Err(KrafkaError::auth("in-memory HTTP response read pending")),
     }
 }
 
-fn parse_status_line(line: &str) -> Result<u16> {
-    // `HTTP/1.1 200 OK\r\n`
+fn parse_status_line(line: &str) -> HttpResult<u16> {
+    // `HTTP/1.1 200 OK\r\n`. The line is not echoed: a misrouted request
+    // can be answered by anything.
     let mut parts = line.splitn(3, ' ');
-    let _version = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
     let code = parts.next().unwrap_or("");
-    code.parse::<u16>().map_err(|_| {
-        KrafkaError::auth(format!("malformed HTTP status line: {:?}", line.trim_end()))
-    })
+    match code.parse::<u16>() {
+        Ok(code) if version.starts_with("HTTP/") && (100..600).contains(&code) => Ok(code),
+        _ => Err(HttpError::Invalid("malformed HTTP status line".to_string())),
+    }
 }
 
 /// Grow `buf` by `additional` zero bytes, returning where they start.
@@ -537,33 +647,35 @@ fn grow_zeroizing(buf: &mut Zeroizing<Vec<u8>>, additional: usize, limit: usize)
 async fn read_chunked_body<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_body_bytes: usize,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> HttpResult<Zeroizing<Vec<u8>>> {
     let mut body = Zeroizing::new(Vec::new());
     let mut line = String::new();
     loop {
         // Each chunk begins with a hex size line, optionally followed by
         // chunk extensions (`; name=value`) before the CRLF.
-        read_line_bounded(reader, &mut line, "chunk size line").await?;
+        read_required_line(reader, &mut line, "reading a chunk").await?;
         let hex = line.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex, 16)
-            .map_err(|_| KrafkaError::auth(format!("invalid chunk size: {hex:?}")))?;
+            .map_err(|_| HttpError::Invalid("invalid chunk size".to_string()))?;
         if chunk_size == 0 {
             break;
         }
         if body.len().saturating_add(chunk_size) > max_body_bytes {
-            return Err(KrafkaError::auth(format!(
+            return Err(HttpError::Invalid(format!(
                 "chunked response body exceeds {max_body_bytes}-byte limit"
             )));
         }
         let start = grow_zeroizing(&mut body, chunk_size, max_body_bytes);
-        reader.read_exact(&mut body[start..]).await.map_err(|e| {
-            KrafkaError::auth_with_source(format!("reading chunk data failed: {e}"), e)
-        })?;
-        // Consume the CRLF that trails each chunk data block.
+        // The chunk data, then the CRLF that trails it.
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await.map_err(|e| {
-            KrafkaError::auth_with_source(format!("reading chunk CRLF failed: {e}"), e)
-        })?;
+        reader
+            .read_exact(&mut body[start..])
+            .await
+            .map_err(HttpError::io("reading a chunk"))?;
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .map_err(HttpError::io("reading a chunk"))?;
     }
     // Consume the trailing CRLF (or any trailing headers we don't use).
     //
@@ -572,7 +684,7 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     // terminating blank line keeps this loop, and the connection, alive
     // indefinitely.
     for _ in 0..MAX_TRAILERS {
-        match read_line_bounded(reader, &mut line, "chunked trailer line").await {
+        match read_line_bounded(reader, &mut line, "reading the trailers").await {
             Ok(0) | Err(_) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
             Ok(_) => {} // skip trailer header
@@ -617,9 +729,13 @@ mod tests {
 
     const TEST_LIMIT: usize = 16 * 1024 * 1024;
 
-    fn test_client(timeout: Option<Duration>) -> HttpClient {
+    fn test_client_for(url: &str, timeout: Option<Duration>) -> HttpClient {
         let tls = crate::auth::tls::build_tls_config_sync(&crate::auth::TlsConfig::new()).unwrap();
-        HttpClient::new(Arc::new(tls), timeout, TEST_LIMIT)
+        HttpClient::new(url, Arc::new(tls), timeout, TEST_LIMIT).unwrap()
+    }
+
+    fn test_client(timeout: Option<Duration>) -> HttpClient {
+        test_client_for("http://127.0.0.1:1/x", timeout)
     }
 
     /// Bytes `read_response` consumed from a 2 MiB body capped at 1 MiB.
@@ -923,7 +1039,7 @@ mod tests {
     async fn test_post_form_rejects_injected_auth_header() {
         let client = test_client(Some(Duration::from_secs(1)));
         let err = client
-            .post_form("http://127.0.0.1:1/x", b"", Some("Bearer t\r\nX-Evil: 1"))
+            .post_form(b"", Some("Bearer t\r\nX-Evil: 1"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid byte"), "got: {err}");
@@ -954,13 +1070,12 @@ mod tests {
                 .unwrap();
             String::from_utf8(seen).unwrap()
         });
-        let client = test_client(Some(Duration::from_secs(5)));
+        let client = test_client_for(
+            &format!("http://{addr}/token"),
+            Some(Duration::from_secs(5)),
+        );
         let resp = client
-            .post_form(
-                &format!("http://{addr}/token"),
-                b"grant_type=client_credentials",
-                Some("Basic dXNlcjpwYXNz"),
-            )
+            .post_form(b"grant_type=client_credentials", Some("Basic dXNlcjpwYXNz"))
             .await
             .unwrap();
         assert_eq!(resp.status, 200);

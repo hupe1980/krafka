@@ -56,6 +56,10 @@ q = "Can Kafka and an HTTP client share an OAuth token?"
 a = "Yes, when the token is valid for both services. Call `OidcTokenProvider::into_cache()`, pass a clone to Kafka and use `cache.token().await?` for HTTP requests."
 
 [[extra.faq]]
+q = "What happens when the OAuth identity provider is down?"
+a = "Connections keep using the cached token until it expires. After that, an unreachable provider or a 408, 429 or 5xx answer is a retriable error, so sends and reconnects wait for it to recover. A refused credential is fatal. `FakeBroker::require_sasl_oauthbearer` lets you test this without Kafka."
+
+[[extra.faq]]
 q = "Do I need the zstd feature to read compressed Kafka records?"
 a = "No. Every build decodes Zstd, gzip, Snappy and LZ4. Enable `zstd` only to produce Zstd-compressed records."
 

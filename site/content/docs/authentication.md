@@ -242,6 +242,14 @@ logged at `warn` without token text, and is retried at most once a second. A
 token is served until its expiry, or for ten minutes after its fetch when it
 has none; after that the provider error is returned.
 
+The error says whether to wait. An endpoint that cannot be reached, times out
+or answers 408, 429 or 5xx is retriable (`Network` or `Timeout`), so
+connections and sends retry until it recovers. Callers that arrive while a
+fetch is failing share its error, so the provider sees at most one request a
+second. Any other answer, such as `400 invalid_client`, or an untrusted
+certificate, is `Auth`, which is fatal. A handshake sends any token that has
+not expired, including one in its last 30 seconds.
+
 #### Assertion sources
 
 krafka does not sign assertions. Client assertions and jwt-bearer assertions
@@ -578,7 +586,8 @@ cached credential lookup. Credentials are refreshed with one minute left, or
 after five minutes when they have no expiry. If a refresh fails (STS
 unreachable), dials keep using the cached credentials until they expire, or
 for ten minutes when they have none; the failure is logged at `warn` and
-retried at most once a second.
+retried at most once a second. An STS or metadata-service failure is
+retriable; missing or invalid AWS configuration is `Config`.
 `AwsMskIamCredentials::from_default_chain(..).await` returns a one-off snapshot.
 
 ### EKS Pod Identity

@@ -88,7 +88,7 @@
 //!   broker and group configs over Kafka's defaults), `ListConfigResources`,
 //!   ACLs (stored and matched, not enforced), client quotas, SCRAM credentials
 //!   (mechanism and iteration count only), delegation tokens (on a broker that
-//!   [requires SASL](crate::testing::FakeBroker::require_sasl_plain)),
+//!   requires SASL [PLAIN](crate::testing::FakeBroker::require_sasl_plain) or [OAUTHBEARER](crate::testing::FakeBroker::require_sasl_oauthbearer)),
 //!   `DescribeQuorum` and `UnregisterController`.
 //!
 //! [`truncate`](crate::testing::FakeBroker::truncate) cuts a log back under a
@@ -173,7 +173,7 @@ pub use presets::KafkaVersion;
 pub use state::{
     AclEntry, BatchMetadata, BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState,
     CommittedOffset, ConsumerGroupHeartbeatSeen, ConsumerGroupMemberState, GroupMember, GroupState,
-    LeaveGroupMemberSeen, ListOffsetsLookup, PartitionState, ProducerEntry, ShareAckType,
+    LeaveGroupMemberSeen, ListOffsetsLookup, PartitionState, ProducerEntry, Sasl, ShareAckType,
     ShareGroupState, ShareMemberState, SharePartitionState, ShareSession, ShareSessionClose,
     StreamsGroupState, StreamsMemberState, TelemetryPush, TelemetrySubscription, TopicState,
     TxnStatus,
@@ -1268,11 +1268,28 @@ impl FakeBroker {
     /// answered with `SASL_AUTHENTICATION_FAILED`.
     pub fn require_sasl_plain(&self, username: &str, password: &str) {
         self.shared.mutate(|s| {
-            s.sasl_plain = Some((username.to_string(), password.to_string()));
+            s.sasl = Some(Sasl::Plain {
+                username: username.to_string(),
+                password: password.to_string(),
+            });
         });
     }
 
-    /// Advertise a SASL lifetime on subsequent PLAIN handshakes and close
+    /// Require SASL/OAUTHBEARER with this bearer token on every connection,
+    /// as [`require_sasl_plain`](Self::require_sasl_plain) does for PLAIN.
+    /// Another token, or none, is answered with `SASL_AUTHENTICATION_FAILED`.
+    ///
+    /// Pair it with a token endpoint under the test's control to exercise
+    /// [`OidcTokenProvider`](crate::auth::OidcTokenProvider) end to end.
+    pub fn require_sasl_oauthbearer(&self, token: &str) {
+        self.shared.mutate(|s| {
+            s.sasl = Some(Sasl::OAuthBearer {
+                token: token.to_string(),
+            });
+        });
+    }
+
+    /// Advertise a SASL lifetime on subsequent handshakes and close
     /// expired sockets on their next request. Zero disables expiration.
     pub fn set_sasl_session_lifetime(&self, lifetime: Duration) {
         self.shared.mutate(|s| {
@@ -1860,22 +1877,22 @@ where
         if session_end.is_some_and(|end| tokio::time::Instant::now() >= end) {
             return Ok(());
         }
-        let (sasl_plain, lifetime) = {
+        let (sasl, lifetime) = {
             let state = shared.cluster.lock();
-            (state.sasl_plain.clone(), state.sasl_session_lifetime_ms)
+            (state.sasl.clone(), state.sasl_session_lifetime_ms)
         };
-        if let Some(credentials) = sasl_plain {
+        if let Some(sasl) = sasl {
             let mut body = BytesMut::new();
             match api_key {
                 ApiKey::ApiVersions => {}
                 ApiKey::SaslHandshake => {
-                    handlers::sasl_handshake(&mut frame, &mut body)?;
+                    handlers::sasl_handshake(&mut frame, &sasl, &mut body)?;
                     write_response(&mut stream, &header, &body).await?;
                     continue;
                 }
                 ApiKey::SaslAuthenticate => {
                     authenticated =
-                        handlers::sasl_authenticate(&mut frame, &credentials, lifetime, &mut body)?;
+                        handlers::sasl_authenticate(&mut frame, &sasl, lifetime, &mut body)?;
                     if authenticated && lifetime > 0 {
                         session_end = tokio::time::Instant::now()
                             .checked_add(Duration::from_millis(lifetime as u64));

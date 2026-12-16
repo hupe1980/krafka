@@ -29,6 +29,31 @@ use crate::error::Result;
 /// let from_closure =
 ///     AuthConfig::sasl_oauthbearer_provider(|| async { Ok(OAuthBearerToken::new("t")) });
 /// ```
+///
+/// # Errors
+///
+/// The error decides what the client does next. Return
+/// [`KrafkaError::network`](crate::KrafkaError::network) or
+/// [`KrafkaError::timeout`](crate::KrafkaError::timeout) when the source may
+/// answer later (unreachable, overloaded, slow): the client keeps retrying
+/// within its timeouts. Return [`KrafkaError::auth`](crate::KrafkaError::auth)
+/// when the credential was refused: that is fatal and stops the client. Keep
+/// secrets out of the message.
+///
+/// ```rust
+/// use krafka::KrafkaError;
+/// use krafka::auth::OAuthBearerToken;
+///
+/// async fn from_vault(status: u16) -> krafka::Result<OAuthBearerToken> {
+///     match status {
+///         200 => Ok(OAuthBearerToken::new("token")),
+///         500..=599 => Err(KrafkaError::network(std::io::Error::other(
+///             "vault unavailable",
+///         ))),
+///         _ => Err(KrafkaError::auth("vault refused the role")),
+///     }
+/// }
+/// ```
 pub trait CredentialProvider<C>: Send + Sync {
     /// Fetch a credential. Called on new connections and by the background
     /// refresh; cache inside the provider if fetching is expensive.

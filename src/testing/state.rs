@@ -1089,6 +1089,47 @@ pub struct StreamsMemberState {
     pub target_active_tasks: Vec<(String, Vec<i32>)>,
 }
 
+/// The SASL mechanism a fake cluster requires, with the credential it accepts.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Sasl {
+    /// SASL/PLAIN with this username and password.
+    Plain {
+        /// The accepted username.
+        username: String,
+        /// The accepted password.
+        password: String,
+    },
+    /// SASL/OAUTHBEARER with this bearer token.
+    OAuthBearer {
+        /// The accepted bearer token.
+        token: String,
+    },
+}
+
+impl Sasl {
+    /// The mechanism name a `SaslHandshake` must request.
+    pub fn mechanism(&self) -> &'static str {
+        match self {
+            Self::Plain { .. } => "PLAIN",
+            Self::OAuthBearer { .. } => "OAUTHBEARER",
+        }
+    }
+
+    /// The principal an authenticated connection acts as.
+    pub fn principal(&self) -> String {
+        match self {
+            Self::Plain { username, .. } => format!("User:{username}"),
+            Self::OAuthBearer { .. } => "User:oauthbearer".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Sasl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.mechanism())
+    }
+}
+
 /// The whole fake cluster.
 #[derive(Debug)]
 pub struct ClusterState {
@@ -1190,9 +1231,9 @@ pub struct ClusterState {
     pub consumer_group_heartbeats: Vec<ConsumerGroupHeartbeatSeen>,
     /// Session duration advertised on successful authentication.
     pub sasl_session_lifetime_ms: i64,
-    /// SASL/PLAIN `(username, password)` every connection must authenticate
+    /// The SASL mechanism and credential every connection must authenticate
     /// with before any request but `ApiVersions`, or `None` for no SASL.
-    pub sasl_plain: Option<(String, String)>,
+    pub sasl: Option<Sasl>,
     /// The KIP-714 subscription this cluster's client-telemetry plugin holds,
     /// or `None` for a cluster without one: `GetTelemetrySubscriptions` and
     /// `PushTelemetry` are then not advertised.
@@ -1321,7 +1362,7 @@ impl ClusterState {
             leave_group_members: Vec::new(),
             consumer_group_heartbeats: Vec::new(),
             sasl_session_lifetime_ms: 0,
-            sasl_plain: None,
+            sasl: None,
             telemetry: None,
             telemetry_pushes: Vec::new(),
             group_coordinators: HashMap::new(),

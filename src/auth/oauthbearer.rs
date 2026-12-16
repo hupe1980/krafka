@@ -92,8 +92,10 @@ struct OAuthTokenStoreInner {
     cached: RwLock<Option<CachedToken>>,
     /// At most one refresh in flight at a time. Concurrent callers that find
     /// the cached token stale queue behind this lock; the first winner fetches
-    /// while the rest get the result on unlock.
-    refreshing: Mutex<()>,
+    /// while the rest get the result on unlock. It guards the last failure,
+    /// which callers share for [`REFRESH_RETRY_FLOOR`] when nothing usable
+    /// is cached.
+    refreshing: Mutex<Option<Failure>>,
     changed: Notify,
     /// Connection metrics to report token fetches into, once a pool has bound
     /// itself. See [`OAuthTokenCache::bind_metrics`].
@@ -162,6 +164,22 @@ impl OAuthTokenStoreInner {
             "OAUTHBEARER refresh failed; serving the cached token while it is valid"
         );
         Ok(entry.token.clone())
+    }
+}
+
+/// A failed fetch, shared with the callers behind it.
+struct Failure {
+    at: Instant,
+    error: KrafkaError,
+}
+
+impl Failure {
+    /// The error, while it is younger than [`REFRESH_RETRY_FLOOR`].
+    fn recent(failure: &Option<Self>) -> Option<KrafkaError> {
+        failure
+            .as_ref()
+            .filter(|f| f.at.elapsed() < REFRESH_RETRY_FLOOR)
+            .map(|f| f.error.clone())
     }
 }
 
@@ -244,7 +262,7 @@ impl OAuthTokenCache {
         Self(Arc::new(OAuthTokenStoreInner {
             provider: Arc::new(provider),
             cached: RwLock::new(None),
-            refreshing: Mutex::new(()),
+            refreshing: Mutex::new(None),
             changed: Notify::new(),
             metrics: OnceLock::new(),
         }))
@@ -278,7 +296,9 @@ impl OAuthTokenCache {
     /// When a refresh fails, the cached token is returned while it is still
     /// valid: a dated token until its expiry, an undated one for up to ten
     /// minutes after its fetch. The failure is counted and logged, and the
-    /// provider is called at most once a second until it recovers.
+    /// provider is called at most once a second until it recovers. With no
+    /// valid token cached, callers waiting on a failed fetch, or arriving
+    /// within a second of it, get its error without another provider call.
     ///
     /// # Errors
     /// Returns the provider error when no valid cached token remains, and
@@ -290,21 +310,36 @@ impl OAuthTokenCache {
         }
 
         // Slow path: coalesce concurrent refreshes under one lock.
-        let _coalesce = self.0.refreshing.lock().await;
+        let mut failure = self.0.refreshing.lock().await;
 
         // Re-check after acquiring the lock — another task may have already
         // refreshed, or failed and set the retry floor.
         if let Some(token) = self.servable().await {
             return Ok(token);
         }
+        // Nothing usable, and the fetch before us failed under a second ago:
+        // share its error rather than call a failing provider again.
+        if let Some(error) = Failure::recent(&failure) {
+            return Err(error);
+        }
 
         match self.0.fetch().await {
             Ok(token) => {
+                *failure = None;
                 *self.0.cached.write().await = Some(CachedToken::new(token.clone()));
                 self.0.changed.notify_waiters();
                 Ok(token)
             }
-            Err(error) => self.0.fall_back(error).await,
+            Err(error) => {
+                let result = self.0.fall_back(error).await;
+                if let Err(error) = &result {
+                    *failure = Some(Failure {
+                        at: Instant::now(),
+                        error: error.clone(),
+                    });
+                }
+                result
+            }
         }
     }
 
@@ -375,6 +410,8 @@ impl OAuthTokenCache {
                 }
                 match tokio::time::timeout(budget, inner.fetch()).await {
                     Ok(Ok(token)) => {
+                        let mut guard = guard;
+                        *guard = None;
                         *inner.cached.write().await = Some(CachedToken::new(token));
                         inner.changed.notify_waiters();
                     }
@@ -1135,6 +1172,41 @@ mod tests {
             async { Err(KrafkaError::auth("identity provider unavailable")) }
         });
         (cache, calls)
+    }
+
+    /// With nothing cached, callers queued behind a failing fetch share its
+    /// error instead of calling the provider in turn; a second later the
+    /// provider is asked again.
+    #[tokio::test(start_paused = true)]
+    async fn callers_share_a_failed_fetch_when_nothing_is_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let cache = OAuthTokenCache::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Err::<OAuthBearerToken, _>(KrafkaError::network(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "identity provider down",
+                )))
+            }
+        });
+
+        let results = futures::future::join_all((0..10).map(|_| cache.token())).await;
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(error.is_retriable(), "{error:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one provider call");
+
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        assert!(cache.token().await.is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "asked again after a second"
+        );
     }
 
     /// A reconnect during an outage reuses a token the broker still accepts,

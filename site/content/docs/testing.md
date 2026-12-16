@@ -248,8 +248,11 @@ Other broker behaviour:
 
 - `set_throttle(api, d)` reports `throttle_time_ms` on every response to that
   API (KIP-219).
-- `require_sasl_plain(user, password)` makes every broker demand SASL/PLAIN;
-  `set_sasl_session_lifetime(d)` makes later handshakes advertise a lifetime
+- `require_sasl_plain(user, password)` makes every broker demand SASL/PLAIN,
+  and `require_sasl_oauthbearer(token)` demands SASL/OAUTHBEARER with that
+  bearer token. Put a token endpoint you control in front of it to test
+  `OidcTokenProvider` end to end. `set_sasl_session_lifetime(d)` makes later
+  handshakes advertise a lifetime
   (KIP-368), after which the socket closes on its next request.
 
 MSK IAM has its own loopback test, `cargo test --all-features --lib
@@ -764,7 +767,7 @@ client sends are not advertised, so the client refuses them before sending.
 | Classic groups | `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, offsets, `DescribeGroups` with the members' own subscription and assignment bytes |
 | KIP-848 groups | Revoke-before-assign reconciliation; `uniform` and `range` assignors; 45 s session timeout; `OffsetCommit` member-epoch validation (`STALE_MEMBER_EPOCH`, `FENCED_MEMBER_EPOCH`) |
 | KIP-932 share groups | Share sessions per broker, per-record acquisition and delivery counts, `Accept`/`Release`/`Reject`/`Renew`, 30 s locks checked on access, KIP-1206 record-limit acquisition, `ShareGroupDescribe` |
-| Admin | `DeleteRecords` moves the log start; `CreatePartitions`, `OffsetForLeaderEpoch`, `ElectLeaders`, log dirs; reassignments held until `complete_reassignments()`; group, transaction and producer listings; configs over Kafka's defaults; ACLs, quotas, SCRAM credentials, delegation tokens (with `require_sasl_plain`), `DescribeQuorum` |
+| Admin | `DeleteRecords` moves the log start; `CreatePartitions`, `OffsetForLeaderEpoch`, `ElectLeaders`, log dirs; reassignments held until `complete_reassignments()`; group, transaction and producer listings; configs over Kafka's defaults; ACLs, quotas, SCRAM credentials, delegation tokens (with SASL required), `DescribeQuorum` |
 | Streams groups | `StreamsGroupDescribe` from a fixture set via `with_state`; joining needs a Streams runtime |
 | Log truncation | `truncate(topic, partition, offset)` cuts a log back under a new leader epoch, so KIP-320 validation rewinds the consumer |
 | Telemetry | KIP-714 subscriptions and pushes, once `set_telemetry` installs one |

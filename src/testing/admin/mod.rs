@@ -372,7 +372,10 @@ mod tests {
             ["org.apache.kafka."],
             std::time::Duration::from_secs(1),
         ));
-        state.sasl_plain = Some(("user".into(), "pass".into()));
+        state.sasl = Some(crate::testing::Sasl::Plain {
+            username: "user".into(),
+            password: "pass".into(),
+        });
         let served = served_versions(&state);
         let mut missing = Vec::new();
         for api in versions::SUPPORTED_API_VERSIONS {

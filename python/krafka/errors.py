@@ -52,7 +52,7 @@ class ConfigError(KafkaError, ValueError):
 
 
 class NetworkError(KafkaError, ConnectionError):
-    """A connection failed or was lost."""
+    """A connection failed or was lost, or an identity provider is down."""
 
 
 class KafkaTimeoutError(KafkaError, TimeoutError):
@@ -60,7 +60,7 @@ class KafkaTimeoutError(KafkaError, TimeoutError):
 
 
 class AuthenticationError(KafkaError):
-    """TLS or SASL authentication failed."""
+    """TLS or SASL authentication failed, or the identity provider refused the credential."""
 
 
 class AuthorizationError(KafkaError):

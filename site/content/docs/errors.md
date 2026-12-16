@@ -25,7 +25,7 @@ pub enum KrafkaError {
     Network(Arc<io::Error>),
     /// Encoding/decoding; see `ProtocolErrorKind`.
     Protocol { kind: ProtocolErrorKind, message: String },
-    /// SASL, TLS certificate or OIDC token-endpoint failure. Fatal.
+    /// SASL, a TLS certificate, or a credential the identity provider refused. Fatal.
     Auth { message: String, source: Option<ArcError> },
     /// An operation exceeded its time bound. Retriable.
     Timeout { operation: String },
@@ -63,9 +63,9 @@ Errors keep their cause: `std::error::Error::source()` walks from a
 
 | Kind | Raised when | Predicate |
 |------|-------------|-----------|
-| `Network` | Connecting, I/O, a reset during a TLS handshake, the connection cap reached | retriable |
+| `Network` | Connecting, I/O, a reset during a TLS handshake, the connection cap reached; an identity provider or STS that cannot be reached or answers 408, 429 or 5xx | retriable |
 | `Timeout` | A request or other operation exceeded its bound | retriable |
-| `Auth` | SASL failed, a certificate was rejected, the OIDC endpoint failed | fatal |
+| `Auth` | SASL failed, a certificate was rejected, the identity provider refused the credential | fatal |
 | `Closed` | A call on a client (or a part it needs) that has been closed; records still unresolved when `close_with` times out | fatal |
 | `Fenced` | Another producer with the same transactional id, or the same idempotent identity, took over | fatal |
 | `TransactionAbortable` | A send or `send_offsets` of the open transaction failed; `commit()` and later sends refuse with it, and `abort()` fails the records it drops with it | requires abort |
@@ -102,7 +102,14 @@ broker rejects is `Auth` (fatal).
 
 - A denied credential or untrusted certificate is `Auth`: check the role,
   token, mechanism and trust roots before retrying.
+- An identity provider or STS that is down, times out or answers 408, 429 or
+  5xx is `Network` or `Timeout`, and the message names
+  `token endpoint host:port`. Connections and sends keep retrying until it
+  recovers or their timeout passes; any other 4xx is `Auth`.
 - Credential retrieval that outlasts the connection deadline is `Timeout`.
+- A custom `CredentialProvider` follows the same rule: return
+  `KrafkaError::network` or `KrafkaError::timeout` for a failure that may
+  pass, and `KrafkaError::auth` for a refusal.
 - A socket closed during setup often means plaintext sent to a TLS listener;
   check the listener and port.
 

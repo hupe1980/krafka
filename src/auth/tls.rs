@@ -137,23 +137,25 @@ pub async fn connect_tls(
         .map_err(handshake_error)
 }
 
-/// Classify a failed TLS handshake.
-///
-/// A TLS-level failure — a certificate one side rejected, a protocol alert —
-/// reaches us as an `InvalidData` I/O error wrapping a [`rustls::Error`], and
-/// is an authentication error. Anything else is the transport failing
-/// underneath the handshake (a reset, an EOF, a timeout) and is a retriable
-/// network error, like the same failure on a plaintext connection.
+/// Classify a failed TLS handshake: a TLS verdict is an authentication
+/// error, anything else a retriable network error (see [`is_tls_verdict`]).
 fn handshake_error(error: std::io::Error) -> KrafkaError {
-    let is_tls_failure = error.kind() == std::io::ErrorKind::InvalidData
-        && error
-            .get_ref()
-            .is_some_and(|inner| inner.is::<rustls::Error>());
-    if is_tls_failure {
+    if is_tls_verdict(&error) {
         KrafkaError::auth_with_source(format!("TLS handshake failed: {error}"), error)
     } else {
         KrafkaError::network(error)
     }
+}
+
+/// Whether a failed handshake is a TLS verdict — a certificate one side
+/// rejected, a protocol alert — rather than the transport failing under it
+/// (a reset, an EOF, a timeout). rustls reports a verdict as an
+/// `InvalidData` I/O error wrapping a [`rustls::Error`].
+pub(crate) fn is_tls_verdict(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidData
+        && error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<rustls::Error>())
 }
 
 // ---------------------------------------------------------------------------

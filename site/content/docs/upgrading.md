@@ -1,6 +1,6 @@
 +++
-title = "Upgrading to 0.36"
-description = "Upgrade from krafka 0.35 to 0.36: automatic group protocol, unsigned consumer sizes, typed record builder, latency histograms, Kafka property names."
+title = "Upgrading to 0.37"
+description = "Upgrade krafka by release: 0.37 retriable identity-provider outages; 0.36 automatic group protocol, unsigned sizes, typed record builder, histograms."
 weight = 22
 
 [extra]
@@ -12,6 +12,30 @@ Each section lists the breaking changes of one release as before/after pairs.
 Upgrade one minor version at a time; the compiler finds most of these, and the
 tables below give the replacement. The full list of changes is in the
 [CHANGELOG](https://github.com/hupe1980/krafka/blob/main/CHANGELOG.md).
+
+## From 0.36
+
+### Identity-provider outages are retriable
+
+An OIDC token endpoint, STS or AWS metadata service that cannot be reached,
+times out or answers 408, 429 or 5xx is `KrafkaError::Network` or
+`KrafkaError::Timeout`, not `Auth` or `Config`. Refused credentials are still
+`Auth`. Code that matched `Auth` to detect an outage should ask the predicates
+instead:
+
+```rust,compile
+let result = kafka.producer().build().await;
+match result {
+    Err(e) if e.is_retriable() => { /* the identity provider or a broker is down: retry later */ }
+    Err(e) if e.is_fatal() => { /* refused credential or certificate: fix the configuration */ }
+    other => { let _ = other?; }
+}
+```
+
+- The `error.type` span attribute for these failures is `network` or
+  `timeout`.
+- `OidcTokenProviderBuilder::build()` rejects a token endpoint URL without a
+  host, with an invalid port or with user info, instead of the first fetch.
 
 ## From 0.35
 

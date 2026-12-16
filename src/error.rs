@@ -48,12 +48,36 @@ impl std::error::Error for ArcError {
     }
 }
 
+/// A message over the error that caused it. Wrapped in an `io::Error`,
+/// whose `Display` is this message and whose `source()` is the cause.
+#[cfg(any(feature = "oauth-oidc", feature = "aws-msk"))]
+#[derive(Debug)]
+struct Caused {
+    message: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+#[cfg(any(feature = "oauth-oidc", feature = "aws-msk"))]
+impl fmt::Display for Caused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(any(feature = "oauth-oidc", feature = "aws-msk"))]
+impl std::error::Error for Caused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// The main error type for Krafka operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, Error)]
 pub enum KrafkaError {
     /// Network-related errors: connecting, I/O, a broker that is not
-    /// reachable or not known. Retriable.
+    /// reachable or not known, an identity provider or STS that is down or
+    /// answers 408, 429 or 5xx. Retriable.
     ///
     /// Wrapped in `Arc` so that cloning preserves the full error chain
     /// (including `raw_os_error()` and `source()`).
@@ -74,7 +98,8 @@ pub enum KrafkaError {
     },
 
     /// Authentication failed: SASL, a TLS certificate the client rejected or
-    /// that rejected the client, or the OIDC token endpoint. Fatal.
+    /// that rejected the client, or a credential the identity provider
+    /// refused. Fatal.
     #[error("authentication error: {message}")]
     Auth {
         /// Error message describing the authentication failure.
@@ -262,6 +287,23 @@ impl KrafkaError {
     #[cold]
     pub fn network(err: io::Error) -> Self {
         Self::Network(Arc::new(err))
+    }
+
+    /// A network error whose message adds context to `source`, which stays
+    /// reachable through [`source()`](std::error::Error::source). Retriable.
+    #[cfg(any(feature = "oauth-oidc", feature = "aws-msk"))]
+    #[cold]
+    pub(crate) fn network_caused<E>(kind: io::ErrorKind, message: String, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self::network(io::Error::new(
+            kind,
+            Caused {
+                message,
+                source: Box::new(source),
+            },
+        ))
     }
 
     /// A network error for a broker, leader or address the client cannot

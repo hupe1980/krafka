@@ -1,6 +1,6 @@
 [package]
 name = "krafka"
-version = "0.36.0"
+version = "0.37.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
@@ -138,6 +138,9 @@ proptest = "1"
 # tests/crypto_backend.rs asserts no process-level rustls CryptoProvider is
 # installed. Same crate version as the main dependency.
 rustls = { version = "0.23.46", default-features = false }
+# tests/credential_outage.rs serves a TLS token endpoint. Same crate version as
+# the main dependency.
+tokio-rustls = { version = "0.26", default-features = false }
 # `getrusage` for the send_cpu bench's process CPU time. Bindings only, no C build.
 libc = "0.2.183"
 

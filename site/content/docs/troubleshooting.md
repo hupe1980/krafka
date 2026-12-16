@@ -115,7 +115,11 @@ broker handled each request.
 
 ## Authentication fails after running for a while
 
-A token or credential expired and its renewal failed. See
+A token or credential expired and its renewal failed. A message that names
+`token endpoint host:port` on a retriable error means the identity provider
+is down or overloaded, and the client retries until it recovers. A fatal
+`Auth` error with an OAuth code such as `invalid_client` means the provider
+refused the credential. See
 [Authentication and renewal](@/docs/errors.md#authentication-and-renewal).
 
 ## A request fails with `UNSUPPORTED_VERSION`

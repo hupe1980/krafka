@@ -23,7 +23,7 @@ use crate::protocol::{Decode, Encode, KafkaString, TaggedField, TryEncode};
 
 use super::state::{
     BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
-    ConsumerGroupHeartbeatSeen, GroupMember, LeaveGroupMemberSeen, ListOffsetsLookup,
+    ConsumerGroupHeartbeatSeen, GroupMember, LeaveGroupMemberSeen, ListOffsetsLookup, Sasl,
     SequenceCheck, ShareSession, ShareSessionClose, TxnStatus,
 };
 use super::wire::*;
@@ -117,7 +117,7 @@ pub(crate) fn served_versions(state: &ClusterState) -> Vec<(ApiKey, i16, i16)> {
         versions.push((ApiKey::GetTelemetrySubscriptions, 0, 0));
         versions.push((ApiKey::PushTelemetry, 0, 0));
     }
-    if state.sasl_plain.is_some() {
+    if state.sasl.is_some() {
         versions.push((ApiKey::SaslHandshake, 1, 1));
         versions.push((ApiKey::SaslAuthenticate, 1, 1));
     }
@@ -214,32 +214,40 @@ pub(crate) fn dispatch(
     Ok(Served::Done)
 }
 
-/// `SaslHandshake` v1: accept PLAIN.
-pub(crate) fn sasl_handshake(body: &mut Bytes, out: &mut BytesMut) -> Result<()> {
+/// `SaslHandshake` v1: accept the cluster's one mechanism.
+pub(crate) fn sasl_handshake(body: &mut Bytes, sasl: &Sasl, out: &mut BytesMut) -> Result<()> {
     let mechanism = KafkaString::decode(body)?.0.unwrap_or_default();
-    if mechanism == "PLAIN" {
+    if mechanism == sasl.mechanism() {
         write_error(out, ErrorCode::None);
     } else {
         write_error(out, ErrorCode::UnsupportedSaslMechanism);
     }
     write_array_len(out, 1)?;
-    write_string(out, "PLAIN")?;
+    write_string(out, sasl.mechanism())?;
     Ok(())
 }
 
-/// `SaslAuthenticate` v1 for PLAIN: `\0username\0password` against
-/// `credentials`. Returns whether the connection is now authenticated.
+/// `SaslAuthenticate` v1: PLAIN as `\0username\0password`, OAUTHBEARER as
+/// an RFC 7628 initial response whose `auth=Bearer <token>` field holds the
+/// expected token. Returns whether the connection is now authenticated.
 pub(crate) fn sasl_authenticate(
     body: &mut Bytes,
-    credentials: &(String, String),
+    sasl: &Sasl,
     lifetime_ms: i64,
     out: &mut BytesMut,
 ) -> Result<bool> {
     let auth = crate::protocol::KafkaBytes::decode(body)?
         .0
         .unwrap_or_default();
-    let expected = format!("\0{}\0{}", credentials.0, credentials.1);
-    let ok = auth.as_ref() == expected.as_bytes();
+    let ok = match sasl {
+        Sasl::Plain { username, password } => {
+            auth.as_ref() == format!("\0{username}\0{password}").as_bytes()
+        }
+        Sasl::OAuthBearer { token } => auth
+            .split(|&b| b == 0x01)
+            .filter_map(|field| field.strip_prefix(b"auth=Bearer "))
+            .any(|presented| presented == token.as_bytes()),
+    };
     if ok {
         write_error(out, ErrorCode::None);
         (-1i16).encode(out); // null error message

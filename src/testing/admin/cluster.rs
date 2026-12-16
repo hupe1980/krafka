@@ -1129,9 +1129,9 @@ fn token_requester(cx: &Cx<'_>) -> std::result::Result<String, ErrorCode> {
         return Err(code);
     }
     cx.state
-        .sasl_plain
+        .sasl
         .as_ref()
-        .map(|(user, _)| format!("User:{user}"))
+        .map(super::super::state::Sasl::principal)
         .ok_or(ErrorCode::DelegationTokenRequestNotAllowed)
 }
 

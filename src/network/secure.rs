@@ -251,7 +251,7 @@ impl SaslAuthenticator {
     /// For PLAIN mechanism, the returned bytes are wrapped in `Zeroizing`
     /// to ensure the password is erased from memory after being sent on the wire.
     ///
-    /// Returns an error if the OAuthBearer token is expired or too close to expiry.
+    /// Returns an error if the OAuthBearer token has expired.
     pub fn initial_response(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         match self.mechanism {
             SaslMechanism::Plain => Ok(self
@@ -273,9 +273,13 @@ impl SaslAuthenticator {
             )),
             SaslMechanism::OAuthBearer => {
                 if let Some(token) = &self.oauthbearer_token {
-                    if token.needs_refresh() {
+                    // The broker accepts any unexpired token. Refreshing
+                    // early is the cache's concern: it serves a token from
+                    // its refresh window when the provider is down, and a
+                    // provider may issue tokens shorter than that window.
+                    if token.is_expired() {
                         return Err(KrafkaError::auth(
-                            "OAuthBearer token is expired or too close to expiry; obtain a fresh token before connecting",
+                            "OAuthBearer token has expired; obtain a fresh token before connecting",
                         ));
                     }
                     token.validate()?;
@@ -567,25 +571,24 @@ mod tests {
     }
 
     #[test]
-    fn test_sasl_authenticator_oauthbearer_near_expiry_token_rejected() {
+    fn test_sasl_authenticator_oauthbearer_near_expiry_token_accepted_expired_rejected() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let near_future_ms = SystemTime::now()
+        let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_millis() as i64
-            + 10_000;
-        let token = OAuthBearerToken::new("near-expiry-jwt").with_lifetime_ms(near_future_ms);
+            .as_millis() as i64;
+        // Inside the 30-second refresh window, still valid: the broker
+        // accepts it, so the handshake sends it.
+        let token = OAuthBearerToken::new("near-expiry-jwt").with_lifetime_ms(now_ms + 10_000);
         let auth = AuthConfig::sasl_oauthbearer_token(token);
         let mut authenticator = SaslAuthenticator::new(&auth).unwrap().unwrap();
+        assert!(authenticator.initial_response().is_ok());
 
-        let result = authenticator.initial_response();
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("too close to expiry")
-        );
+        let token = OAuthBearerToken::new("expired-jwt").with_lifetime_ms(now_ms - 1_000);
+        let auth = AuthConfig::sasl_oauthbearer_token(token);
+        let mut authenticator = SaslAuthenticator::new(&auth).unwrap().unwrap();
+        let error = authenticator.initial_response().unwrap_err();
+        assert!(error.to_string().contains("has expired"), "{error}");
     }
 }

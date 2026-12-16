@@ -25,6 +25,9 @@ Redpanda, tracked against <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-
 - **Acknowledged means written.** The idempotent producer is the default, a
   retry cannot reorder a partition, and `DeliveryTimeout { possibly_written }`
   says whether a timed-out record may be in the log.
+- **Outages retry, refusals stop.** A broker, DNS or identity-provider outage
+  is retried inside the client, and a refused credential fails at once;
+  `is_retriable()` and `is_fatal()` tell the two apart.
 - **Current protocol.** The API version table is diffed against Kafka's
   message schemas; each request negotiates its version through `ApiVersions`.
 - **Testable without Docker.** `krafka::testing::FakeBroker` runs a Kafka

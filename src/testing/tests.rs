@@ -5967,3 +5967,34 @@ async fn a_3_9_preset_drives_the_client_onto_its_older_broker_paths() {
     );
     assert_eq!(broker.request_count(ApiKey::ConsumerGroupHeartbeat), 0);
 }
+
+/// `require_sasl_oauthbearer` accepts the configured bearer token and refuses
+/// any other with a fatal authentication error.
+#[tokio::test]
+async fn oauthbearer_accepts_only_the_configured_token() {
+    use crate::auth::AuthConfig;
+
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("t", 1);
+    broker.require_sasl_oauthbearer("good-token");
+
+    let kafka = broker
+        .kafka()
+        .security(AuthConfig::sasl_oauthbearer("good-token"))
+        .connect()
+        .await
+        .expect("the configured token authenticates");
+    kafka.admin().list_topics(Default::default()).await.unwrap();
+
+    let error = broker
+        .kafka()
+        .security(AuthConfig::sasl_oauthbearer("other-token"))
+        .request_timeout(SHORT_REQUEST_TIMEOUT)
+        .connect_timeout(SHORT_REQUEST_TIMEOUT)
+        .connect()
+        .await
+        .expect_err("another token is refused");
+    assert!(error.is_fatal(), "{error:?}");
+    assert!(error.is_authentication_error(), "{error:?}");
+    assert!(!error.to_string().contains("other-token"), "{error}");
+}

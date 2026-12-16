@@ -13,6 +13,29 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.37.0] — 2026-12-16
+
+### Breaking
+
+- An identity provider or STS that cannot be reached, times out or answers
+  408, 429 or 5xx is a retriable `Network` or `Timeout` error, not a fatal
+  `Auth` or `Config` error. Its `error.type` span attribute changes to match.
+  Refused credentials stay `Auth`.
+- `OidcTokenProviderBuilder::build` rejects a malformed token endpoint URL
+  (no host, bad port, user info) instead of the first fetch.
+
+### Fixed
+
+- A SASL/OAUTHBEARER handshake sends any unexpired token. Tokens in their
+  last 30 seconds, including the cached token served through an outage, and
+  tokens from providers that issue short lifetimes were refused.
+- With no valid credential cached, callers during a failing fetch share its
+  error instead of calling the provider one after another.
+
+### Added
+
+- `FakeBroker::require_sasl_oauthbearer(token)`.
+
 ## [0.36.0] — 2026-12-16
 
 ### Breaking
@@ -2019,7 +2042,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.36.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.37.0...HEAD
+[0.37.0]: https://github.com/hupe1980/krafka/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/hupe1980/krafka/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/hupe1980/krafka/compare/v0.34.1...v0.35.0
 [0.34.1]: https://github.com/hupe1980/krafka/compare/v0.34.0...v0.34.1

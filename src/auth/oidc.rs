@@ -315,7 +315,6 @@ impl ClientCredentials {
 /// [`AuthConfig::sasl_oauthbearer_provider`](super::AuthConfig::sasl_oauthbearer_provider)
 /// for Kafka alone.
 pub struct OidcTokenProvider {
-    token_endpoint: String,
     credentials: Option<ClientCredentials>,
     jwt_bearer: Option<AssertionSource>,
     client_id: Option<String>,
@@ -436,24 +435,15 @@ impl OidcTokenProvider {
         let requested_at = std::time::SystemTime::now();
         let response = self
             .http
-            .post_form(
-                &self.token_endpoint,
-                form.as_bytes(),
-                auth_header.as_ref().map(|h| h.as_str()),
-            )
-            .await
-            .map_err(Self::endpoint_error)?;
+            .post_form(form.as_bytes(), auth_header.as_ref().map(|h| h.as_str()))
+            .await?;
 
         if !(200..300).contains(&response.status) {
-            // RFC 6749 §5.2 error bodies are small JSON objects naming the
-            // failure (`invalid_client`, `invalid_scope`, …). Surfacing that
-            // beats "HTTP 400", which tells an operator nothing about which of
-            // half a dozen settings is wrong.
-            let detail = describe_oauth_error(&response.body);
-            return Err(KrafkaError::auth(format!(
-                "token endpoint returned HTTP {}{detail}",
-                response.status
-            )));
+            return Err(status_error(
+                &self.http.authority(),
+                response.status,
+                &response.body,
+            ));
         }
 
         let mut parsed: TokenResponse = serde_json::from_slice(&response.body).map_err(|e| {
@@ -519,16 +509,21 @@ impl OidcTokenProvider {
     }
 }
 
-impl OidcTokenProvider {
-    /// Keep URL paths and query parameters out of diagnostics.
-    fn endpoint_error(error: KrafkaError) -> KrafkaError {
-        match error {
-            KrafkaError::Auth { message, source } => KrafkaError::Auth {
-                message: format!("token endpoint: {message}"),
-                source,
-            },
-            other => other,
-        }
+/// The error for a non-2xx token response.
+///
+/// 408, 429 and 5xx say "later": a retriable `Network` error, as for an
+/// endpoint that cannot be reached. Every other answer is a refusal: `Auth`,
+/// which is fatal. The message names the endpoint by `host:port` and the
+/// RFC 6749 §5.2 error code, which tells an operator which setting is wrong;
+/// never the body.
+fn status_error(authority: &str, status: u16, body: &[u8]) -> KrafkaError {
+    let message = format!(
+        "token endpoint {authority} returned HTTP {status}{}",
+        describe_oauth_error(body)
+    );
+    match status {
+        408 | 429 | 500..=599 => KrafkaError::network(std::io::Error::other(message)),
+        _ => KrafkaError::auth(message),
     }
 }
 
@@ -708,12 +703,17 @@ impl OidcTokenProviderBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`KrafkaError::Config`] if the endpoint is empty, is not an
-    /// absolute HTTPS URL, if neither credentials nor a jwt-bearer grant is
-    /// set, if a form parameter
-    /// overrides a reserved field, or if the
-    /// trust store cannot be loaded (an unreadable [`ca_cert`](Self::ca_cert)
-    /// bundle, or no usable native roots).
+    /// Returns [`KrafkaError::Config`] if the endpoint is not an absolute
+    /// HTTPS URL with a host and a valid port and without user info, if
+    /// neither credentials nor a jwt-bearer grant is set, if a form parameter
+    /// overrides a reserved field, or if the trust store cannot be loaded (an
+    /// unreadable [`ca_cert`](Self::ca_cert) bundle, or no usable native
+    /// roots).
+    ///
+    /// A fetch fails with a retriable [`KrafkaError::Network`] or
+    /// [`KrafkaError::Timeout`] when the endpoint cannot be reached or answers
+    /// 408, 429 or 5xx, and with a fatal [`KrafkaError::Auth`] when it refuses
+    /// the credential or answers with something that is not a token.
     ///
     /// A plain-`http` endpoint is **rejected**: the request carries either a
     /// client secret or a signed assertion, and the response carries an access
@@ -748,19 +748,20 @@ impl OidcTokenProviderBuilder {
             ));
         }
 
+        let http = HttpClient::new(
+            &self.token_endpoint,
+            Arc::new(super::tls::build_tls_config_sync(&self.trust)?),
+            self.request_timeout,
+            MAX_TOKEN_RESPONSE_BYTES,
+        )?;
         Ok(OidcTokenProvider {
-            token_endpoint: self.token_endpoint,
             credentials: self.credentials,
             jwt_bearer: self.jwt_bearer,
             client_id: self.client_id,
             scope: self.scope,
             form_parameters: self.form_parameters,
             sasl_extensions: self.sasl_extensions,
-            http: HttpClient::new(
-                Arc::new(super::tls::build_tls_config_sync(&self.trust)?),
-                self.request_timeout,
-                MAX_TOKEN_RESPONSE_BYTES,
-            ),
+            http,
         })
     }
 }
@@ -1487,9 +1488,25 @@ mod tests {
         format!("{}/src/auth/testdata/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// What a loopback token endpoint does with its one connection.
+    enum Endpoint {
+        /// Read the request, write these bytes, close.
+        Respond(Vec<u8>),
+        /// Close the TCP connection before the TLS handshake.
+        CloseBeforeHandshake,
+        /// Read the request and never answer.
+        Silent,
+    }
+
     /// Serve one HTTPS request on 127.0.0.1 with `server.pem` (issued by the
     /// test CA `ca.pem`), answering with `response`. Returns the endpoint URL.
     async fn token_endpoint(response: Vec<u8>) -> String {
+        serve(Endpoint::Respond(response)).await
+    }
+
+    /// Serve one connection on 127.0.0.1 as `endpoint` says. Returns the
+    /// endpoint URL.
+    async fn serve(endpoint: Endpoint) -> String {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1513,6 +1530,11 @@ mod tests {
 
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
+            let response = match endpoint {
+                Endpoint::CloseBeforeHandshake => return,
+                Endpoint::Respond(response) => Some(response),
+                Endpoint::Silent => None,
+            };
             let Ok(mut tls) = acceptor.accept(tcp).await else {
                 return;
             };
@@ -1524,8 +1546,13 @@ mod tests {
                     Ok(n) => request.extend_from_slice(&buf[..n]),
                 }
             }
-            let _ = tls.write_all(&response).await;
-            let _ = tls.shutdown().await;
+            match response {
+                Some(response) => {
+                    let _ = tls.write_all(&response).await;
+                    let _ = tls.shutdown().await;
+                }
+                None => std::future::pending().await,
+            }
         });
         format!("https://127.0.0.1:{port}/token")
     }
@@ -1661,5 +1688,219 @@ mod tests {
             err.contains(&format!("exceeds {MAX_TOKEN_RESPONSE_BYTES}-byte limit")),
             "got: {err}"
         );
+    }
+
+    // ── An outage is retriable, a refusal is fatal ─────────────────────
+
+    const SENTINELS: [&str; 3] = ["SENTINEL-SECRET", "SENTINEL-BODY", "SENTINEL-QUERY"];
+
+    fn provider_for(endpoint: &str, trusted: bool) -> OidcTokenProvider {
+        let builder = OidcTokenProvider::builder(format!("{endpoint}?audience=SENTINEL-QUERY"))
+            .credentials(ClientCredentials::secret("id", "SENTINEL-SECRET"))
+            .request_timeout(Duration::from_millis(500));
+        let builder = if trusted {
+            builder.ca_cert(testdata("ca.pem"))
+        } else {
+            builder
+        };
+        builder.build().unwrap()
+    }
+
+    /// Fetch once from `endpoint` and return the error, after checking that no
+    /// sentinel reaches its `Display`, its `Debug` or any source in its chain.
+    async fn failure(endpoint: Endpoint, trusted: bool) -> (KrafkaError, String) {
+        let url = serve(endpoint).await;
+        let authority = url
+            .trim_start_matches("https://")
+            .trim_end_matches("/token")
+            .to_string();
+        let error = provider_for(&url, trusted).fetch_token().await.unwrap_err();
+        let mut texts = vec![error.to_string(), format!("{error:?}")];
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            texts.push(cause.to_string());
+            source = cause.source();
+        }
+        for text in &texts {
+            for sentinel in SENTINELS {
+                assert!(!text.contains(sentinel), "{sentinel} leaked: {text}");
+            }
+        }
+        (error, authority)
+    }
+
+    fn answer(status: u16, body: &str) -> Endpoint {
+        Endpoint::Respond(
+            format!(
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn io_kind(error: &KrafkaError) -> Option<std::io::ErrorKind> {
+        let mut source = std::error::Error::source(error);
+        let mut kind = None;
+        while let Some(cause) = source {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                kind = Some(io.kind());
+            }
+            source = cause.source();
+        }
+        kind
+    }
+
+    fn assert_outage(error: &KrafkaError, authority: &str, case: &str) {
+        assert!(error.is_retriable(), "{case}: {error:?}");
+        assert!(!error.is_fatal(), "{case}: {error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("token endpoint {authority}")),
+            "{case}: {error}"
+        );
+    }
+
+    fn assert_refusal(error: &KrafkaError, case: &str) {
+        assert!(
+            matches!(error, KrafkaError::Auth { .. }),
+            "{case}: {error:?}"
+        );
+        assert!(error.is_fatal(), "{case}: {error:?}");
+        assert!(!error.is_retriable(), "{case}: {error:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_endpoint_is_a_retriable_outage() {
+        let body = r#"{"error":"temporarily_unavailable","error_description":"SENTINEL-BODY"}"#;
+        for status in [408, 429, 500, 502, 503, 504] {
+            let (error, authority) = failure(answer(status, body), true).await;
+            assert!(
+                matches!(error, KrafkaError::Network(_)),
+                "{status}: {error:?}"
+            );
+            assert_outage(&error, &authority, &status.to_string());
+            assert!(
+                error.to_string().contains(&format!("HTTP {status}")),
+                "{error}"
+            );
+        }
+
+        let cases = [
+            (
+                "close before the status line",
+                Endpoint::Respond(Vec::new()),
+            ),
+            (
+                "close in the headers",
+                Endpoint::Respond(b"HTTP/1.1 200 OK\r\nContent-Type: appl".to_vec()),
+            ),
+            (
+                "close in the body",
+                Endpoint::Respond(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"access".to_vec(),
+                ),
+            ),
+            ("reset under the handshake", Endpoint::CloseBeforeHandshake),
+        ];
+        for (case, endpoint) in cases {
+            let (error, authority) = failure(endpoint, true).await;
+            assert!(
+                matches!(error, KrafkaError::Network(_)),
+                "{case}: {error:?}"
+            );
+            assert_outage(&error, &authority, case);
+            assert!(
+                io_kind(&error).is_some(),
+                "{case}: the I/O cause is reachable"
+            );
+        }
+
+        let (error, authority) = failure(Endpoint::Silent, true).await;
+        assert!(matches!(error, KrafkaError::Timeout { .. }), "{error:?}");
+        assert_outage(&error, &authority, "silent");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_a_retriable_outage_with_its_cause() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = format!("https://127.0.0.1:{port}/token");
+        let error = provider_for(&endpoint, true)
+            .fetch_token()
+            .await
+            .unwrap_err();
+        assert_outage(&error, &format!("127.0.0.1:{port}"), "refused");
+        assert!(error.to_string().contains("connect failed"), "{error}");
+        assert_eq!(
+            io_kind(&error),
+            Some(std::io::ErrorKind::ConnectionRefused),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_fatal() {
+        let refused = r#"{"error":"invalid_client","error_description":"SENTINEL-BODY"}"#;
+        let (error, _) = failure(answer(400, refused), true).await;
+        assert_refusal(&error, "400");
+        assert!(error.to_string().contains("invalid_client"), "{error}");
+        for status in [401, 403, 404] {
+            let (error, _) = failure(answer(status, "SENTINEL-BODY"), true).await;
+            assert_refusal(&error, &status.to_string());
+        }
+
+        let html = "<html>SENTINEL-BODY</html>";
+        let cases = [
+            ("200 HTML", answer(200, html)),
+            ("no access_token", answer(200, r#"{"token_type":"Bearer"}"#)),
+            (
+                "oversized body",
+                Endpoint::Respond(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n".to_vec()),
+            ),
+            (
+                "malformed status line",
+                Endpoint::Respond(b"SENTINEL-BODY\r\n\r\n".to_vec()),
+            ),
+        ];
+        for (case, endpoint) in cases {
+            let (error, _) = failure(endpoint, true).await;
+            assert_refusal(&error, case);
+        }
+
+        // The endpoint's certificate is issued by the test CA, which the
+        // default WebPKI roots do not trust: a TLS verdict, not an outage.
+        let (error, _) = failure(answer(200, "{}"), false).await;
+        assert_refusal(&error, "untrusted certificate");
+        assert!(
+            error.to_string().contains("TLS handshake failed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_endpoint_url_fails_the_build() {
+        for url in [
+            "https://",
+            "https://:443/token",
+            "https://idp.example.com:99999/token",
+            "https://idp.example.com:x/token",
+            "https://user:SENTINEL-SECRET@idp.example.com/token",
+            "https://[::1/token",
+        ] {
+            let error = OidcTokenProvider::builder(url)
+                .credentials(ClientCredentials::secret("id", "s"))
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(error, KrafkaError::Config { .. }),
+                "{url}: {error:?}"
+            );
+            assert!(!error.to_string().contains("SENTINEL"), "{url}: {error}");
+        }
     }
 }
