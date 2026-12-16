@@ -722,6 +722,7 @@ release-package dir="target/release-artifacts":
     cp "target/package/krafka-$v.crate" "{{dir}}/"
     cargo cyclonedx --format json --target x86_64-unknown-linux-gnu --override-filename "krafka-$v.cdx"
     mv "krafka-$v.cdx.json" "{{dir}}/"
+    rm -f python/krafka-*.cdx.json  # the workspace member's SBOM is not part of the crate release
     python3 xtask/sbom_check.py "{{dir}}/krafka-$v.cdx.json"
     (cd "{{dir}}" && shasum -a 256 "krafka-$v.crate" "krafka-$v.cdx.json")
 

@@ -854,7 +854,8 @@ fn with_region(page: &str, table: &str) -> Option<String> {
 /// (`just gen-properties`).
 #[test]
 fn the_migration_guide_carries_the_generated_table() {
-    let page = std::fs::read_to_string(GUIDE).unwrap();
+    // A Windows checkout may carry CRLF line endings.
+    let page = std::fs::read_to_string(GUIDE).unwrap().replace("\r\n", "\n");
     let expected = with_region(&page, &guide_table()).expect("the guide has the region");
     if std::env::var_os("KRAFKA_BLESS").is_some() {
         std::fs::write(GUIDE, &expected).unwrap();
