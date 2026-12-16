@@ -294,7 +294,7 @@ impl TransportConfig {
 /// Builder for [`TransportConfig`].
 ///
 /// Obtain with [`TransportConfig::builder`]. Every setter is optional; unset
-/// fields keep krafka's historical defaults.
+/// fields keep krafka's defaults.
 #[must_use = "builders do nothing until .build() is called"]
 #[derive(Debug)]
 pub struct TransportConfigBuilder(TransportConfig);
@@ -451,17 +451,9 @@ mod tests {
         assert_eq!(transport.tls_reload_interval, None);
     }
 
-    /// Applying the defaults to a fresh builder must be a no-op, so
-    /// Socket buffer sizes must survive the journey from a client builder to
-    /// the `ConnectionConfig` the socket is opened from.
-    ///
-    /// `SO_SNDBUF` / `SO_RCVBUF` were declared on `ConnectionConfig`, had public
-    /// accessors, and were applied to the real socket by `happy_eyeballs.rs` —
-    /// with no setter anywhere in the crate. Every krafka connection therefore
-    /// took the OS default, which on a high bandwidth-delay-product link is the
-    /// throughput ceiling. The gap survived because the only test that touched
-    /// the fields assigned them directly, which crate-internal code can do and a
-    /// user cannot.
+    /// Socket buffer sizes set through the public builder reach the
+    /// `ConnectionConfig` the socket is opened from. Setting the fields
+    /// directly, as crate code can, would not prove a user can set them.
     #[test]
     fn socket_buffer_sizes_reach_the_connection_config() {
         let transport = TransportConfig::builder()
@@ -486,21 +478,9 @@ mod tests {
         assert_eq!(applied.recv_buffer_size(), Some(2 * 1024 * 1024));
     }
 
-    /// A SOCKS5 route set on the transport config must reach the socket.
-    ///
-    /// Reported by a downstream project that mapped its own transport settings
-    /// onto `TransportConfig` — the obvious thing to do with a type of that
-    /// name — and shipped a producer that silently bypassed the proxy its
-    /// deployment required. In the topology the setting exists for (brokers
-    /// behind a bastion that also resolves their hostnames) the connection
-    /// simply failed and looked like a broker outage; where the brokers were
-    /// directly reachable, traffic left by the wrong egress path and nothing
-    /// said so.
-    ///
-    /// What made it a trap rather than an omission is that this module's own
-    /// documentation described a `TransportConfig` as carrying "the SOCKS5
-    /// route", and warned that a client left on the default transport gets
-    /// "no proxy" — describing a capability the type did not have.
+    /// A SOCKS5 route set on the transport config must reach the socket. A
+    /// dropped proxy fails silently: behind a bastion it looks like a broker
+    /// outage, elsewhere traffic leaves by the wrong egress path.
     #[test]
     fn a_proxy_on_the_transport_config_reaches_the_connection() {
         use crate::network::ProxyConfig;

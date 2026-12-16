@@ -749,14 +749,11 @@ mod tests {
     /// A tiny hostile body must not drive a large pre-allocation.
     ///
     /// This body is ~34 bytes and declares three nested counts at the
-    /// `MAX_DECODE_ARRAY_LEN` ceiling. The length checks all pass — the counts
-    /// are individually "legal" — but no element could possibly fit. Before the
-    /// `decode_capacity` clamp, the three `Vec::with_capacity` calls reserved
-    /// roughly 25 MB (~7e5 amplification) before the first inner decode failed,
-    /// repeatable once per response per connection.
-    ///
-    /// The clamp bounds each reservation by the bytes remaining, so total
-    /// allocation is now proportional to the response size. The observable
+    /// `MAX_DECODE_ARRAY_LEN` ceiling: each count is legal, but no element
+    /// could fit. Unclamped, the three `Vec::with_capacity` calls would reserve
+    /// roughly 25 MB per response. `decode_capacity` bounds each reservation
+    /// by the bytes remaining, so allocation stays proportional to the
+    /// response size. The observable
     /// assertion is that decoding fails promptly and returns an error rather
     /// than consuming memory.
     #[test]

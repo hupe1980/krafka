@@ -70,31 +70,15 @@ use crate::error::{KrafkaError, ProtocolErrorKind, Result};
 
 /// Maximum number of elements allowed in a single decoded array or loop.
 ///
-/// Protects against malicious or corrupted broker responses that declare
-/// extremely large array lengths. Without this cap, a crafted response with
-/// `array_len = i32::MAX` would cause the decoder to spin billions of
-/// iterations (each failing on an exhausted buffer) before returning an error.
+/// Protects against malicious or corrupted responses that declare huge array
+/// lengths: without it, `array_len = i32::MAX` would spin the decoder for
+/// billions of iterations before it fails.
 ///
-/// The limit of 100,000 is generous for any realistic Kafka response while
-/// preventing CPU-based denial-of-service amplification.
-///
-/// # This is a hard limit
-///
-/// The constant is `pub` so that callers can *read* it — to size their own
-/// batching, or to explain a rejection in an error message — but it cannot be
-/// overridden from outside the crate: a `const` in a dependency is fixed at the
-/// dependency's compile time, and no build script or feature flag here changes
-/// it.
-///
-/// It bounds one array, not a response, so it is reached only when a single
-/// wire array exceeds 100 000 elements: over 100 000 partitions in *one* topic,
-/// or over 100 000 topics returned by a single full `Metadata` refresh. The
-/// former exceeds anything Kafka supports; the latter is reachable on very
-/// large multi-tenant clusters, and the mitigation is the one such deployments
-/// want anyway — fetch metadata for the topics in use
-/// (`ClusterMetadata::refresh_for_topics`) rather than the whole cluster.
-///
-/// The limit is not configurable.
+/// This is a hard, non-configurable limit; it is `pub` only so callers can
+/// read it. It bounds one array, not a response, so it is reached only by
+/// over 100 000 partitions in one topic or over 100 000 topics in one full
+/// `Metadata` refresh. On clusters that large, fetch metadata for the topics
+/// in use (`ClusterMetadata::refresh_for_topics`) instead.
 pub const MAX_DECODE_ARRAY_LEN: usize = 100_000;
 
 /// Maximum number of headers allowed on a single producer record.

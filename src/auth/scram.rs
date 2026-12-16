@@ -931,8 +931,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_first_error_attribute_is_surfaced() {
-        // RFC 5802 §5.1 permits `e=` in place of the r=/s=/i= triple.
-        // Previously this produced a misleading "Missing nonce in server-first".
+        // RFC 5802 §5.1 permits `e=` in place of the r=/s=/i= triple; the
+        // server's error must surface, not a "Missing nonce" parse error.
         let mut client = ScramClient::new("user", "pass", ScramMechanism::Sha256);
         let _ = client.client_first_message();
 

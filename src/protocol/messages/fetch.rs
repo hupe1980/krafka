@@ -1459,7 +1459,7 @@ mod tests {
         request.encode_versioned(7, &mut buf_v7).unwrap();
         // v7 encodes extra fields (session_id, session_epoch) so should be longer
         assert!(buf_v7.len() > buf_v4.len());
-        // v0 should now be unsupported
+        // v0 is below the supported floor
         let mut buf_v0 = BytesMut::new();
         assert!(request.encode_versioned(0, &mut buf_v0).is_err());
     }

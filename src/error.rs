@@ -1830,12 +1830,10 @@ mod tests {
         }
     }
 
-    /// Codes 120..=136 must match Apache Kafka trunk exactly. The historical
-    /// bug here mapped 124 to `REBOOTSTRAP_REQUIRED`; upstream assigns 124 to
-    /// `FENCED_STATE_EPOCH` and `REBOOTSTRAP_REQUIRED` to 129. Because
-    /// `ClusterMetadata` triggers its KIP-899 rebootstrap path from
-    /// `RebootstrapRequired`, the wrong mapping made a share-coordinator
-    /// fencing error tear down every connection in the client.
+    /// Codes 120..=136 must match Apache Kafka trunk exactly: 124 is
+    /// `FENCED_STATE_EPOCH` and 129 `REBOOTSTRAP_REQUIRED`. Mapping 124 to
+    /// `RebootstrapRequired` would make a share-coordinator fencing error
+    /// trigger the KIP-899 rebootstrap and drop every connection.
     #[test]
     fn test_error_codes_120_to_133_match_upstream() {
         assert_eq!(ErrorCode::from_i16(120), ErrorCode::TransactionAbortable);

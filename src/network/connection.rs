@@ -206,13 +206,12 @@ use super::secure::{ChallengeResponse, SaslAuthenticator};
 /// ```
 ///
 /// With the defaults (100 MB × 10 = **1 GB**) that ceiling is rarely
-/// approached in practice because the broker limits outstanding fetches via
-/// `fetch.max.bytes`; however, for high-throughput consumer deployments you
-/// should size these values intentionally. Decoded records share the response
+/// approached, because `fetch.max.bytes` limits outstanding fetches; size
+/// these values deliberately for high-throughput consumers. Decoded records share the response
 /// buffer, so a record the application keeps alive keeps its response alive.
 ///
 /// | Workload | `max_response_size` | `max_in_flight_requests` | Ceiling |
-/// |----------|--------------------|--------------------------|---------||
+/// |----------|--------------------|--------------------------|---------|
 /// | Default  | 100 MB             | 10                       | 1 GB    |
 /// | Consumer | 50 MB              | 16                       | 800 MB  |
 /// | Producer | 10 MB              | 5 (idempotent)           | 50 MB   |

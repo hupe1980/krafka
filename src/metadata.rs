@@ -2277,15 +2277,10 @@ mod tests {
         .with_topic_cache_ttl(ttl)
     }
 
-    /// The bug this whole mechanism exists to fix.
-    ///
-    /// A partial refresh names one topic, so only that topic gets a fresh
-    /// fetch stamp. Evicting on that stamp threw away a topic
-    /// that the client was actively producing to, purely because some *other*
-    /// topic happened to be the one that needed refreshing — and the next send
-    /// to it then failed as `unknown topic` for a topic that plainly exists.
-    ///
-    /// Eviction is an idleness rule: a topic in use stays.
+    /// A partial refresh stamps only the topic it names. Evicting on that
+    /// stamp would drop a topic the client is producing to, and the next send
+    /// would fail as `unknown topic`. Eviction is an idleness rule: a topic in
+    /// use stays.
     #[test]
     fn test_a_topic_in_use_survives_a_partial_refresh_that_does_not_name_it() {
         let meta = ttl_metadata(Duration::from_millis(50));

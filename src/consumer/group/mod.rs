@@ -936,8 +936,8 @@ impl GroupCoordinator {
     }
 
     /// Forget the coordinator so the next request re-discovers it. The node
-    /// id is kept: a classic member whose rediscovery lands on another node
-    /// rejoins, since the new coordinator does not know this generation.
+    /// id is kept so a move to another node is logged; the member keeps its
+    /// identity either way.
     fn drop_coordinator(&self) {
         *self.coordinator_addr.write() = None;
     }
