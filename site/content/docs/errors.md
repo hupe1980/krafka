@@ -1,16 +1,23 @@
 +++
 title = "Error Handling"
-description = "Error taxonomy, which errors are retriable, and how to build a dead-letter path."
+description = "KrafkaError kinds, which Kafka errors are retriable or fatal, delivery timeouts, deserialization failures and a dead-letter topic in Rust."
 weight = 120
 
 [extra]
 slug_id = "errors"
+seo_title = "Kafka Error Handling and Retries in Rust"
 +++
+
+Every krafka call returns `krafka::Result<T>` with one error type,
+`KrafkaError`. Classify a failure with its predicates rather than its message:
+`is_retriable()` (try again), `requires_abort()` (abort the open transaction)
+and `is_fatal()` (build a new client). The producer, consumer and `commit()`
+already retry retriable failures internally, so application code rarely needs a
+retry loop of its own.
 
 ## Error Types
 
-krafka uses a single error enum for all error conditions. It is
-`#[non_exhaustive]`, so a `match` needs a wildcard arm.
+`KrafkaError` is `#[non_exhaustive]`, so a `match` needs a wildcard arm.
 
 ```rust
 pub enum KrafkaError {
@@ -93,14 +100,14 @@ broker rejects is `Auth` (fatal).
 
 ## Authentication and renewal
 
-An explicit credential denial or untrusted certificate yields `Auth`.
-Check the role, token, mechanism and trust roots before retrying. A connection
-deadline can expire during credential retrieval and yield `Timeout`. A socket
-closed during setup can also indicate a TLS listener reached with plaintext.
-An EOF alone cannot identify the cause. Check the listener and port first.
+- A denied credential or untrusted certificate is `Auth`: check the role,
+  token, mechanism and trust roots before retrying.
+- Credential retrieval that outlasts the connection deadline is `Timeout`.
+- A socket closed during setup often means plaintext sent to a TLS listener;
+  check the listener and port.
 
-Krafka omits broker rejection text and arbitrary OIDC descriptions. Keep secrets
-out of custom provider errors and their sources too. For MSK on EKS, check
+Error messages omit broker rejection text and OIDC error descriptions; keep
+secrets out of custom provider errors as well. For MSK on EKS, see
 [credential precedence and session rotation](@/docs/authentication.md#eks-pod-identity).
 
 ## Kafka Error Codes
@@ -283,20 +290,19 @@ async fn consume_safely(
 }
 ```
 
-Use `|_| false` unless your decoder can positively identify malformed input
-and your application accepts discarding it. A permanent failure can also
-mean missing permissions. If retention matters, confirm durable quarantine
-before seeking. Seeking changes the local position. Commit only after
-handling the preceding records.
+Pass `|_| false` unless the decoder can positively identify malformed input
+and discarding it is acceptable; if the record matters, write it to a
+dead-letter topic before seeking past it, and commit only after the preceding
+records are handled.
 
 Run `cargo run --example recovery --features test-broker` to exercise these
 decisions offline, including an unacknowledged append and a failed transaction.
 
 ## Producer Error Handling
 
-A send can fail immediately or exhaust its delivery budget. When
-`possibly_written` is true, sending again can create a duplicate. Preserve
-the original error so callers can distinguish this case.
+A send fails immediately or after exhausting `delivery_timeout`. With
+`possibly_written: true`, sending again can create a duplicate, so pass the
+original error on:
 
 ```rust,compile
 use krafka::Record;
@@ -325,36 +331,9 @@ async fn send_critical_message(producer: &Producer, record: Record) -> krafka::R
 
 ## Admin Error Handling
 
-### Create Topic Errors
-
-`create_topics` returns a result per topic:
-
-```rust,compile
-use krafka::admin::{AdminClient, CreateTopicsOptions, NewTopic};
-use krafka::error::{ErrorCode, KrafkaError};
-
-async fn ensure_topic_exists(
-    admin: &AdminClient,
-    name: &str,
-    partitions: i32,
-    replication_factor: i16,
-) -> krafka::Result<()> {
-    let topic = NewTopic::new(name, partitions, replication_factor)?;
-    let results = admin
-        .create_topics([topic], CreateTopicsOptions::default())
-        .await?;
-    for (name, result) in results {
-        match result {
-            Ok(_) => println!("Created topic: {name}"),
-            Err(KrafkaError::Broker { code: ErrorCode::TopicAlreadyExists, .. }) => {
-                println!("Topic {name} already exists");
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-```
+Admin operations over several items return a result per item; see
+[One result per item](@/docs/admin.md#one-result-per-item) for matching
+`TopicAlreadyExists` and other per-item broker codes.
 
 ## Dead Letter Queue
 

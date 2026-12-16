@@ -1,32 +1,40 @@
 +++
 title = "Migrating from rdkafka"
-description = "Move an rdkafka application to krafka: librdkafka properties mapped to builder settings, and FutureProducer and StreamConsumer equivalents."
+description = "Replace rust-rdkafka with a pure-Rust Kafka client: librdkafka properties, defaults that differ, and FutureProducer and StreamConsumer equivalents."
 weight = 24
 
 [extra]
 slug_id = "migrating-from-rdkafka"
+seo_title = "Migrate from rust-rdkafka to a Pure-Rust Kafka Client"
 +++
 
-This guide maps [rdkafka 0.39](https://crates.io/crates/rdkafka/0.39.0)
-to krafka. The comparison uses the [librdkafka 2.12.1 defaults](https://github.com/confluentinc/librdkafka/blob/v2.12.1/CONFIGURATION.md).
+krafka is an alternative to [rdkafka](https://crates.io/crates/rdkafka) that
+links no librdkafka and no OpenSSL: a Tokio-native client written in Rust,
+with rustls for TLS. Porting keeps your configuration keys
+(`ClientConfig` properties are accepted as-is), maps `FutureProducer` to
+`Producer::send`, `StreamConsumer` to `Consumer::recv` or `stream()`, and the
+admin client to `kafka.admin()`. Check the [defaults that
+differ](#defaults-and-behaviour-that-differ) first: the default partitioner and
+isolation level are not librdkafka's.
 
-- `ClientConfig` string keys keep working: `Properties` and the `set` method of
-  every builder take librdkafka and Java property names. Connection settings go
-  on the `Kafka` handle; role settings go on `kafka.producer()`,
-  `kafka.consumer(group)` or `kafka.admin()`. The typed setters are the same
-  settings. Nothing is validated until `connect()` or `build()`, which fail
-  with `KrafkaError::Config` naming the setting.
-- Every client built from one `Kafka` handle shares its connection pool and
-  metadata cache. An rdkafka client is a separate librdkafka instance with its
-  own connections and threads.
-- Every call is `async`. Delivery results are futures, not callbacks; there is
-  no poll loop to keep a producer alive and no background thread per client.
+This guide compares against [rdkafka 0.39](https://crates.io/crates/rdkafka/0.39.0)
+and the [librdkafka 2.12.1 defaults](https://github.com/confluentinc/librdkafka/blob/v2.12.1/CONFIGURATION.md).
+
+- Connection settings go on the `Kafka` handle; role settings on
+  `kafka.producer()`, `kafka.consumer(group)` or `kafka.admin()`. Every client
+  built from one handle shares its connection pool and metadata cache, where
+  each rdkafka client is a separate librdkafka instance with its own threads.
+- Nothing is validated until `connect()` or `build()`, which fail with
+  `KrafkaError::Config` naming the setting.
+- Every call is `async`. Delivery results are futures, not callbacks; no poll
+  loop keeps a producer alive and no background thread runs per client.
 
 ## Property mapping
 
 The quickest port keeps the keys. `Kafka::builder_from_properties` reads the
-connection and security keys, and each role builder's `properties` reads its
-own; each skips the keys of the others, so one set serves every client:
+connection and security keys, each role builder's `properties` (or `set(key,
+value)`) its own, and each skips the others' keys, so one set serves every
+client:
 
 ```rust,compile
 use krafka::{Kafka, Properties};

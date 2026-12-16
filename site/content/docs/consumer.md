@@ -1,19 +1,20 @@
 +++
 title = "Consumer"
-description = "Consumer groups, cooperative and eager rebalancing, offset management and KIP-848."
+description = "Kafka consumer groups in Rust: KIP-848 and classic protocols, cooperative rebalancing, offset commits, seeking, lag, static membership and compacted topics."
 weight = 40
 
 [extra]
 slug_id = "consumer"
+seo_title = "Kafka Consumer Groups in Rust: KIP-848 and Offsets"
 +++
 
-## Overview
-
-The consumer joins a group (classic or KIP-848 protocol), commits offsets
-automatically or on demand, seeks, pauses, tracks lag, fetches from the
-closest replica, and builds key→value tables from compacted topics with
-[`CompactedTable`](#compactedtable) and
-[`CompactedTopicConsumer`](#compactedtopicconsumer).
+To consume a Kafka topic with a consumer group in Rust, build a consumer with
+`kafka.consumer("group-id").build()`, call `subscribe(["topic"])`, and read
+with `recv()`, `poll(timeout)` or `stream()`. krafka picks the KIP-848 consumer
+protocol on Kafka 4.0+ and the classic protocol elsewhere
+(`GroupProtocol::Auto`), commits offsets automatically or on demand, and also
+seeks, pauses, tracks lag, fetches from the closest replica and builds tables
+from compacted topics.
 
 ## Basic Usage
 
@@ -88,31 +89,24 @@ if let Some(record) = next {
 `stream()` and `into_stream()` work on a typed consumer as on a
 [consumer](#async-stream-api).
 
-For headers or async lookups implement `serdes::TypedDeserializer`.
-The [schema registry example](@/docs/cookbook.md#use-a-schema-registry)
-shows both. Builder byte transforms run first. Typed decoding runs in order,
-key then value, skipping absent fields. A keyed tombstone keeps its key
-and has `value == None`. Interceptors see the transformed bytes of delivered
-records. Use `consumer()` for control operations or `into_inner()` to resume
-byte delivery.
+For headers or async lookups (a schema registry) implement
+`serdes::TypedDeserializer`; the
+[schema registry recipe](@/docs/cookbook.md#use-a-schema-registry) shows
+both. `consumer()` reaches the underlying consumer for commits and seeks;
+`into_inner()` returns to byte delivery.
 
-`poll` returns the successfully decoded prefix of a batch. If the first
-record fails, you get a [record error](@/docs/errors.md#handling-poll-errors).
-The next call retries from the original bytes. Dropping `recv` or `poll`
-during a lookup leaves positions unchanged. Decoders can run again, so
-keep side effects safe to repeat. A concurrent seek or revocation invalidates
-the pending batch.
-
-The poll timeout controls fetching. Bound lookups separately and keep the
-whole batch within `max_poll_interval`. Lower `max_poll_records` for slow
-decoders. Use `tokio::time::timeout` for an end-to-end deadline or
-`consumer().wakeup()` to interrupt a pending lookup.
-
-A heartbeat can report fencing or reassignment while a typed decoder waits
-for a registry. krafka cancels that lookup and returns an empty poll.
-Poll again to process group changes. `recv()` continues automatically.
-No record in the interrupted batch advances its position. A still-owned
-partition can replay, so keep external decoder side effects idempotent.
+- Builder byte transforms run first, then the key decoder, then the value
+  decoder; absent fields are skipped. A keyed tombstone has `value == None`.
+  Interceptors see the transformed bytes.
+- `poll` returns the decoded prefix of a batch. If the first record fails, it
+  returns a [record error](@/docs/errors.md#handling-poll-errors) and the next
+  call retries from the original bytes.
+- Decoders can run more than once (after a dropped `poll`, a seek, a
+  revocation or a fencing heartbeat), so keep their side effects idempotent.
+  An interrupted batch advances no position.
+- The poll timeout bounds fetching, not lookups. Keep a batch within
+  `max_poll_interval` (lower `max_poll_records` for slow decoders), and use
+  `tokio::time::timeout` or `consumer().wakeup()` to cut a lookup short.
 
 ## Consumer Configuration
 
@@ -130,9 +124,7 @@ Where a partition with no committed offset starts:
 ```rust,compile
 use krafka::consumer::{Consumer, AutoOffsetReset};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .auto_offset_reset(AutoOffsetReset::ByDuration(std::time::Duration::from_secs(24 * 3600)))
     .build()
@@ -203,9 +195,7 @@ Pin a protocol to remove the choice:
 ```rust,compile
 use krafka::consumer::{Consumer, GroupProtocol};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .group_protocol(GroupProtocol::Classic)
     .build()
@@ -219,7 +209,7 @@ and krafka logs the same warning once per process when `Classic` is chosen
 explicitly. `Consumer` needs Kafka 4.0+ and fails the first `poll()` on a
 cluster without it.
 
-**A member keeps its protocol for life.** If the coordinator later moves to a
+**A member keeps its protocol.** If the coordinator later moves to a
 broker that no longer serves the consumer protocol, as in a broker downgrade,
 the member reports its partitions to `on_partitions_lost` and `poll()` fails
 with `UnknownApiVersion` naming `GroupProtocol::Auto`. Build a new consumer to
@@ -247,22 +237,10 @@ While a classic join round is in flight, a commit fails with
 use krafka::consumer::Consumer;
 use std::time::Duration;
 
-// Auto-commit (default)
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
-    .enable_auto_commit(true)
+    .enable_auto_commit(true) // default; `false` for manual commits
     .auto_commit_interval(Duration::from_secs(5))
-    .build()
-    .await?;
-
-// Manual commit
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
-    .consumer("my-group")
-    .enable_auto_commit(false)
     .build()
     .await?;
 ```
@@ -292,9 +270,7 @@ Guarantees:
 use krafka::consumer::Consumer;
 use std::time::Duration;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .fetch_min_bytes(1)                  // default 1
     .fetch_max_bytes(52428800)           // default 50 MiB per fetch
@@ -343,9 +319,7 @@ let read_ahead = consumer.fetch_position("orders", 0).await; // >= delivered
 ```rust,compile
 use krafka::consumer::{Consumer, IsolationLevel};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .isolation_level(IsolationLevel::ReadCommitted)
     .build()
@@ -384,9 +358,7 @@ once no `Range`-only member remains.
 use krafka::consumer::PartitionAssignmentStrategy;
 
 // Explicit preference order. The first strategy supported by every member wins.
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .partition_assignment_strategies([
         PartitionAssignmentStrategy::CooperativeSticky,
@@ -425,6 +397,11 @@ ones, `on_partitions_assigned`.
 
 The join runs on its own task, so dropping a `poll()` or `recv()` that waits
 for it does not lose its outcome.
+
+When the group coordinator moves to another broker (a rolling restart, a
+failover), the member keeps its member ID and generation (classic) or epoch
+(KIP-848) and its partitions, and continues with the new coordinator: no
+rebalance, and a commit retried there is accepted.
 
 ### Poll interval (`max_poll_interval`)
 
@@ -596,9 +573,7 @@ partitions that stay assigned; `unsubscribe()` and `close()` clear it.
 ```rust,compile
 use krafka::consumer::Consumer;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer_without_group()
     .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
     .build()
@@ -734,12 +709,9 @@ async fn consume_with_error_handling(consumer: &Consumer) -> krafka::Result<()> 
 ### Streaming with `recv()`
 
 `recv()` returns the records `poll()` would, one at a time, in the same order.
-When records are already fetched and no group work is due (a rebalance, a lost
-or expired membership, a pattern or subscription refresh, an auto-commit),
-`recv()` hands out the next one at once, without a fetch, group maintenance or
-a `poll` span, and counts it as a poll for `max_poll_interval`. Otherwise it
-runs the same path as `poll()`. Either way the position moves past the record
-it returns and nothing else. It returns:
+A buffered record is handed out at once, without a fetch, unless group work is
+due (a rebalance, an auto-commit, a subscription refresh); it counts as a poll
+for `max_poll_interval`. It returns:
 
 - `Ok(Some(record))` — a record;
 - `Ok(None)` — the consumer was closed;
@@ -973,9 +945,7 @@ member (`group_instance_id`) that will come back under the same name can
 ```rust,compile
 use krafka::{CloseOptions, GroupMembershipOperation};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .build()
     .await?;
@@ -1010,9 +980,7 @@ sessions are closed on the broker on rebalance, `unsubscribe()` and `close()`.
 Set `client_rack` to the consumer's rack or availability zone:
 
 ```rust,compile
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .client_rack("us-east-1a")
     .build()
@@ -1036,9 +1004,7 @@ rebalance.
 use krafka::consumer::{Consumer, PartitionAssignmentStrategy};
 use std::time::Duration;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .group_instance_id("pod-abc-123") // unique per instance
     .partition_assignment_strategy(PartitionAssignmentStrategy::CooperativeSticky)
@@ -1073,9 +1039,8 @@ Behaviour to know:
 - **Fencing revokes everything.** `FENCED_MEMBER_EPOCH`, `UNKNOWN_MEMBER_ID`
   or `STALE_MEMBER_EPOCH` drops all partitions, reports them to
   `on_partitions_lost` (do not commit there) and rejoins at epoch 0.
-- **A coordinator move keeps the membership.** When the group coordinator
-  moves to another broker, as on a rolling restart, the member keeps its ID,
-  epoch and partitions and heartbeats to the new coordinator.
+- **A coordinator move keeps the membership**, as for classic members (see
+  [When a rebalance runs](#when-a-rebalance-runs)).
 - **Revocation is acknowledged.** The coordinator does not hand a partition to
   a new owner until the old one reports it released, so a slow
   `on_partitions_revoked` delays the rebalance instead of causing overlap.
@@ -1089,9 +1054,7 @@ one; Apache Kafka brokers ship `uniform` and `range`:
 ```rust,compile
 use krafka::consumer::GroupProtocol;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .group_protocol(GroupProtocol::Consumer) // or the default, Auto
     .group_remote_assignor("range")
@@ -1140,9 +1103,7 @@ impl ConsumerInterceptor for MetricsInterceptor {
     }
 }
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .interceptor(MetricsInterceptor)
     .build()
@@ -1183,9 +1144,7 @@ so it works with any consumer setup:
 use krafka::consumer::{Consumer, CompactedTable};
 use std::time::Duration;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("my-group")
     .build()
     .await?;
@@ -1306,6 +1265,13 @@ idle consumer's lag goes stale; `stale` is set when they are older than
 `lag_staleness_threshold` (default 60 s). `fetch_watermarks()` asks the
 brokers directly.
 
+## Health and metrics
+
+`consumer.metrics()` returns an owned snapshot of the consumer's counters,
+latency histograms and its pool's connection counters; `consumer.health()`
+returns a snapshot for liveness and readiness probes. Both are read without
+I/O. See [Metrics](@/docs/metrics.md).
+
 ## Reading a group's committed offsets
 
 `committed()` asks the group coordinator where the *group* is;
@@ -1323,6 +1289,6 @@ A partition the group has never committed is absent from the map, not `0`.
 
 ## Next Steps
 
-- [Interceptors Guide](@/docs/interceptors.md) - Producer and consumer interceptor hooks
-- [Producer Guide](@/docs/producer.md) - Learn about producing messages
-- [Configuration Reference](@/docs/configuration.md) - All consumer options
+- [Share Consumer](@/docs/share-consumer.md): queue-style consumption with KIP-932
+- [Cookbook](@/docs/cookbook.md): exactly-once, backpressure and replay recipes
+- [Configuration](@/docs/configuration.md): every consumer option and its default

@@ -1,14 +1,19 @@
 +++
 title = "Configuration"
-description = "Configure Kafka producers and consumers in Rust. Find krafka defaults for acknowledgments, compression, timeouts, retries and transport settings."
+description = "Every krafka setting and its default: connection, transport, producer, consumer, share consumer and admin, plus Kafka property names and KAFKA_* variables."
 weight = 20
 
 [extra]
 slug_id = "configuration"
+seo_title = "Kafka Client Configuration and Defaults in Rust"
 +++
 
-Set shared connection options on `Kafka::builder(bootstrap_servers)`. Configure each producer,
-consumer, share consumer or admin client separately on the same handle.
+krafka is configured with typed builders. Connection settings go on
+`Kafka::builder(bootstrap_servers)`; each producer, consumer, share consumer or
+admin client built from that handle has its own settings. The same settings are
+also accepted by their Java property names (`linger.ms`, `auto.offset.reset`)
+from a `client.properties` file or `KAFKA_*` environment variables; see
+[Kafka Properties](#kafka-properties).
 
 ```rust,compile
 use krafka::Kafka;
@@ -68,16 +73,9 @@ table.
 
 The transport settings below are connection settings too.
 
-### Choosing a client ID
-
-Use a stable service name such as `orders.eu-1` that meets your broker's
-naming and quota policy. The handle forwards the supplied ID unchanged to
-every client it builds. Use a separate handle when two workloads require
-different client IDs. Keep credentials and personal information out of
-this field because brokers can expose it in group descriptions and logs.
-
-The consumer group ID controls membership and offset storage. Changing
-`client_id` does not move offsets to another group or change the IAM role.
+Use a stable service name as `client_id` (brokers apply quotas to it and show
+it in group descriptions and logs, so keep secrets out of it). It does not
+affect group membership or offsets; those follow the group ID.
 
 ### Transport
 
@@ -140,20 +138,12 @@ descriptor cap and the reload interval.
 | `two_phase_commit` | bool | `false` | `build_transactional` only: KIP-939 external two-phase commit |
 | `metrics_push` | bool | `true` | Push metrics to brokers that subscribe to them (KIP-714, `enable.metrics.push`); see [Metrics](@/docs/metrics.md) |
 
-### Acks Values
-
 `Acks::All` (default) waits for all in-sync replicas and is required for
-idempotence. `Acks::Leader` waits for the leader alone. `Acks::None` skips
-broker acknowledgment.
+idempotence; `Acks::Leader` waits for the leader; `Acks::None` waits for nothing.
 
-### Compression Values
-
-**Reading Zstd needs no feature.** Every build decodes Zstd with `zrip`
-and supports gzip, Snappy and LZ4 in both directions.
-
-To send Zstd records, run `cargo add krafka --features zstd` and set
-`.compression(Compression::Zstd)`. This builds libzstd with a C compiler.
-Use `Compression::is_available()` to check encoding support before `build()`.
+Every build reads gzip, Snappy, LZ4 and Zstd and writes gzip, Snappy and LZ4.
+Writing Zstd needs the `zstd` feature (a C compiler builds libzstd);
+`Compression::is_available()` tells you at runtime.
 
 ### Producer Builder Example
 
@@ -313,10 +303,9 @@ let admin = kafka
 
 ## Validation
 
-Every setting is checked where it takes effect: connection settings by
-`Kafka::builder(..).connect()`, role settings by the role builder's `build()`
-(or `build_transactional`). The error is a `KrafkaError::Config` that names
-the setting:
+Connection settings are checked by `connect()`, role settings by `build()` or
+`build_transactional()`. The error is a `KrafkaError::Config` that names the
+setting:
 
 ```rust,compile
 // Without the `zstd` feature this fails at build time, not on the first send.
@@ -326,14 +315,6 @@ let result = kafka
     .build()
     .await;
 ```
-
-Two checks keep the surface complete:
-
-- **`tests/builder_surface.rs`** — *do these methods exist, with these
-  shapes?* Each line fails to compile if the method it names disappears.
-- **`just config-reachability`** — *is any field unreachable?* It walks every
-  config struct's fields and requires each to have a same-named setter on its
-  builder, or an entry in an exception list carrying a reason.
 
 ## SOCKS5 Proxy
 
@@ -371,8 +352,7 @@ Proxy credentials are zeroized from memory on drop and redacted in `Debug` outpu
 
 ### Proxy With TLS/SASL
 
-Proxy and authentication combine — the SOCKS5 tunnel is established first,
-then TLS and/or SASL negotiation proceeds over the tunneled connection:
+The SOCKS5 tunnel comes first; TLS and SASL run inside it:
 
 ```rust,compile
 use krafka::auth::{AuthConfig, TlsConfig};

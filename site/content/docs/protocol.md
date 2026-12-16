@@ -1,92 +1,74 @@
 +++
 title = "Protocol Support"
-description = "Supported Kafka APIs and versions, negotiation, and how parity with Apache Kafka is enforced in CI."
+description = "Every Kafka API and version krafka speaks, the KIPs it implements, broker compatibility with Apache Kafka 3.9+ and Redpanda, and wire-level limits."
 weight = 130
 
 [extra]
 slug_id = "protocol"
+seo_title = "Kafka Protocol, API Versions and KIP Support in Rust"
 +++
 
-## Overview
+krafka implements the Kafka wire protocol natively in Rust, with no
+librdkafka. It negotiates each request's version with the broker, supports
+Apache Kafka 3.9 through 4.4 and Redpanda, and implements the client side of
+KIP-848 consumer groups, KIP-932 share groups, KIP-890 transactions, KIP-714
+client telemetry and KIP-899/KIP-1102 rebootstrap. The tables below list every
+API version and KIP; CI checks both against the crate and against Apache
+Kafka's message schemas.
 
-krafka implements the Kafka wire protocol with support for:
+## Version negotiation
 
-- Automatic API version negotiation
-- Multiple protocol versions per API
-- All standard compression codecs, decoded in pure Rust
-- Decoded records that share the fetched buffer
+Each new connection sends `ApiVersions` and stores the broker's ranges; every
+request then uses the highest version inside both the client's `[MIN, MAX]`
+and the broker's range. Negotiation is internal and not part of the public API.
 
-## Version Negotiation
+- **Bootstrapping.** krafka starts at `ApiVersions` v5. A broker that answers
+  `UNSUPPORTED_VERSION` replies in the v0 layout with its own range; krafka
+  retries at that ceiling, then at v0.
+- **Misrouted connections (KIP-1242).** On a connection to a broker learned
+  from metadata, krafka sends the known cluster and node IDs; a broker whose
+  IDs differ rejects the handshake. Seed connections send neither. These
+  checks do not replace TLS.
+- **Client identity (KIP-511).** v3+ carries `ClientSoftwareName` and
+  `ClientSoftwareVersion`, which brokers expose as `client.software.name` and
+  `client.software.version`.
+- **Features (KIP-584).** v3+ carries `SupportedFeatures` and
+  `FinalizedFeatures`. The transactional producer picks its transaction
+  protocol from the finalized `transaction.version`; applications read them
+  with [`AdminClient::describe_features`](@/docs/admin.md#features-kip-584).
 
-On connection, krafka fetches the broker's supported API versions and picks,
-per request, the highest version both sides support.
+### Leader epochs (KIP-320)
 
-### How It Works
+The leader epoch travels with the position everywhere, so log truncation is
+detected:
 
-1. Client connects to broker
-2. Client sends `ApiVersions` request
-3. Broker responds with supported API version ranges
-4. Client stores version ranges for future requests
-5. Each request negotiates the best version within the client's `[MIN, MAX]` range
-
-### Bootstrapping `ApiVersions` itself
-
-krafka starts with `ApiVersions` v5. On a new connection to an endpoint
-learned from metadata, it supplies the known cluster and node IDs. The first
-seed connection has no such information. These routing checks do not replace TLS.
-An identity rejection ends the handshake. A broker that answers `UNSUPPORTED_VERSION`
-encodes the rejection in the v0 layout with its own range, and krafka retries
-at that ceiling, with a final v0 fallback if needed.
-
-v3 and later carry:
-
-- **KIP-511** — `ClientSoftwareName` / `ClientSoftwareVersion`, which is how a
-  broker's `client.software.name` / `client.software.version` metrics identify
-  krafka. These fields do not exist below v3.
-- **KIP-584** — `SupportedFeatures` and `FinalizedFeatures`, carried in v3+
-  tagged fields. krafka caches them per connection and reads them itself — the
-  transactional producer picks its transaction protocol from the finalized
-  `transaction.version`. Applications read them with
-  [`AdminClient::describe_features`](@/docs/admin.md#features-kip-584).
-
-Negotiation is internal: the connection layer is not part of the public API.
-
-### Leader epochs end to end (KIP-320)
-
-KIP-320 only detects log truncation if the leader epoch travels with the
-position everywhere it goes. krafka sends it on all three legs:
-
-| Leg | Field | What it buys |
+| Request | Field | Effect |
 |---|---|---|
-| `Fetch` | `current_leader_epoch`, `last_fetched_epoch` | The broker reports `diverging_epoch` when the client's log diverges from its own. |
-| `ListOffsets` | `current_leader_epoch` | A reset resolved against a stale leader is rejected with `FENCED_LEADER_EPOCH` instead of returning an offset from a log the client cannot vouch for. |
-| `OffsetCommit` → `OffsetFetch` | `committed_leader_epoch` | The check survives a restart or a rebalance: the next owner of the partition resumes with the epoch the position was read at. |
+| `Fetch` | `current_leader_epoch`, `last_fetched_epoch` | The broker reports `diverging_epoch` when the client's log diverges |
+| `ListOffsets` | `current_leader_epoch` | A reset against a stale leader fails with `FENCED_LEADER_EPOCH`; metadata is refreshed before the retry |
+| `OffsetCommit` → `OffsetFetch` | `committed_leader_epoch` | The check survives a restart or rebalance |
 
-A fenced `ListOffsets` refreshes metadata before the retry.
+The epoch is `-1` where the client has none: a position from `seek()`, an
+offset reset, or `AdminClient::alter_consumer_group_offsets`.
 
-The epoch is `-1` where the client has none: a position from a `seek()` or an
-offset reset, or an offset set through
-`AdminClient::alter_consumer_group_offsets`.
+### Minimum broker version
 
-### Minimum Broker Version
-
-The supported Apache Kafka floor is **3.9**. Each request negotiates its own
-version. Optional APIs can require newer brokers. For example, share groups
-require Kafka 4.2 or later. A protocol version range alone cannot establish
-that an operation works on a particular deployment.
+The supported floor is Apache Kafka **3.9**. Optional APIs need newer brokers:
+share groups need Kafka 4.2+, and the KIP-848 consumer protocol Kafka 4.0+. A
+version range alone does not prove an operation works on a given deployment;
+see [A cluster without a feature](#a-cluster-without-a-feature).
 
 ### Tested broker operations
 
-Each row records one local Docker listener. The test joins a classic group,
-sends with idempotence enabled, aborts one transaction and commits another.
-A read-committed consumer checks the resulting sequence and commits its
-position. The admin client reads back that offset and the exact client ID
-reported by the group coordinator. The share check requires delivery and a
-successful acknowledgement. **Unsupported** means an explicit version
-rejection during share join. **Untested** means there is no matching result.
-
-SASL rows use PLAIN. The plaintext listeners run in disposable test containers.
-The tested images below do not establish compatibility with hosted services.
+Each row is one Docker listener running the [shared broker
+test](https://github.com/hupe1980/krafka/blob/main/tests/support/broker_contract.rs):
+join a classic group, send idempotently, abort one transaction and commit
+another, read committed, commit the position, and read back that offset and
+the exact client ID from the group coordinator. The share column needs a
+delivery and a successful acknowledgement; **unsupported** means an explicit
+version rejection at share join, **untested** means no recorded result. SASL
+rows use PLAIN. These images do not establish compatibility with hosted
+services.
 
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
@@ -104,23 +86,16 @@ The tested images below do not establish compatibility with hosted services.
 | `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
 <!-- broker-evidence:end -->
 
-The [shared test](https://github.com/hupe1980/krafka/blob/main/tests/support/broker_contract.rs)
-runs in the `integration`, `integration-sasl` and `integration-redpanda` jobs.
-The plaintext suites run `broker_contract_plaintext`. The SASL suite runs
-`broker_contract_sasl` on both listeners. Run `just broker-record` to refresh
-local evidence with Docker. Use `just gen-claims` to regenerate offline and
-`just claims-check` to check the published results. Changing an image pin,
-listener or test source invalidates the affected evidence.
+`just broker-record` refreshes the evidence with Docker; `just claims-check`
+checks it. Changing an image pin, listener or the test invalidates the
+affected rows.
 
-### Client Supported Versions
+## Supported API versions
 
-Every API has a minimum and a maximum supported version.
-The client only encodes/decodes versions within `[MIN, MAX]`; versions outside
-this range are rejected with a protocol error.
-
-OffsetFetch and OffsetCommit v10 require nonzero topic IDs for explicit topics;
-invalid IDs fail encoding before bytes are written. Null OffsetFetch topics
-request all offsets. Admin group-offset calls use name-based versions through v9.
+The client encodes and decodes only versions within `[MIN, MAX]`; anything
+else is a `KrafkaError::Protocol` error. OffsetFetch and OffsetCommit v10
+require nonzero topic IDs for explicit topics; admin group-offset calls use
+the name-based versions up to v9.
 
 | API | Min | Max | Key Features |
 |-----|-----|-----|--------------|
@@ -193,70 +168,45 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | DeleteShareGroupOffsets | 0 | 0 | KIP-932 share-group offset deletion (group must be empty) |
 | UnregisterController | 0 | 0 | Explicit controller removal |
 
-> ¹ Requires the `unstable-protocol` feature flag — the version Kafka marks
-> `latestVersionUnstable`. Where a max is shown in parentheses, that is the
-> feature-gated ceiling.
+> ¹ With the `unstable-protocol` feature: the version Kafka marks
+> `latestVersionUnstable`, which a broker advertises only with
+> `unstable.api.versions.enable=true`. Outside semver.
 >
-> The share-group APIs are **not** behind `unstable-protocol` — Kafka marks none
-> of them unstable, and krafka negotiates them on every build.
->
-> `StreamsGroupDescribe` (key 89) is likewise ungated; see
-> [Admin Client → Streams groups](@/docs/admin.md#streams-groups-kip-1071).
-> `StreamsGroupHeartbeat` (key 88) is not implemented: its request carries the
-> application topology, which only a Streams runtime can supply.
+> The share-group APIs and `StreamsGroupDescribe` are stable in Kafka and
+> negotiated on every build. `StreamsGroupHeartbeat` is not implemented: its
+> request carries an application topology that only a Streams runtime can
+> supply; see [Admin Client → Streams groups](@/docs/admin.md#streams-groups-kip-1071).
 
 ### How the table is checked
 
-Two checks, both in CI.
-
-**Against the crate**, `just site-check` compares every row above with the
-`api_versions!` table in `src/protocol/mod.rs`, which defines the `MIN` and
-`MAX` constants the client negotiates with: an implemented API missing from
-this page, a different minimum, a ceiling the page does not mention, or a row
-for an API the crate does not implement fails it.
-
-**Against Kafka**, `just protocol-parity` (`xtask/protocol_parity.py`) diffs the
-`api_versions!` table against Apache Kafka's own message schemas and fails on
-any of six conditions:
+`just site-check` compares every row with the `api_versions!` table in
+`src/protocol/mod.rs`. `just protocol-parity` diffs that table against Apache
+Kafka's message schemas (a vendored snapshot, no network) and fails when:
 
 | Check | Catches |
 |-------|---------|
-| 1. Name and key agree | An API missing from Kafka's schemas under that name, or a different API key |
-| 2. MIN is still valid | A minimum below Kafka's floor: a version Kafka removed in a major release, which every broker rejects |
-| 3. MAX does not overstate | An ungated row reaching a version Kafka marks `latestVersionUnstable` |
-| 4. MAX does not understate | A stable Kafka version the client does not negotiate, unless the API is in `DELIBERATE_GAPS` |
-| 5. The `unstable-protocol` gate is needed | A row gated on `unstable-protocol` whose ceiling Kafka already ships as stable |
-| 6. Flexible boundary matches | An off-by-one in `ApiKey::flexible_version()`, which decides the header version and every compact field |
+| Name and key agree | An API missing from Kafka's schemas under that name, or a different key |
+| MIN is still valid | A minimum below Kafka's floor, which every broker rejects |
+| MAX does not overstate | An ungated row reaching a `latestVersionUnstable` version |
+| MAX does not understate | A stable Kafka version not negotiated, unless the API is in `DELIBERATE_GAPS` |
+| The unstable gate is needed | A row gated on `unstable-protocol` whose ceiling Kafka ships as stable |
+| Flexible boundary matches | An off-by-one in the flexible-version threshold, which decides header and compact encoding |
 
-It also fails when Kafka has an API with neither a row in `api_versions!` nor
-an entry in `DELIBERATE_GAPS`, and when Kafka has removed an API the client
-still negotiates.
-
-The check reads a vendored snapshot (`xtask/kafka_protocol_snapshot.json`) and
-needs no network. To track a newer Kafka release:
+It also fails on a Kafka API with neither a row nor a `DELIBERATE_GAPS` entry
+(each gap carries a written reason), and on an API Kafka removed. To track a
+newer Kafka release:
 
 ```sh
 just refresh-protocol-snapshot 4.4.0   # rewrite the snapshot; review the diff
-just protocol-parity                 # see what krafka must do about it
+just protocol-parity                   # see what krafka must change
 ```
 
-Deliberate omissions live in a `DELIBERATE_GAPS` table in the script, each with
-a written reason — broker-internal APIs, the KIP-1071 Streams protocol, the
-legacy `AlterConfigs` that `IncrementalAlterConfigs` supersedes.
-
-#### Unstable versions
-
-A released broker advertises a version marked `latestVersionUnstable` only with
-`unstable.api.versions.enable=true`. Such versions sit behind the
-`unstable-protocol` feature: in Kafka 4.4 that is `InitProducerId` v6 (KIP-939
-two-phase commit). `ApiVersions` v5 is stable.
-
-### KIP support
+## KIP support
 
 Every KIP this documentation names, generated from `xtask/kips.toml`. Each
-status cites the evidence that holds it — an `api_versions!` row, a Cargo
-feature or a public item — and `just claims-check` fails if the evidence does
-not resolve, or if this table is edited by hand. Tracked against
+status cites its evidence (an `api_versions!` row, a Cargo feature or a public
+item), and `just claims-check` fails if the evidence does not resolve or the
+table is edited by hand. Tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:kip-table -->
@@ -333,7 +283,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-1288 | SSL certificate hot reload | implemented | `Kafka::refresh_tls`, `KafkaBuilder::tls_reload_interval` |  |
 <!-- /generated -->
 
-#### Not implemented
+### Not implemented
 
 <!-- generated:kips:not-implemented -->
 - **SASL/GSSAPI (Kerberos) authentication** (GSSAPI) — No mature pure-Rust GSSAPI implementation exists, and linking system Kerberos libraries would add a C dependency for every user.
@@ -350,128 +300,53 @@ not resolve, or if this table is edited by hand. Tracked against
 - Not spoken by a client (broker-, controller- and KRaft-internal): `LeaderAndIsr`, `StopReplica`, `UpdateMetadata`, `ControlledShutdown`, `Vote`, `BeginQuorumEpoch`, `EndQuorumEpoch`, `AlterPartition`, `Envelope`, `FetchSnapshot`, `BrokerRegistration`, `BrokerHeartbeat`, `UnregisterBroker`, `AllocateProducerIds`, `ControllerRegistration`, `AssignReplicasToDirs`, `UpdateRaftVoter`, `InitializeShareGroupState`, `ReadShareGroupState`, `WriteShareGroupState`, `DeleteShareGroupState`, `ReadShareGroupStateSummary`, `StreamsGroupTopologyDescriptionUpdate`
 <!-- /generated -->
 
-## Record Batches
+## Wire format
 
-krafka uses Kafka's v2 record batch format with:
+- Every message is a 4-byte big-endian length followed by the body.
+- Request header: API key (2 bytes), version (2), correlation ID (4), client
+  ID. Response header: correlation ID.
+- Flexible API versions (e.g. Fetch v12+, Produce v9+) use request header v2
+  (compact client ID and tagged fields) and response header v1; older
+  versions use request v1 and response v0. The `ApiVersions` response always
+  uses header v0.
+- Record batches are format v2 (magic 2) with CRC32C validated on decode and
+  varint record fields.
 
-- Magic byte 2
-- CRC32C checksums, validated on decode
-- Varint-encoded record fields
-- Optional compression (gzip, snappy, lz4, zstd)
+### Compression
 
-### Header Versioning
+| Codec | Encode | Decode | Notes |
+|-------|--------|--------|-------|
+| Gzip | always | always | `flate2`; best ratio, slowest |
+| Snappy | always | always | `snap`, in snappy-java's stream format as the Java client writes it; raw snappy also decodes |
+| LZ4 | always | always | `lz4_flex`; fastest |
+| Zstd | `zstd` feature | always | Decoding is pure Rust (`zrip`); encoding compiles C zstd through `zstd-sys` |
 
-Every Kafka request/response is prefixed with a header whose format depends on
-whether the API version uses flexible encoding:
+### Protocol safety
 
-| Header state | Request header | Response header |
-|-------------|----------------|-----------------|
-| Non-flexible | v1 — standard `KafkaString` for client_id | v0 — correlation_id only |
-| Flexible | v2 — compact string for client_id + tagged fields | v1 — correlation_id + tagged fields |
+- A decoded array length is checked against 100,000 elements before use, and
+  a vector is pre-sized to at most the bytes left, so a hostile length cannot
+  reserve memory the response does not contain. A record count must fit the
+  available bytes at seven bytes per record.
+- Decompression is capped per batch by `max_decompressed_size` (default
+  128 MiB) on the consumer and share consumer; a batch that expands beyond it
+  fails with a compression error. Concatenated Zstd frames share the cap, and
+  each frame must match its declared size and checksum when present.
+- `Record::validate()` checks wire limits before sending; encoders reject
+  oversized strings, byte sequences and arrays.
+- Decoders are fuzzed; see the [fuzz targets](https://github.com/hupe1980/krafka/tree/main/fuzz).
 
-The transition version varies per API (e.g., Fetch becomes flexible at v12,
-Produce at v9). `ApiKey::flexible_version()` returns the threshold for each API,
-and the header is selected automatically by `RequestHeader::encode()` /
-`ResponseHeader::decode()`.
+Buffer and allocation behaviour is in
+[Performance](@/docs/performance.md#buffers-and-allocations).
 
-**Note:** `ApiVersions` response always uses header v0 regardless of the API
-version (needed for protocol bootstrapping).
+## Broker compatibility
 
-### Unified Version Dispatch
+Any broker whose advertised versions overlap krafka's floors works: Apache
+Kafka 3.9+ and Kafka-compatible systems.
 
-Every request and response type encodes and decodes each supported version
-through one entry point that dispatches on the negotiated version number.
-Unsupported version numbers (including negative values) return a descriptive
-`KrafkaError::Protocol` error.
+### Apache Kafka 3.9 to 4.4
 
-The protocol layer is internal: it is not part of krafka's public API and is
-not covered by semver.
-
-### Compression Support
-
-| Codec | Feature | Notes |
-|-------|---------|-------|
-| None | Default | No compression |
-| Gzip | Always on | Good compression, slower |
-| Snappy | Always on | Fast, moderate compression. Encoded and decoded in snappy-java's stream format, as the Java client writes it; raw snappy also decodes |
-| LZ4 | Always on | Very fast, good compression |
-| Zstd | Decode always on; encode with `zstd` | High ratio, fast decode. Decoding is pure Rust (`zrip`); encoding compiles the C zstd library through `zstd-sys` |
-
-> **Note:** Decompression output is capped at 128 MiB by default to protect against compression bombs. This limit is configurable with the consumer builder's `max_decompressed_size`. Compressed payloads that expand beyond the limit will return a `KrafkaError::compression` error.
-
-## Protocol Safety
-
-Krafka checks lengths before allocating decoded arrays and record vectors.
-
-- Arrays are limited to 100,000 elements. A record count must fit the
-  available bytes at a minimum of seven bytes per record.
-- `max_decompressed_size` defaults to 128 MiB per batch. Concatenated Zstd
-  frames share the limit. Each frame must match its declared size and
-  checksum when present. A Zstd frame without a checksum has no independent
-  integrity check. Kafka also checks the batch CRC.
-- `Record::validate()` checks wire limits before sending. Protocol encoders
-  return errors for oversized strings, byte sequences and arrays.
-
-See the [fuzz targets and corpus](https://github.com/hupe1980/krafka/tree/main/fuzz)
-for decoder coverage.
-
-## Wire Protocol
-
-### Request/Response Framing
-
-```text
-+----------------+----------------+
-|  Size (4B)     |  Data (N bytes)|
-+----------------+----------------+
-```
-
-All messages are length-prefixed with a 4-byte big-endian size field.
-
-### Request Header
-
-```text
-+----------+----------+---------------+-------------+
-| API Key  | Version  | Correlation ID| Client ID   |
-| (2 bytes)| (2 bytes)| (4 bytes)     | (variable)  |
-+----------+----------+---------------+-------------+
-```
-
-### Response Header
-
-```text
-+---------------+
-| Correlation ID|
-| (4 bytes)     |
-+---------------+
-```
-
-## Buffers
-
-- The reader reserves each response frame once, at the size its length prefix
-  declares, and reads socket data straight into it: a 16 MiB frame is one
-  allocation of 1.01× its size.
-- A record batch's header is parsed first; the consumer skips aborted
-  transactional batches from the header, without decompressing them.
-- Decoded record keys, values and header values are slices of the response
-  buffer (uncompressed) or of the decompressed buffer. Decoding 1000
-  uncompressed 100-byte records makes one allocation (the record list),
-  0.89× the wire size.
-- A record kept alive keeps the buffer it came from alive. Copy the bytes you
-  retain long-term if the rest of the response should be freed.
-
-## Broker Compatibility
-
-krafka negotiates every API version rather than pinning them, so it works
-against any broker that speaks the Kafka wire protocol at the negotiated
-range — Apache Kafka 3.9+, and Kafka-compatible systems whose advertised
-versions overlap krafka's floors.
-
-### Apache Kafka 3.9 → 4.4
-
-Apache Kafka is the reference target: the version table above is diffed
-against Kafka's own message schemas in CI (`just protocol-parity`), and the
-Docker integration suite can be run against every supported minor in one
-command:
+Apache Kafka is the reference: the table above is diffed against Kafka's
+schemas, and the Docker suite runs against every supported minor:
 
 ```sh
 just integration-matrix                  # Kafka 3.9.0 → 4.4.0
@@ -482,25 +357,20 @@ KAFKA_VERSION=4.3.0 just integration     # a single version
 
 ### Redpanda
 
-Redpanda needs no configuration and no feature flag:
+Redpanda needs no configuration:
 
-- **Version negotiation** lands inside Redpanda's advertised ranges for every
-  API krafka's clients need.
-- **Transactions fall back to TV1 automatically.** Redpanda does not
-  implement server-side KIP-890 transaction version 2; krafka's
-  `TransactionalProducer` probes the cluster's finalized
-  `transaction.version` feature in `build_transactional` and uses the
-  classic explicit-`AddPartitionsToTxn` protocol when the feature is absent,
-  as the Java 4.x client does.
-- **APIs Redpanda does not implement** (KIP-932 share groups, log-dir
-  administration, `DescribeQuorum`) fail with `UnknownApiVersion`; see
-  [A cluster without a feature](#a-cluster-without-a-feature).
+- Negotiated versions fall inside Redpanda's ranges for every API the clients
+  need.
+- Redpanda lacks KIP-890 transaction version 2. `build_transactional` reads
+  the finalized `transaction.version` feature and uses the classic
+  `AddPartitionsToTxn` protocol when it is absent, as the Java 4.x client does.
+- APIs Redpanda does not implement (share groups, log-dir administration,
+  `DescribeQuorum`) fail with `UnknownApiVersion`.
 
-The Redpanda suite covers a produce/consume round trip, the admin topic
-lifecycle, the TV1 transaction fallback with `read_committed` visibility, and
-closing a consumer without wedging a shared connection. CI gates every merge on
-the Redpanda release pinned in `tests/redpanda/Dockerfile`; the same suite runs
-locally against `latest`:
+CI gates every merge on the Redpanda release pinned in
+`tests/redpanda/Dockerfile`: produce/consume, the admin topic lifecycle, the
+transaction fallback with `read_committed`, and closing a consumer on a shared
+connection.
 
 ```sh
 just integration-redpanda                           # the pinned release
@@ -509,21 +379,15 @@ REDPANDA_VERSION=latest just integration-redpanda   # the current release
 
 ### A cluster without a feature
 
-A broker that lacks an API, or refuses a feature, fails the call with an error
-whose message names the missing feature and, where one exists, the setting that
-avoids it. The error keeps its kind (`UnknownApiVersion` when the API cannot be
-negotiated) and the broker's error code.
+A missing API or refused feature fails the call with an error naming the
+feature and, where one exists, the setting that avoids it. The error keeps its
+kind (`UnknownApiVersion` when the API cannot be negotiated) and the broker's
+error code.
 
 | The cluster lacks | Fails in | Error | Avoid it with |
 |---|---|---|---|
-| KIP-848 consumer groups (`ConsumerGroupHeartbeat`) | `poll` / `recv` | `Protocol(UnknownApiVersion)` | `.group_protocol(GroupProtocol::Classic)` |
+| KIP-848 consumer groups (`ConsumerGroupHeartbeat`), with `GroupProtocol::Consumer` set | `poll` / `recv` | `Protocol(UnknownApiVersion)` | the default `GroupProtocol::Auto`, which uses the classic protocol there |
 | Share groups (`ShareGroupHeartbeat`, `ShareFetch`, `ShareAcknowledge`) | share consumer `subscribe` / `poll` | `Protocol(UnknownApiVersion)` | none: share groups need Apache Kafka 4.2+ |
 | Idempotent producers (`InitProducerId` missing or refused) | `ProducerBuilder::build`, then every pending `send` | `Protocol(UnknownApiVersion)`, or `Broker` with the broker's code | `.idempotent(false)` |
 | The batch's compression codec (`UNSUPPORTED_COMPRESSION_TYPE`) | `send` | `Broker(UnsupportedCompressionType)`, naming the codec | `.compression(..)` / `.topic_compression(..)` |
 | Transactions (`InitProducerId`, `EndTxn`, `AddPartitionsToTxn`, `AddOffsetsToTxn`) | `build_transactional`, or the first transactional send | `Protocol(UnknownApiVersion)` | none: use a non-transactional producer |
-
-## Next Steps
-
-- [Producer Guide](@/docs/producer.md) - Sending messages
-- [Consumer Guide](@/docs/consumer.md) - Receiving messages
-- [Configuration Reference](@/docs/configuration.md) - All settings

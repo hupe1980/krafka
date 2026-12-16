@@ -1,11 +1,17 @@
 +++
 title = "Project and Support"
-description = "Who maintains krafka, which versions are supported, how to report a vulnerability, and the checks every change passes."
+description = "Who maintains krafka, which krafka, Rust and Kafka versions are supported, how to report a vulnerability, and how changes are checked."
 weight = 150
 
 [extra]
 slug_id = "governance"
+seo_title = "krafka Support Policy, MSRV and Security"
 +++
+
+krafka is a single-maintainer, MIT/Apache-2.0 project. Only the latest minor
+release gets fixes, the minimum supported Rust version is 1.95, supported
+brokers are Apache Kafka 3.9 and later, and vulnerabilities are reported
+privately through GitHub.
 
 ## Maintainer
 

@@ -1,15 +1,20 @@
 +++
 title = "Python"
-description = "Use krafka from Python asyncio: producer, transactions, consumer groups, admin and a fake broker for tests, from one typed wheel."
+description = "An asyncio Kafka client for Python without librdkafka: producer, transactions, consumer groups, admin and a fake broker, in one typed Rust-built wheel."
 weight = 65
 
 [extra]
 slug_id = "python"
+seo_title = "Python asyncio Kafka Client without librdkafka"
 +++
 
-The Python package `krafka` puts the Rust client behind an asyncio API. Every call is a
-coroutine; the client runs on one Tokio runtime shared by the process and holds the GIL only
-to convert arguments and results, so the event loop never waits on Kafka.
+`pip install krafka` gives Python an asyncio Apache Kafka client built on the
+Rust crate, with no librdkafka and nothing else to install. `Producer`,
+`TransactionalProducer`, `Consumer` and `AdminClient` take the usual Kafka
+property names (`bootstrap.servers`, `group.id`, ...), every call is a
+coroutine, and `krafka.testing.FakeBroker` runs a broker inside the test
+process. The client runs on one Tokio runtime per process and holds the GIL
+only to convert arguments and results, so the event loop never waits on Kafka.
 
 ```sh
 pip install krafka
@@ -46,6 +51,8 @@ others. The keys are listed in [Configuration](@/docs/configuration.md#kafka-pro
 
 Clients start with `async with` or `await client.start()` and stop with `close()`, which
 flushes or commits what they owe within a timeout (30 seconds by default).
+`prometheus_text()` on a producer or consumer renders its metrics in the Prometheus text
+format.
 
 ## Producer
 

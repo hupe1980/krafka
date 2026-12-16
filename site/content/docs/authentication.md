@@ -1,172 +1,95 @@
 +++
 title = "Authentication"
-description = "Configure Kafka authentication in Rust with TLS, SCRAM, OAuth 2.0, OIDC or Amazon MSK IAM. Share bearer tokens and renew AWS credentials."
+description = "Kafka authentication in Rust: TLS and mTLS, SASL PLAIN and SCRAM, OAUTHBEARER with OIDC, and Amazon MSK IAM, all without OpenSSL."
 weight = 70
 
 [extra]
 slug_id = "authentication"
+seo_title = "Kafka SASL, OAuth, mTLS and MSK IAM in Rust"
 +++
 
-## Overview
+krafka authenticates with `rustls` and pure-Rust SASL, so no OpenSSL or
+librdkafka is involved. Build an `AuthConfig` (`sasl_scram_sha512`,
+`sasl_oauthbearer_provider`, `aws_msk_iam_auto`, `ssl` for mTLS …), add TLS
+with `.with_tls(TlsConfig::new())`, and pass it to `Kafka::builder(..).security(..)`.
+Every producer, consumer and admin client built from that handle uses it.
+Kerberos (GSSAPI) is not supported; see the
+[protocol page](@/docs/protocol.md#not-implemented).
 
-Use `SASL_SSL` for password, bearer token or MSK IAM authentication over TLS.
-Use `SSL` with a client certificate for mutual TLS.
+## Security protocols and mechanisms
 
 | Protocol | Encryption | Authentication |
 |----------|------------|----------------|
 | `PLAINTEXT` | No | No |
-| `SSL` | Yes (TLS) | Optional (mTLS) |
-| `SASL_PLAINTEXT` | No | Yes (SASL) |
-| `SASL_SSL` | Yes (TLS) | Yes (SASL) |
-
-GSSAPI (Kerberos) is not implemented; the reason is on the
-[protocol page](@/docs/protocol.md#not-implemented).
-
-### Supported SASL Mechanisms
+| `SSL` | TLS | Optional (mTLS) |
+| `SASL_PLAINTEXT` | No | SASL |
+| `SASL_SSL` | TLS | SASL |
 
 | Mechanism | Description |
 |-----------|-------------|
-| PLAIN | Simple username/password |
-| SCRAM-SHA-256 | Challenge-response with SHA-256 |
-| SCRAM-SHA-512 | Challenge-response with SHA-512 |
-| OAUTHBEARER | OAuth 2.0 bearer tokens (RFC 7628 / KIP-255) |
-| AWS_MSK_IAM | AWS IAM authentication for MSK |
+| PLAIN | Username and password |
+| SCRAM-SHA-256, SCRAM-SHA-512 | Challenge-response (RFC 5802); the password is never sent |
+| OAUTHBEARER | OAuth 2.0 bearer tokens (RFC 7628, KIP-255) |
+| AWS_MSK_IAM | AWS IAM for Amazon MSK |
 
-## Security Protocol Selection
+`with_tls` adds TLS to any of them: `PLAINTEXT` becomes `SSL`,
+`SASL_PLAINTEXT` becomes `SASL_SSL`, and an already encrypted config takes the
+new TLS settings.
 
 ```rust,compile
-use krafka::auth::{AuthConfig, SecurityProtocol};
+use krafka::auth::{AuthConfig, SecurityProtocol, TlsConfig};
 
-// Check what's configured
-let config = AuthConfig::sasl_scram_sha256("user", "pass");
+// SASL_SSL + SCRAM-SHA-512 with a private CA.
+let tls = TlsConfig::new().with_ca_cert("/etc/kafka/ca.pem");
+let config = AuthConfig::sasl_scram_sha512("username", "password").with_tls(tls);
 println!("Protocol: {}", config.security_protocol());
 println!("Requires TLS: {}", config.requires_tls());
 println!("Requires SASL: {}", config.requires_sasl());
 ```
 
-### Adding TLS to any mechanism
-
-Every mechanism composes with TLS through one method, `with_tls`:
-
-| Before | After `with_tls(..)` |
-|---|---|
-| `PLAINTEXT` | `SSL` |
-| `SASL_PLAINTEXT` | `SASL_SSL` |
-| `SSL` / `SASL_SSL` | unchanged; the TLS settings are replaced |
+## SASL/PLAIN and SCRAM
 
 ```rust,compile
 use krafka::auth::{AuthConfig, TlsConfig};
 
-// SASL_SSL + SCRAM-SHA-512 with a private CA.
-let tls = TlsConfig::new().with_ca_cert("/etc/kafka/ca.pem");
-let config = AuthConfig::sasl_scram_sha512("username", "password").with_tls(tls);
+// Development only: credentials in cleartext.
+let plain = AuthConfig::sasl_plain("username", "password");
+
+// Production: always over TLS.
+let plain = AuthConfig::sasl_plain("username", "password").with_tls(TlsConfig::new());
+let scram256 = AuthConfig::sasl_scram_sha256("username", "password").with_tls(TlsConfig::new());
+let scram512 = AuthConfig::sasl_scram_sha512("username", "password").with_tls(TlsConfig::new());
 ```
 
-## SASL Authentication
+SCRAM sends the `n,,` GS2 header that Kafka brokers accept, accepts PBKDF2
+iteration counts from 4,096 to 1,000,000, and compares the server signature in
+constant time.
 
-### SASL/PLAIN
+## SASL/OAUTHBEARER
 
-Simple username/password authentication. **Always use with TLS in production!**
-
-```rust,compile
-use krafka::auth::AuthConfig;
-
-// Without TLS (development only!)
-let config = AuthConfig::sasl_plain("username", "password");
-
-// With TLS (recommended for production)
-use krafka::auth::TlsConfig;
-let config = AuthConfig::sasl_plain("username", "password").with_tls(TlsConfig::new());
-```
-
-### SASL/SCRAM-SHA-256
-
-Challenge-response authentication with SHA-256; the password itself is never sent.
+A static token, optionally with SASL extensions such as Confluent Cloud's
+`logicalCluster` and `identityPoolId` (see
+[Cloud Platforms](@/docs/cloud.md#confluent-cloud)):
 
 ```rust,compile
-use krafka::auth::{AuthConfig, TlsConfig};
+use krafka::auth::{AuthConfig, OAuthBearerToken, TlsConfig};
 
-// Without TLS (development only!)
-let config = AuthConfig::sasl_scram_sha256("username", "password");
-
-// With TLS (recommended for production)
-let config = AuthConfig::sasl_scram_sha256("username", "password").with_tls(TlsConfig::new());
-```
-
-### SASL/SCRAM-SHA-512
-
-Challenge-response authentication with SHA-512.
-
-```rust,compile
-use krafka::auth::{AuthConfig, TlsConfig};
-
-// Without TLS (development only!)
-let config = AuthConfig::sasl_scram_sha512("username", "password");
-
-// With TLS
-let config = AuthConfig::sasl_scram_sha512("username", "password").with_tls(TlsConfig::new());
-```
-
-Every SCRAM exchange carries the `n,,` GS2 header, which is what Apache Kafka
-brokers accept. Over `SASL_SSL` the TLS layer authenticates the broker.
-
-### SCRAM Protocol Details
-
-The SCRAM client implements RFC 5802 with:
-
-- Salted Challenge-Response mechanism
-- PBKDF2 key derivation with iteration count validation (4,096–1,000,000 range)
-- HMAC signature verification
-- Constant-time signature comparison (`subtle`)
-- Secret zeroization on drop (`password`, `salted_password`, `server_signature`)
-- Debug output redacts the password as `[REDACTED]`
-
-### SASL/OAUTHBEARER
-
-OAuth 2.0 bearer token authentication per [RFC 7628](https://datatracker.ietf.org/doc/html/rfc7628) and [KIP-255](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/75968876/KIP-255%2BOAuth%2BAuthentication%2Bvia%2BSASL%2BOAUTHBEARER).
-
-```rust,compile
-use krafka::auth::{AuthConfig, OAuthBearerToken};
-
-// Basic token authentication
-let config = AuthConfig::sasl_oauthbearer("your-jwt-token-here");
-
-// With TLS (recommended for production)
-use krafka::auth::TlsConfig;
 let config = AuthConfig::sasl_oauthbearer("your-jwt-token-here").with_tls(TlsConfig::new());
-```
 
-#### With SASL Extensions
-
-For brokers that read SASL extensions, such as Confluent Cloud's
-`logicalCluster` and `identityPoolId` (see [Cloud Platforms](@/docs/cloud.md#confluent-cloud)):
-
-```rust,compile
-use krafka::auth::{AuthConfig, OAuthBearerToken};
-
-// Create token with extensions
 let token = OAuthBearerToken::new("your-jwt-token")
     .with_extension("logicalCluster", "lkc-abc123")
     .with_extension("identityPoolId", "pool-xyz789");
-
-let config = AuthConfig::sasl_oauthbearer_token(token);
-
-// Or with TLS
-use krafka::auth::TlsConfig;
-let config = AuthConfig::sasl_oauthbearer_token(OAuthBearerToken::new("your-jwt-token")
-        .with_extension("logicalCluster", "lkc-abc123")).with_tls(TlsConfig::new());
+let config = AuthConfig::sasl_oauthbearer_token(token).with_tls(TlsConfig::new());
 ```
 
-#### Automatic Token Refresh via Provider
+### Token providers
 
-Connections share a token cache with proactive refresh. A provider is anything that
-implements `CredentialProvider<OAuthBearerToken>`: an async closure, or your
-own type.
-
-**Closure provider (simplest)**
+For tokens that expire, pass a provider: an async closure or any type that
+implements `CredentialProvider<OAuthBearerToken>`. Connections share one token
+cache that refreshes before expiry.
 
 ```rust,compile
-use krafka::auth::{AuthConfig, OAuthBearerToken};
+use krafka::auth::{AuthConfig, OAuthBearerToken, TlsConfig};
 
 // Your OAuth client.
 async fn fetch_access_token() -> krafka::Result<String> {
@@ -174,17 +97,15 @@ async fn fetch_access_token() -> krafka::Result<String> {
 }
 
 let config = AuthConfig::sasl_oauthbearer_provider(|| async {
-    // Called on a cache miss or refresh
+    // Called on a cache miss or refresh.
     let jwt = fetch_access_token().await?;
     Ok(OAuthBearerToken::new(jwt))
-});
+})
+.with_tls(TlsConfig::new());
 ```
 
-**Struct provider (when you need shared state)**
-
-> Wrap secrets such as `client_secret` in `zeroize::Zeroizing<String>` so they
-> are erased on drop. That does not redact them from `Debug`: give a struct that
-> holds credentials a redacted `Debug`, or do not derive one.
+A provider with state is a struct. Wrap secrets in `zeroize::Zeroizing` so they
+are erased on drop, and do not derive `Debug` on a type that holds them:
 
 ```rust,compile
 use krafka::Kafka;
@@ -213,41 +134,16 @@ let kafka = Kafka::builder("broker:9093")
     .await?;
 ```
 
-**With TLS (production)**
-
-```rust,compile
-use krafka::auth::{AuthConfig, OAuthBearerToken, TlsConfig};
-
-let config = AuthConfig::sasl_oauthbearer_provider(|| async { Ok(OAuthBearerToken::new("fresh-jwt")) }).with_tls(TlsConfig::new());
-```
-
-A foreground fetch uses the remaining connection deadline. Background refresh
-uses the configured connection timeout.
-
-If `OAuthBearerToken::with_lifetime_ms()` is set, krafka rejects a token that
-is expired or within 30 seconds of expiry before the SASL handshake. Return
-tokens with more than 30 seconds of lifetime left.
-
-#### OAUTHBEARER Protocol Details
-
-The implementation follows RFC 7628 GS2 framing:
-
-- **Initial response**: `n,,\x01auth=Bearer <token>[\x01key=value]*\x01\x01`
-- **Server success**: Empty response (0 bytes)
-- **Server error**: JSON or text error message
-- **Security**: Token zeroized on drop via `zeroize` crate
-- **Debug safety**: Token redacted as `[REDACTED]` in Debug output
-- **Extensions**: Arbitrary key-value pairs appended to the GS2 frame
+A foreground fetch uses the remaining connection deadline; a background
+refresh uses the connection timeout. When a token carries
+`with_lifetime_ms()`, krafka refuses it within 30 seconds of expiry, so return
+tokens with more lifetime than that.
 
 ### Built-in OIDC token provider (`oauth-oidc`)
 
-With the `oauth-oidc` feature, krafka fetches access tokens itself:
-
-```sh
-cargo add krafka --features oauth-oidc
-```
-
-Choose how to authenticate to the token endpoint.
+With the `oauth-oidc` feature (`cargo add krafka --features oauth-oidc`),
+`OidcTokenProvider` fetches access tokens with the client-credentials grant.
+It authenticates to the token endpoint in one of three ways:
 
 | Method | Kafka equivalent | What crosses the wire |
 |--------|------------------|-----------------------|
@@ -270,14 +166,13 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
 let auth = AuthConfig::sasl_oauthbearer_provider(provider).with_tls(TlsConfig::new());
 ```
 
-Prefer Basic when supported. For a service requiring `client_secret_post`,
-use `.credentials(ClientCredentials::secret_post(secret)).client_id(id)`.
-Omit `.client_id(id)` only if the endpoint explicitly accepts a bare secret.
-Use `.form_parameter()` for extensions such as `audience`. The builder
-rejects reserved grant, authentication and scope fields there.
+For `client_secret_post`, use
+`.credentials(ClientCredentials::secret_post(secret)).client_id(id)`.
+`.form_parameter()` adds fields such as `audience`; reserved grant,
+authentication and scope fields are rejected there.
 
-**Client assertion (KIP-1258)** — the credential on the wire is a short-lived
-signed JWT, and the private key stays with the workload:
+**Client assertion (KIP-1258)**: a short-lived signed JWT goes on the wire and
+the private key stays with the workload:
 
 ```rust,compile
 use krafka::auth::oidc::{AssertionSource, ClientCredentials, OidcTokenProvider};
@@ -294,10 +189,9 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
 
 #### jwt-bearer grant (KIP-1139)
 
-When the workload already holds a JWT from its platform — a projected
-Kubernetes service-account token, a SPIFFE JWT-SVID, a CI OIDC token — and the
-identity provider trusts that issuer, exchange the JWT for an access token
-with the RFC 7523 jwt-bearer grant. No client secret is provisioned:
+A workload that already holds a JWT from its platform (a projected Kubernetes
+service-account token, a SPIFFE JWT-SVID, a CI OIDC token) exchanges it for an
+access token with the RFC 7523 jwt-bearer grant, with no client secret:
 
 ```rust,compile
 use krafka::auth::{AuthConfig, TlsConfig};
@@ -312,17 +206,14 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
 let auth = AuthConfig::sasl_oauthbearer_provider(provider).with_tls(TlsConfig::new());
 ```
 
-The request carries `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`
-and `assertion`, plus `scope`, `client_id` and form parameters when set.
-Client authentication is optional: add `.credentials(..)` when the provider
-also requires the client to authenticate. The assertion comes from the same
-sources as a client assertion, and krafka never signs it.
+Add `.credentials(..)` when the identity provider also requires client
+authentication.
 
 #### Sharing a bearer token
 
-Use one cache per identity, audience and scope. A common issuer alone
-does not make a Kafka token suitable for an HTTP service. If the registry
-or catalog needs a different audience, build another provider for it.
+`OAuthTokenCache` lets Kafka and your HTTP clients (a schema registry, a
+catalog) share one token. Use one cache per identity, audience and scope; a
+service that needs another audience needs its own provider.
 
 ```rust,compile
 use krafka::auth::{AuthConfig, ClientCredentials, OidcTokenProvider, TlsConfig};
@@ -340,34 +231,27 @@ let bearer: &str = token.expose_token();
 // Pass bearer to your HTTPS client's bearer_auth method.
 ```
 
-Call `token()` for each request, even before Kafka connects. Clones share
-a fetch and reuse the token until 30 seconds before expiry or for five
-minutes if expiry is unknown. Kafka also refreshes in the background.
+Call `token()` per request. Clones share one fetch and reuse the token until
+30 seconds before expiry, or for five minutes when the expiry is unknown.
+`expose_token()` borrows the raw value; keep it out of logs and cross-host
+redirects.
 
-#### When the identity provider is down
-
-A refresh that fails does not fail the caller while the cached token is
-still valid. `token()` and every new broker connection keep getting the
-cached token, the failure counts in `oauth_token_fetch_failures` and is
-logged at `warn` without token text, and the provider is retried at most
-once a second. A token with an expiry is served until that expiry. A token
-without one is served for up to ten minutes after its fetch. After that the
-provider error is returned.
-
-`expose_token()` borrows the raw value. The token clears its own copy on
-drop. Keep HTTP headers out of logs and redirects to other hosts.
+**When the identity provider is down**, a failed refresh does not fail callers
+while the cached token is valid: it counts in `oauth_token_fetch_failures`, is
+logged at `warn` without token text, and is retried at most once a second. A
+token is served until its expiry, or for ten minutes after its fetch when it
+has none; after that the provider error is returned.
 
 #### Assertion sources
 
-krafka does not sign an assertion (it adds no RSA or ECDSA dependency). A
-client assertion and a jwt-bearer grant assertion are both read from one of
-these sources:
+krafka does not sign assertions. Client assertions and jwt-bearer assertions
+come from one of these sources:
 
 | Source | Use it when |
 |--------|-------------|
-| `AssertionSource::file(path)` | A sidecar writes and rotates the assertion — SPIFFE, Vault, a projected Kubernetes service-account token. Re-read on **every** token request, so rotation needs no restart. Mirrors Kafka's own `sasl.oauthbearer.assertion.file`. |
-| `AssertionSource::provider(p)` | You sign it yourself with whatever JWT library you already depend on; `p` is an async closure or a `CredentialProvider<String>`. |
-| `AssertionSource::fixed(jwt)` | Tests and short-lived jobs only — assertions are meant to be short-lived, so a static one becomes a permanent auth failure once it expires. |
+| `AssertionSource::file(path)` | A sidecar (SPIFFE, Vault, Kubernetes) rotates the file. Re-read on every token request. Kafka's `sasl.oauthbearer.assertion.file`. |
+| `AssertionSource::provider(p)` | You sign it with your own JWT library; `p` is an async closure or a `CredentialProvider<String>`. |
+| `AssertionSource::fixed(jwt)` | Tests and short jobs only: it fails once it expires. |
 
 #### SASL extensions
 
@@ -387,30 +271,18 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
 
 #### Behaviour
 
-- **`https` is required.** A plain-`http` token endpoint is rejected at build
-  time.
-- **Errors include the HTTP status and known RFC 6749 §5.2 codes** such as
-  `invalid_client`. Free-form descriptions may contain secrets and are omitted.
-- **`expires_in` drives refresh.** The cache keeps the token until 30 seconds
-  before it expires. `expires_in` may be a JSON integer or a string of digits
-  (`"3600"`). An explicit non-positive, overflowing or otherwise shaped value
-  fails the fetch.
-- **Without `expires_in`, a JWT's `exp` sets the lifetime.** The claim is read
-  from the access token's payload without verifying the signature and is used
-  only when it lies within the next 24 hours. It schedules the refresh and
-  grants nothing; the broker still validates the token. An opaque token, or an
-  `exp` outside that window, is refreshed every five minutes.
-- **The response is capped at 1 MiB while it is read.** A larger body fails the
-  fetch after at most that much has been read.
-- **Secrets are redacted in `Debug`.** That includes the protocol layer:
-  `SaslAuthenticateRequest` and `SaslAuthenticateResponse` report a byte count
-  rather than their `auth_bytes`, which for SASL/PLAIN is
-  `\0username\0password` and for OAUTHBEARER is the bearer token.
-- **Secrets are zeroized on drop**, in krafka's buffers: the client secret,
-  the `client_id:secret` Basic credential and its encoding, the assertion, the
-  form body (sized once, so no reallocation leaves a copy), the HTTP request
-  buffer, the response body and the access token. Copies inside rustls, the
-  crypto backend and the socket's read buffer are not zeroized.
+- **`https` only.** A plain-`http` endpoint is rejected at build time.
+- **Errors** carry the HTTP status and RFC 6749 §5.2 codes such as
+  `invalid_client`; free-form descriptions are omitted because they may hold
+  secrets.
+- **Refresh** follows `expires_in` (a JSON integer or digit string). Without
+  it, an unverified JWT `exp` within the next 24 hours schedules the refresh;
+  otherwise the token is refreshed every five minutes. A malformed
+  `expires_in` fails the fetch.
+- **Responses** over 1 MiB fail the fetch.
+- **Secrets** are redacted in `Debug` and zeroized on drop in krafka's buffers
+  (client secret, Basic credential, assertion, form body, request and response
+  buffers, access token). Copies inside rustls and the socket are not.
 
 #### Trusting the token endpoint
 
@@ -427,11 +299,9 @@ let provider = OidcTokenProvider::builder("https://keycloak.internal/realms/kafk
     .build()?;
 ```
 
-`ca_cert_pem(pem)` takes the bundle from memory. The rule is the Kafka path's:
-`ca_cert` and `ca_cert_pem` pin (only that bundle is trusted),
-`native_roots()` (with the `native-tls-roots` feature) uses the platform store,
-and the two together add up. The HTTPS client selects its crypto provider the
-same way as the Kafka connections.
+`ca_cert_pem(pem)` takes the bundle from memory. As on the Kafka connection,
+`ca_cert` and `ca_cert_pem` pin, `native_roots()` (feature
+`native-tls-roots`) uses the platform store, and both together add up.
 
 ## TLS/SSL Encryption
 
@@ -445,12 +315,8 @@ compiles C (`aws-lc-sys`):
 cargo add krafka --no-default-features --features rustls-aws-lc-rs
 ```
 
-The two features are additive. With both enabled (for example with
-`--all-features`), aws-lc-rs is used. krafka passes the provider explicitly on
-every path, certificate verification included.
-
-To pick the backend for the whole process, including krafka, install one before
-opening any connection:
+With both features enabled, aws-lc-rs is used. A process-default provider
+installed before the first connection takes precedence:
 
 ```rust,compile
 rustls::crypto::aws_lc_rs::default_provider()
@@ -467,13 +333,9 @@ The TLS 1.3 ClientHello offers these groups in preference order.
 | `ring` (default) | X25519, secp256r1, secp384r1 | no |
 | `rustls-aws-lc-rs` | X25519MLKEM768, X25519, secp256r1, secp384r1 | yes, preferred |
 
-With aws-lc-rs the first ClientHello carries a hybrid X25519MLKEM768 share, so a
-broker that accepts it negotiates it without a retry; a broker that does not falls back to X25519. A ClientHello with the
-hybrid share is over 1 KB larger, and some middleboxes mishandle a ClientHello
-split across TCP segments.
-
-To opt out, or to choose other groups, install a process-default provider; krafka
-uses an installed provider before its own:
+A broker without ML-KEM falls back to X25519. The hybrid share makes the
+ClientHello over 1 KB larger, which some middleboxes mishandle. To opt out or
+choose other groups, install a process-default provider:
 
 ```rust,compile
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -486,35 +348,19 @@ CryptoProvider {
 .expect("crypto provider already installed");
 ```
 
-### Basic TLS
+### Trusted roots
 
-Use Mozilla's root certificates for server verification:
+`TlsConfig::new()` verifies brokers against the compiled-in WebPKI (Mozilla)
+roots. `with_ca_cert()` **pins** a private CA bundle instead, like Java's
+`ssl.truststore.location` and librdkafka's `ssl.ca.location`.
+`with_native_roots()` (feature `native-tls-roots`) uses the operating system's
+store; combined with `with_ca_cert()` both are trusted.
 
 ```rust,compile
 use krafka::auth::{AuthConfig, TlsConfig};
 
 let config = AuthConfig::ssl(TlsConfig::new());
-```
-
-### Custom CA Certificate
-
-For self-signed or private CA certificates:
-
-```rust,compile
-use krafka::auth::TlsConfig;
-
-let tls_config = TlsConfig::new()
-    .with_ca_cert("/path/to/ca.pem");
-```
-
-`with_ca_cert()` **pins** the trust store to the provided CA bundle: the default WebPKI (Mozilla) roots are not loaded, as with Java's `ssl.truststore.location` and librdkafka's `ssl.ca.location`.
-
-### Native Platform Trust Stores
-
-By default, krafka uses compiled-in `webpki-roots`. To use the operating system trust store on macOS, Windows, or Linux, enable the `native-tls-roots` feature and opt in explicitly:
-
-```sh
-cargo add krafka --features native-tls-roots
+let tls_config = TlsConfig::new().with_ca_cert("/path/to/ca.pem");
 ```
 
 ```rust,compile
@@ -524,11 +370,7 @@ let tls_config = TlsConfig::new()
     .with_native_roots();
 ```
 
-You can combine `with_native_roots()` and `with_ca_cert()` to trust both platform roots and an additional private CA bundle.
-
 ### Mutual TLS (mTLS)
-
-Client certificate authentication:
 
 ```rust,compile
 use krafka::auth::TlsConfig;
@@ -540,10 +382,9 @@ let tls_config = TlsConfig::new()
 
 #### From memory
 
-Material from a secret manager or a control plane does not need a file. Pass
-the PEM itself (the Java client's `ssl.truststore.certificates`,
-`ssl.keystore.certificate.chain` and `ssl.keystore.key`; librdkafka's
-`ssl.ca.pem`, `ssl.certificate.pem` and `ssl.key.pem`):
+Pass PEM from a secret manager directly (Java's `ssl.truststore.certificates`,
+`ssl.keystore.certificate.chain`, `ssl.keystore.key`; librdkafka's `ssl.ca.pem`,
+`ssl.certificate.pem`, `ssl.key.pem`):
 
 ```rust,compile
 use krafka::auth::TlsConfig;
@@ -561,15 +402,12 @@ let tls_config = TlsConfig::new()
     );
 ```
 
-The chain holds certificates only, leaf first. The key is taken by value
-(`Vec<u8>`, or `String::into_bytes()`) and zeroized when the config is dropped;
-copies your code keeps are yours to wipe.
-`with_ca_cert_pem` pins as `with_ca_cert` does. Each setter replaces the other
-kind: one CA bundle, one client identity.
+The chain is leaf first. The key is taken by value and zeroized when the
+config is dropped. `with_ca_cert_pem` pins like `with_ca_cert`; a config holds
+one CA bundle and one client identity.
 
-**Rotating material** comes from a provider instead. It is called when the
-client is built and on every [reload](#certificate-rotation-kip-1288), never per
-connection:
+**Rotating material** comes from a provider, called when the client is built
+and on every [reload](#certificate-rotation-kip-1288), never per connection:
 
 ```rust,compile
 use krafka::auth::{TlsConfig, TlsIdentity};
@@ -587,9 +425,8 @@ let tls_config = TlsConfig::new()
     });
 ```
 
-A provider that fails, panics or takes longer than `request_timeout` fails the
-client build; on a reload it leaves the previous identity in use. Key material
-never appears in `Debug` output.
+A provider that fails, panics or exceeds `request_timeout` fails the build; on
+a reload the previous identity stays in use.
 
 #### Encrypted private keys
 
@@ -609,10 +446,8 @@ let tls_config = TlsConfig::new()
     .with_client_key_password("passphrase");
 ```
 
-The key must be PEM `ENCRYPTED PRIVATE KEY`: PKCS#8 PBES2 with PBKDF2
-(HMAC-SHA-2) or scrypt, and AES-CBC. That is what OpenSSL 1.1+ writes by
-default, for example with `openssl genpkey … -aes256`. Other formats fail with
-an error naming the conversion:
+The key must be PEM `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2, as OpenSSL 1.1+
+writes by default). Other formats fail with an error naming the conversion:
 
 | Key | Result |
 |---|---|
@@ -627,21 +462,16 @@ Convert a rejected key with:
 openssl pkcs8 -topk8 -v2 aes256 -in old.key -out client-key.pem
 ```
 
-The passphrase applies to a key from any source. It stays in memory for the
-life of the config, because [certificate rotation](#certificate-rotation-kip-1288)
-parses the key again, and is zeroized when the config is dropped. An identity
-from a provider may carry its own (`TlsIdentity::with_key_password`), which
-takes precedence. A passphrase with no client certificate and key configured is
-a configuration error.
-
-The PEM contents and the decrypted key are zeroized in krafka's buffers.
-The PEM parser's working buffer, rustls's copy of the key and the crypto
-backend's parsed key are freed without zeroizing; that is outside krafka's
+The passphrase applies to a key from any source and is kept, zeroized on drop,
+because [rotation](#certificate-rotation-kip-1288) parses the key again.
+`TlsIdentity::with_key_password` on a provided identity takes precedence. A
+passphrase without a client key is a configuration error. krafka zeroizes its
+own copies of the PEM and decrypted key; rustls's copies are outside its
 control.
 
 ### SNI Hostname
 
-For servers behind load balancers or proxies:
+For brokers behind load balancers or proxies:
 
 ```rust,compile
 use krafka::auth::TlsConfig;
@@ -651,19 +481,18 @@ let tls_config = TlsConfig::new().with_sni_hostname("kafka.example.com");
 
 ### Certificate rotation (KIP-1288)
 
-Certificates rotated by cert-manager, Vault or an SDS sidecar are picked up
-without restarting the process (KIP-1288), on demand or on a timer. A reload
-reads files again and calls a client identity provider once.
+Certificates rotated by cert-manager, Vault or an SDS sidecar are reloaded
+without a restart, on demand or on a timer. A reload rereads files and calls
+the identity provider once.
 
-**Event-driven** — call `refresh_tls()` on the `Kafka` handle when your
-watcher fires:
+**On demand**, when your watcher fires:
 
 ```rust,compile
 // inotify fired, the secret volume was remounted, the sidecar signalled …
 kafka.refresh_tls().await?;
 ```
 
-**Unattended** — reload on a timer:
+**On a timer:**
 
 ```rust,compile
 use krafka::Kafka;
@@ -675,20 +504,12 @@ let kafka = Kafka::builder("broker:9093")
     .await?;
 ```
 
-Both paths behave the same way:
+Only connections opened after a successful reload use the new material. A
+failed reload keeps the old certificates: `refresh_tls()` returns the error,
+the timer logs it and retries on the next tick. One reload covers every client
+built from the handle.
 
-- **Existing TLS sessions are unaffected.** Only connections opened after a
-  successful reload use the new material.
-- **A failed reload keeps the old certificates.** `refresh_tls()` returns the
-  error; the timer logs it as a warning and retries on the next tick.
-- **No-op without TLS.** Nothing to reload.
-
-Every client built from the handle shares its pool, so one reload rotates
-certificates for all of them.
-
-### Skip Verification (Development Only)
-
-**Never use in production!**
+### Skip verification (development only)
 
 ```rust,compile
 use krafka::auth::TlsConfig;
@@ -698,11 +519,11 @@ let tls_config = TlsConfig::insecure();
 
 ## AWS MSK IAM Authentication
 
-For AWS Managed Streaming for Apache Kafka using IAM authentication:
-
-> **Binary Size Note**: The `aws-msk` feature adds the AWS SDK, which increases binary size
-> by approximately 2-3 MB (release build). If binary size is critical, use
-> `AwsMskIamCredentials::from_env()` which works without the `aws-msk` feature.
+`AWS_MSK_IAM` signs a SigV4 request for `kafka-cluster:Connect` and always
+runs over `SASL_SSL`. Static environment credentials work in every build. The
+`aws-msk` feature adds the AWS SDK credential chain (STS, IRSA, EKS Pod
+Identity, ECS, EC2, SSO) with cached renewal, and about 2–3 MB to a release
+binary.
 
 ### From Environment Variables
 
@@ -714,16 +535,8 @@ let creds = AwsMskIamCredentials::from_env()?;
 let config = AuthConfig::aws_msk_iam_with_credentials(creds);
 ```
 
-Environment variables used:
-- `AWS_ACCESS_KEY_ID` - Required
-- `AWS_SECRET_ACCESS_KEY` - Required
-- `AWS_SESSION_TOKEN` - Optional (for temporary credentials)
-- `AWS_REGION` or `AWS_DEFAULT_REGION` - Required
-
-#### When the region comes from your own configuration
-
-If the keys live in the environment but the region comes from a config file or a
-secret manager, use `from_env_with_region`, which neither reads nor requires
+`AWS_SESSION_TOKEN` is optional; the others are required. When the region
+comes from your own configuration, `from_env_with_region` does not read
 `AWS_REGION`:
 
 ```rust,compile
@@ -734,7 +547,7 @@ let creds = AwsMskIamCredentials::from_env_with_region(configured_region)?;
 let config = AuthConfig::aws_msk_iam_with_credentials(creds);
 ```
 
-To re-region a credential you already have, use `with_region`:
+`with_region` changes the region of an existing credential:
 
 ```rust,compile
 use krafka::auth::AwsMskIamCredentials;
@@ -742,18 +555,16 @@ use krafka::auth::AwsMskIamCredentials;
 let creds = AwsMskIamCredentials::from_env()?.with_region("eu-central-1");
 ```
 
-Do not rebuild the credential through `new` to change one field:
-`secret_access_key` and `session_token` cannot be read back, so the rebuilt
-credential has no session token, and temporary credentials (assumed role,
-instance profile, EKS web identity) then fail SigV4 verification at connect.
+Do not rebuild a credential through `new` to change one field: the secret and
+session token cannot be read back, and temporary credentials without their
+session token fail SigV4 verification.
 
 ### From the AWS SDK Default Chain
 
-Enable `aws-msk`. The first connection resolves the SDK region from the
-environment, shared profile or instance metadata. When none resolves, the
-connection fails with `KrafkaError::Config` and the message "no AWS region:
-set AWS_REGION or a region in the AWS profile". Supply the cluster region
-explicitly when it differs from the deployment region.
+With `aws-msk`, `aws_msk_iam_auto()` resolves the region from the environment,
+shared profile or instance metadata, and fails with `KrafkaError::Config` ("no
+AWS region: …") when none resolves. Pass the region explicitly when the
+cluster's differs from the deployment's.
 
 ```rust,compile
 use krafka::auth::AuthConfig;
@@ -762,16 +573,13 @@ let discovered = AuthConfig::aws_msk_iam_auto();
 let explicit = AuthConfig::aws_msk_iam_default_chain("us-east-1");
 ```
 
-Each connection signs a fresh request. Clones of the same configuration
-share a credential lookup. The next dial refreshes credentials with one
-minute or less remaining. Credentials without expiry are checked again
-after five minutes. When a refresh fails, for example while STS is
-unreachable, dials keep using the cached credentials until they expire, or
-for up to ten minutes after the lookup when they have no expiry. The failure
-is logged at `warn` without credential text, and the chain is retried at
-most once a second. With nothing valid left, the dial fails and the next one
-retries.
-`AwsMskIamCredentials::from_default_chain(...).await` returns a single snapshot.
+Each connection signs a fresh request; clones of one configuration share a
+cached credential lookup. Credentials are refreshed with one minute left, or
+after five minutes when they have no expiry. If a refresh fails (STS
+unreachable), dials keep using the cached credentials until they expire, or
+for ten minutes when they have none; the failure is logged at `warn` and
+retried at most once a second.
+`AwsMskIamCredentials::from_default_chain(..).await` returns a one-off snapshot.
 
 ### EKS Pod Identity
 
@@ -788,26 +596,18 @@ retries.
    describe permission.
 
 [EKS injects](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html)
-`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
-The SDK uses that file to authenticate to the agent. Only the resulting STS
-session token is part of the signed MSK request. Never copy the projected
-token to `AWS_SESSION_TOKEN`. Environment credentials, shared profiles and
-web identity (IRSA) take precedence over container credentials. Remove
-unintended sources and restrict pod access to node metadata. Set
-`AWS_EC2_METADATA_DISABLED=true` to disable the SDK's EC2 fallback.
+`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`;
+never copy that token to `AWS_SESSION_TOKEN`. Environment credentials, shared
+profiles and IRSA take precedence over container credentials, so remove
+unintended sources. `AWS_EC2_METADATA_DISABLED=true` disables the EC2 fallback.
 
-**Does the role session name have to stay fixed?** Kafka compares principals
-during reauthentication on an existing socket.
-[EKS can generate a different STS session name](https://docs.aws.amazon.com/eks/latest/APIReference/API_auth_AssumeRoleForPodIdentity.html)
-and [AWS documents the resulting failure](https://github.com/aws/aws-msk-iam-auth/blob/main/README.md).
-Krafka replaces a connection due for renewal on its next checkout. Each
-new socket authenticates independently. No extra AssumeRole step or fixed
-session name is needed for this path. Keep the intended role and permissions
-consistent across renewals. A session name is separate from the Kafka group ID.
+The STS session name need not stay fixed: krafka replaces a connection due for
+renewal with a new, independently authenticated socket instead of
+reauthenticating in place, so the
+[principal-change failure](https://github.com/aws/aws-msk-iam-auth/blob/main/README.md)
+does not apply.
 
 ### With Explicit Credentials (Development Only)
-
-For development or testing, you can provide credentials directly:
 
 ```rust,compile
 use krafka::auth::AuthConfig;
@@ -832,9 +632,9 @@ let creds = AwsMskIamCredentials::new(
 
 ### Credential Refresh
 
-For STS, IRSA, ECS and EC2, use the [cached AWS SDK chain](#from-the-aws-sdk-default-chain).
-Use a custom provider when you control rotation. Kafka calls it once per
-new connection, so cache expensive lookups inside the provider.
+For STS, IRSA, ECS and EC2, use the [SDK chain](#from-the-aws-sdk-default-chain).
+A custom provider is called once per new connection, so cache expensive
+lookups inside it.
 
 ```rust,compile
 use krafka::auth::{AuthConfig, AwsMskIamCredentials};
@@ -844,18 +644,12 @@ let config = AuthConfig::aws_msk_iam_provider(|| async {
 });
 ```
 
-### MSK IAM Protocol Details
+### Signing details
 
-The implementation uses AWS Signature v4 signing:
-
-- **Service Name**: `kafka-cluster`
-- **Action**: `kafka-cluster:Connect`  
-- **Payload Format**: JSON with a presigned query, signing only `host`. Success requires a version `2020_10_22` reply with a nonempty `request-id`.
-- **TLS Required**: Always uses SASL_SSL (TLS is mandatory)
-- **Region-Aware**: Credentials are scoped to AWS region
-- **Clock Skew**: Authentication uses the system clock. On recognized SigV4
-    clock-skew failures, reconnects apply a best-effort correction capped at
-    +/-300 seconds; larger drift should be fixed with NTP or host time sync.
+The payload is JSON with a SigV4 presigned query for service `kafka-cluster`
+that signs only `host`; success requires a version `2020_10_22` reply with a
+non-empty `request-id`. On a recognised clock-skew failure, reconnects correct
+the clock by up to ±300 seconds; fix larger drift with NTP.
 
 ## Configuration Options
 
@@ -873,7 +667,7 @@ The implementation uses AWS Signature v4 signing:
 
 #### ALPN Protocol Negotiation
 
-Some environments (service meshes, load balancers like Envoy or AWS ALB) require ALPN for protocol multiplexing. Use `with_kafka_alpn()` as a convenience or `with_alpn_protocols()` for custom protocols:
+Service meshes and load balancers such as Envoy may route on ALPN:
 
 ```rust,compile
 use krafka::auth::TlsConfig;
@@ -941,63 +735,12 @@ property disables certificate or hostname verification; that takes
 override are code-only: `AuthConfig::sasl_oauthbearer` and
 `TlsConfig::with_sni_hostname`.
 
-## Client Authentication
 
-Security is a connection setting: it is set once on the `Kafka` handle, and
-every client built from that handle — producer, transactional producer,
-consumer, share consumer and admin client — connects with it. TLS upgrade and
-SASL handshake happen during connection establishment.
+## One configuration for every client
 
-```rust,compile
-use krafka::Kafka;
-use krafka::auth::{AuthConfig, TlsConfig};
-
-let kafka = Kafka::builder("broker:9093")
-    .security(AuthConfig::sasl_scram_sha512("username", "password").with_tls(TlsConfig::new()))
-    .connect()
-    .await?;
-
-let producer = kafka.producer().build().await?;
-let txn = kafka.producer().build_transactional("my-txn-id").await?;
-let consumer = kafka.consumer("my-group").build().await?;
-let admin = kafka.admin();
-```
-
-Clients that need different credentials use different handles.
-
-## Session Reauthentication (KIP-368)
-
-Krafka uses the shorter of the positive lifetime in `SaslAuthenticate` v1
-([KIP-368](https://cwiki.apache.org/confluence/display/KAFKA/KIP-368%3A+Allow+SASL+Connections+to+Periodically+Re-Authenticate))
-and the remaining lifetime of a resolved OAuth token. Either limit can
-apply on its own. Without either limit there is no scheduled replacement.
-
-The pool chooses a renewal point between 85% and 95% of that interval.
-At the next checkout after that point it opens a new connection and lets
-pending requests on the old socket drain. An idle client can therefore
-go past the deadline without dialing. This applies to data and coordination
-connections. Krafka does not run a second SASL exchange on the same socket.
-
-## Security Best Practices
-
-1. **Use TLS** — `SASL_SSL` rather than `SASL_PLAINTEXT`.
-2. **Prefer SCRAM over PLAIN** — the password is not sent.
-3. **Keep certificate verification on** — never `TlsConfig::insecure()` in production.
-4. **Keep credentials out of code** — environment variables or a secret manager.
-
-What krafka does on its side:
-
-- **Zeroization** — credential state (`PlainCredentials`, `ScramCredentials`,
-  `OAuthBearerToken`, SCRAM and MSK IAM signing state) is zeroized on drop;
-  SASL PLAIN auth bytes are zeroized after they are sent.
-- **Redacted `Debug`** — credential types redact secrets, so
-  `tracing::debug!("{:?}", auth)` is safe. `just secret-debug` fails when a type
-  under `src/` derives `Debug` with a field named like a credential.
-- **Cleartext warning** — a connect over `SASL_PLAINTEXT` with a mechanism that
-  sends a reusable credential (`PLAIN`, `OAUTHBEARER`) logs a `tracing::warn!`
-  naming the mechanism and the broker. SCRAM is not warned about.
-
-## Example: Production Configuration
+Security is set once on the `Kafka` handle. Every client built from it
+(producer, transactional producer, consumer, share consumer, admin) connects
+with it; clients that need other credentials use another handle.
 
 ```rust,compile
 use krafka::Kafka;
@@ -1007,17 +750,42 @@ let username = std::env::var("KAFKA_USER").expect("KAFKA_USER required");
 let password = std::env::var("KAFKA_PASSWORD").expect("KAFKA_PASSWORD required");
 let tls = TlsConfig::new().with_ca_cert("/etc/ssl/certs/kafka-ca.pem");
 
-// SCRAM-SHA-512 over TLS, shared by every client of the handle.
 let kafka = Kafka::builder("kafka.prod.example.com:9093")
     .security(AuthConfig::sasl_scram_sha512(username, password).with_tls(tls))
     .connect()
     .await?;
+
 let producer = kafka.producer().build().await?;
+let txn = kafka.producer().build_transactional("my-txn-id").await?;
 let consumer = kafka.consumer("prod-group").build().await?;
+let admin = kafka.admin();
 ```
 
-## Next Steps
+## Session reauthentication (KIP-368)
 
-- [Producer Guide](@/docs/producer.md) - Configure authenticated producers
-- [Consumer Guide](@/docs/consumer.md) - Configure authenticated consumers
-- [Configuration Reference](@/docs/configuration.md) - All connection options
+A connection's session lifetime is the shorter of the broker's
+`SaslAuthenticate` v1 lifetime
+([KIP-368](https://cwiki.apache.org/confluence/display/KAFKA/KIP-368%3A+Allow+SASL+Connections+to+Periodically+Re-Authenticate))
+and the remaining lifetime of an OAuth token. Between 85% and 95% of it, the
+next checkout opens a new connection and lets the old one drain; krafka does
+not run a second SASL exchange on the same socket. An idle client may pass the
+deadline without dialing. Without either limit nothing is replaced.
+
+## Security practices
+
+1. Use `SASL_SSL`, not `SASL_PLAINTEXT`.
+2. Prefer SCRAM over PLAIN.
+3. Keep certificate verification on; `TlsConfig::insecure()` is for development.
+4. Keep credentials in the environment or a secret manager, not in code.
+
+krafka zeroizes credential state (PLAIN, SCRAM, OAUTHBEARER, MSK IAM signing)
+on drop and redacts secrets in every `Debug` output, including the SASL
+request and response types, so `tracing::debug!("{:?}", auth)` is safe.
+Connecting over `SASL_PLAINTEXT` with `PLAIN` or `OAUTHBEARER` logs a warning
+naming the mechanism and broker.
+
+## Next steps
+
+- [Cloud Platforms](@/docs/cloud.md): Amazon MSK, Azure Event Hubs, Google Managed Kafka, Confluent Cloud
+- [Configuration](@/docs/configuration.md): every connection option
+- [Troubleshooting](@/docs/troubleshooting.md): connection and authentication errors

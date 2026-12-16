@@ -1,47 +1,33 @@
 +++
 title = "Architecture"
-description = "Module boundaries, the connection pool, the record accumulator and the concurrency model."
+description = "How krafka is built: one Tokio task per client, one pipelined connection per broker, a shared metadata cache, and no C library or unsafe code."
 weight = 140
 
 [extra]
 slug_id = "architecture"
+seo_title = "Architecture of a Pure-Rust Kafka Client"
 +++
 
-## Design Principles
+krafka is a Kafka client written in Rust on Tokio, with no librdkafka, no
+OpenSSL and no `unsafe` code. A `Kafka` handle owns one connection pool and one
+metadata cache; every producer, consumer and admin client built from it shares
+them. Each broker gets one pipelined data connection, each group member one
+coordination connection, and each producer one send-engine task.
 
-### 1. No C library
-- No C library to install and no system dependency: TLS is rustls, every
-  codec decodes in Rust
-- The default build compiles C only inside `ring`, rustls' crypto backend;
-  the `zstd` (encoding), `rustls-aws-lc-rs` and `aws-msk` features compile more
-- `just no-c` checks the dependency graph
+## Design principles
 
-### 2. Tokio
-- Built on Tokio; krafka is not runtime-agnostic. The connection loop, the
-  send engine, the timers and the idle evictor use Tokio primitives directly,
-  and cancellation safety is reasoned about in Tokio's semantics
-- Requests are pipelined on one connection per broker
+| Principle | What it means |
+|---|---|
+| No C library | TLS is rustls; every codec decodes in Rust. The default build compiles C only inside `ring`; the `zstd` (encoding), `rustls-aws-lc-rs` and `aws-msk` features add more. `just no-c` checks the graph |
+| Tokio only | The connection loop, send engine, timers and idle evictor use Tokio directly; cancellation safety is reasoned about in Tokio's semantics |
+| No unsafe code | `#![deny(unsafe_code)]` on the crate |
+| Shared buffers | `bytes::Bytes` throughout; decoded records are slices of the fetched response |
+| Hardened | Secrets zeroized on drop and redacted from `Debug`; constant-time comparison (`subtle`); PBKDF2 iteration count bounded; wire allocations capped; decompression capped at 128 MiB by default |
 
-### 3. No unsafe code
-- `#![deny(unsafe_code)]` on the crate; memory safety comes from the type system
+## Modules
 
-### 4. Shared Buffers
-- Uses the `bytes` crate for buffer management
-- Decoded records are slices of the fetched response
-- Each response frame is read into one allocation
-
-### 5. Security Hardened
-- Secrets zeroized on drop (SCRAM passwords, AWS credentials)
-- Constant-time comparison via `subtle` crate (timing-attack resistant)
-- PBKDF2 iteration count validated to prevent DoS
-- Protocol allocations capped to prevent OOM from malicious brokers
-- Decompression bomb protection (128 MiB default, configurable)
-- Debug output redacts all credentials
-
-## Module Architecture
-
-Public modules are the API; `client`, `protocol`, `network`, `metadata` and
-`telemetry` are private. Their types reach users only through re-exports at the
+Public modules are the API. `client`, `protocol`, `network`, `metadata` and
+`telemetry` are private; their types reach users through re-exports at the
 crate root (`Kafka`, `KafkaBuilder`, `Compression`, `TopicInfo`, …).
 
 ```
@@ -101,56 +87,10 @@ krafka/src/
 └── util.rs            # CRC, varints
 ```
 
-## Protocol Layer
-
-### Wire Protocol
-
-krafka implements the Kafka binary protocol:
-
-```
-+----------------+----------------+----------------+
-| Size (4 bytes) | API Key (2)    | API Version (2)|
-+----------------+----------------+----------------+
-| Correlation ID | Client ID      | Request Body   |
-+----------------+----------------+----------------+
-```
-
-### Record Batch Format (v2)
-
-```
-+----------------+----------------+----------------+
-| Base Offset    | Batch Length   | Partition Leader Epoch |
-+----------------+----------------+----------------+
-| Magic         | CRC            | Attributes     |
-+----------------+----------------+----------------+
-| Last Offset   | Base Timestamp | Max Timestamp  |
-+----------------+----------------+----------------+
-| Producer ID   | Producer Epoch | Base Sequence  |
-+----------------+----------------+----------------+
-| Records Count | Records...                      |
-+----------------+---------------------------------+
-```
-
-### Compression
-
-All four Kafka compression codecs decode in pure Rust in every build. Gzip,
-Snappy and LZ4 also encode in every build; zstd encoding needs the `zstd`
-feature.
-
-| Codec | Implementation | Characteristics |
-|-------|---------------|-----------------|
-| Gzip | `flate2` | Best ratio, slowest |
-| Snappy | `snap`, snappy-java stream format (as the Java client writes it); raw snappy also decodes | Good balance |
-| LZ4 | `lz4_flex` | Fastest |
-| Zstd | `zrip` (decode), `zstd` (encode, feature) | High ratio, fast decode |
-
-## Network Layer
-
-### Shared Transport: the `Kafka` handle
+## Shared transport: the `Kafka` handle
 
 `Kafka::builder(..).connect()` creates one connection pool and one metadata
-cache. Every client built from the handle shares both, so an application with
-one producer and two consumers against a 5-broker cluster opens 5 data
+cache. One producer and two consumers against a 5-broker cluster open 5 data
 connections, not 15:
 
 ```rust,compile
@@ -165,18 +105,18 @@ let admin = kafka.admin();
 // Data connections: one per broker, shared by all three clients.
 ```
 
-The idle-connection evictor and (when configured) the OAUTHBEARER
-proactive-refresh task are started once by `connect()` and shared by every
-client of the handle. A second identity or separate pool is a second handle.
+`connect()` also starts the idle-connection evictor and, when configured, the
+OAUTHBEARER refresh task, shared by every client of the handle. A second
+identity or a separate pool is a second handle.
 
-### Connection Architecture
+## Connections
 
-The pool keys connections by address and `ConnectionPurpose`: one `Data`
-connection per broker, shared by every client of the handle, plus one
-`Coordination` connection per group member to its coordinator. Concurrency comes from
-request pipelining, not from extra sockets: responses are demultiplexed by
-correlation ID, and up to `max_in_flight_requests` requests may be outstanding
-at once.
+The pool keys connections by address and `ConnectionPurpose`:
+
+| Connection | Count | Carries |
+|---|---|---|
+| `Data` | One per broker, shared by every client of the handle | Produce, Fetch, Metadata, ListOffsets, admin requests, `FindCoordinator`, the transactional producer's coordinator requests |
+| `Coordination` | One per group member, to its coordinator | `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, KIP-848 and share heartbeats, `OffsetCommit`, `OffsetFetch` |
 
 ```
   ┌───────────────────────────────────────────────────────────────┐
@@ -189,153 +129,106 @@ at once.
   └───────────────────────────────────────────────────────────────┘
 ```
 
-Each connection has one FIFO request channel, drained by one I/O loop; there
-are no request priorities. Data connections mirror the Apache Kafka Java client: one per broker, so a
-partition's in-flight batches travel one socket in dispatch order. The broker
-reads one request per connection at a time, so coordination requests
-(`JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, the KIP-848 and share
-heartbeats, `OffsetCommit`, `OffsetFetch`) get their own connection to the
-coordinator, as the Java client does with its separate coordinator node. That
-connection belongs to one member: the broker parks a `JoinGroup` until the
-rebalance completes, so two members sharing one, in the same group or in
-different groups on the same handle, would hold up each other's heartbeats and
-commits for that long. A member's coordination connection closes once the
-member is dropped. The consumer and the share consumer take it from the pool for every request, so a
-dead or session-expired one is replaced like any other. A transport error on it
-makes the member find the coordinator again; it keeps its assignment. A classic
-member rejoins if the coordinator has moved to another broker; a KIP-848 member
-keeps its ID and epoch. `FindCoordinator` and the transactional producer's
-coordinator requests use data connections. At the `max_connections` cap a
-coordination request falls back to the broker's data connection, counted in
-`Metrics::connections.coordination_fallbacks`.
+- **Pipelining, not extra sockets.** Each connection has one FIFO request
+  channel drained by one I/O loop, with up to `max_in_flight_requests`
+  outstanding; responses are matched by correlation ID. One data connection
+  per broker keeps a partition's batches in dispatch order, as in the Java
+  client.
+- **Why a coordination connection per member.** A broker reads one request per
+  connection at a time and parks a `JoinGroup` until the rebalance completes.
+  Sharing a socket would let a long fetch or another member's `JoinGroup`
+  delay heartbeats and commits. The connection closes when the member is
+  dropped. At the `max_connections` cap a coordination request falls back to
+  the data connection, counted in `Metrics::connections.coordination_fallbacks`.
+- **Coordinator failover.** A transport error on the coordination connection
+  makes the member find the coordinator again and keep its assignment. A
+  classic member keeps its member ID and generation when the coordinator moves
+  to another broker; a KIP-848 member keeps its ID and epoch. A coordinator
+  that does not know the member answers `UNKNOWN_MEMBER_ID` or
+  `ILLEGAL_GENERATION`, and the member rejoins.
+- **Request timeout.** Starts when the request is written. The first timeout
+  fails with `Timeout` and closes the connection; every other request pending
+  on it fails with a retriable `Network` error, because responses arrive in
+  order. The next request gets a new connection.
+- **Cancellation.** A request whose future is dropped before it is written is
+  never written. One already written is processed; its response is discarded
+  and the connection stays usable.
+- **Throttling (KIP-219).** A response with `throttle_time_ms > 0` mutes that
+  connection (capped at five minutes). Waiting requests keep their full
+  timeout, which starts at the write. A caller whose own deadline passes during
+  the mute gets an error and its request is not sent. Other connections are
+  unaffected.
 
-**Request timeout.** A request's timeout starts when it is written. The first
-request to time out fails with `Timeout`, the connection is closed, and every
-other request pending on it fails with a retriable `Network` error: responses
-arrive in order, so nothing behind it can be answered. The next request gets a
-new connection.
+### Connecting and reconnecting
 
-**Cancellation.** A request whose caller drops the future before it is written
-is never written. One already written is processed by the broker; its response
-is discarded and the connection stays usable.
+- One connection attempt per lookup, bounded by `connect_timeout` (TCP, TLS,
+  SASL and `ApiVersions` together). Concurrent callers share the attempt.
+- After a failure the address is in reconnect backoff: 50 ms doubling to 1 s,
+  20 % jitter (Java's `reconnect.backoff.ms` / `reconnect.backoff.max.ms`). A
+  call inside the window fails at once with a retriable error. Success resets
+  the backoff.
+- Retrying is the caller's job, inside its deadline: the producer's
+  `delivery_timeout`, the consumer's poll loop, an admin call's `timeout`.
+- A connection past its SASL re-authentication point (KIP-368) is replaced on
+  the next lookup; the old one closes after its pending requests. Replacing a
+  dead or expired connection never counts against `max_connections`.
 
-### KIP-219: Client-Side Throttle Compliance
+### Request flow
 
-When a response carries `throttle_time_ms > 0`, the connection is muted for
-that time (capped at five minutes): nothing is written on it until the mute
-ends. Waiting requests keep their full request timeout, which starts at the
-write, so a written request is never reported as timed out because of a
-throttle. A caller whose own deadline passes during the mute gets an error and
-its request is not sent. A mute on one connection does not delay another, so a
-throttled data connection does not hold back the coordination connection.
-
-### Connecting and Reconnecting
-
-The pool makes at most one connection attempt per lookup, bounded by
-`connect_timeout` (TCP, TLS, SASL and the `ApiVersions` handshake together).
-Concurrent callers for the same connection share the attempt, and a caller's
-own deadline applies by dropping its future. After a failed attempt the
-address is in **reconnect backoff** — 50 ms, doubling to 1 s, with 20 % jitter,
-as the Java client's `reconnect.backoff.ms` / `reconnect.backoff.max.ms`: a call
-inside the window fails immediately with a retriable error (or the original
-error, if that was not retriable). A successful attempt resets the backoff.
-Retrying is the caller's job, inside the caller's deadline: the producer's
-`delivery_timeout`, the consumer's poll loop, the admin call's `timeout`.
-
-A connection past its SASL re-authentication point (KIP-368) is replaced on
-the next lookup; the old one closes once its pending requests complete.
-Replacing a dead or expired connection never counts against
-`max_connections`.
-
-### Request/Response Flow
-
-1. The caller builds a request and the connection negotiates its version within
-   the client's `[MIN, MAX]` and the broker's advertised range
-2. The request is encoded for that version, given a correlation ID and queued
-   on the connection's channel, waiting if `max_in_flight_requests` are
-   outstanding
-3. The I/O loop writes it; its request timeout starts then
-4. The loop reads each response frame into one buffer, matches it to its
-   request by correlation ID and hands it back
+1. The connection negotiates the version within the client's `[MIN, MAX]` and
+   the broker's advertised range (see [Protocol](@/docs/protocol.md)).
+2. The request is encoded, given a correlation ID and queued, waiting if
+   `max_in_flight_requests` are outstanding.
+3. The I/O loop writes it; the request timeout starts.
+4. Each response frame is read into one buffer and matched by correlation ID.
 5. The caller decodes it for the same version; an unsupported version is a
-   `KrafkaError::Protocol` error
+   `KrafkaError::Protocol` error.
 
-## Metadata Management
+## Metadata
 
-### Metadata Caching
+One writer task per `Kafka` handle owns the cluster view: brokers
+(`id → host, port, rack`), topics (`topic → partitions`) and leaders
+(`(topic, partition) → broker`). Readers load the current snapshot without
+locking.
 
-```
-  ┌─────────────────────────────────────────────────────┐
-  │          ClusterMetadata (one writer task)           │
-  │  ┌──────────────────────────────────────────────┐   │
-  │  │               Broker Cache                    │   │
-  │  │  { broker_id -> (host, port, rack) }         │   │
-  │  └──────────────────────────────────────────────┘   │
-  │  ┌──────────────────────────────────────────────┐   │
-  │  │               Topic Cache                     │   │
-  │  │  { topic -> [partition metadata] }           │   │
-  │  └──────────────────────────────────────────────┘   │
-  │  ┌──────────────────────────────────────────────┐   │
-  │  │              Leader Cache                     │   │
-  │  │  { (topic, partition) -> broker_id }         │   │
-  │  └──────────────────────────────────────────────┘   │
-  └─────────────────────────────────────────────────────┘
-```
-
-### Metadata Refresh
-
-- One writer task per metadata cache fetches and applies metadata. Callers ask
-  it for topics — forcing a fetch when a broker said the cache is wrong — and
-  wait for the fetch that covers them; requests arriving together become one
-  `Metadata` request, spaced by an exponential, jittered backoff
-- Leader hints from Fetch/Produce responses (KIP-951) and rebootstraps go
-  through the same serialized write path, so no update overwrites one it did
-  not see; readers load the current snapshot without locking
-- Within one topic ID a cached leader epoch is never replaced by an older one
-  (KIP-320); a topic re-created under the same name (new topic ID) takes the
-  new partitions as they are
+- Callers ask the writer for topics and wait for the fetch that covers them;
+  concurrent requests merge into one `Metadata` request, spaced by an
+  exponential, jittered backoff.
+- Leader hints from Fetch and Produce responses (KIP-951) and rebootstraps go
+  through the same writer, so no update overwrites one it did not see.
+- Within one topic ID a cached leader epoch never goes backwards (KIP-320); a
+  topic re-created under the same name takes the new partitions as they are.
 - Every response replaces the broker map; a topic reported unknown leaves the
-  cache
-- A partition without a leader, or whose leader is not in the broker map, is a
-  retriable `LEADER_NOT_AVAILABLE`: a send waits the election out inside
-  `delivery_timeout`
-- API version negotiation: the highest mutually supported Metadata version (v1-v13)
+  cache. A broker no longer listed loses its data connection once idle.
+- A partition without a known leader is a retriable `LEADER_NOT_AVAILABLE`; a
+  send waits the election out inside `delivery_timeout`.
+- Metadata negotiates v1–v13.
 
-### Metadata Recovery (Rebootstrap)
+### Rebootstrap (KIP-899, KIP-1102, KIP-1242)
 
-Clients default to `MetadataRecoveryStrategy::Rebootstrap`. The client drops
-its view of the cluster and rediscovers it from the bootstrap servers when no
-known broker is reachable, when no metadata fetch has succeeded for the
-rebootstrap trigger (default 5 min), or when a broker returns
-`REBOOTSTRAP_REQUIRED` (error code **129**) in a Metadata v13+ response.
-In-flight requests are not aborted; a fetch that was in flight is discarded.
-Seed addresses are resolved at dial time, so brokers that moved to new IPs
-behind the same names are found. `update_seed_brokers()` replaces the seed list
-at runtime.
+With the default `MetadataRecoveryStrategy::Rebootstrap`, the client drops its
+cluster view and rediscovers it from the bootstrap servers when:
 
-**Misrouted connections (KIP-1242).** A new connection to a broker the client
-learned from metadata sends the cluster ID and that broker's node ID in its
-`ApiVersions` request; a dial to a seed name sends neither. A broker whose
-cluster or node ID differs answers `REBOOTSTRAP_REQUIRED`: the connection is
-closed before it carries any other request, the dial fails with a retriable
-network error so the operation retries, and the client rebootstraps — at most
-once per metadata retry backoff maximum (1 s). A rebootstrap forgets the node
-IDs; the first cluster ID the client learned stays its identity, and metadata
-from another cluster is refused with `INCONSISTENT_CLUSTER_ID`. With
+- no known broker is reachable;
+- no metadata fetch has succeeded for the rebootstrap trigger (default 5 min);
+- a broker returns `REBOOTSTRAP_REQUIRED` (error code 129) in Metadata v13+.
+
+In-flight requests are not aborted; an in-flight metadata fetch is discarded.
+Seed names are resolved at dial time, so brokers that moved to new IPs are
+found. `update_seed_brokers()` replaces the seed list at runtime. With
+`bootstrap_resolve_timeout` set, `connect` waits up to that long for any seed
+name to resolve (KIP-909). A failed bootstrap names every address it tried.
+
+**Misrouted connections (KIP-1242).** A connection to a broker learned from
+metadata sends the cluster ID and node ID in `ApiVersions`; a seed dial sends
+neither. A broker whose IDs differ answers `REBOOTSTRAP_REQUIRED`: the
+connection closes before carrying any other request, the dial fails with a
+retriable error, and the client rebootstraps at most once per second. The
+first cluster ID learned stays the client's identity; metadata from another
+cluster is refused with `INCONSISTENT_CLUSTER_ID`. With
 `MetadataRecoveryStrategy::None` no IDs are sent.
 
-When a metadata response no longer lists a broker, its data connection leaves
-the pool and closes once idle.
-
-A failed bootstrap names every address it tried and keeps the last failure as
-the error's source. With `bootstrap_resolve_timeout` set, `connect` first waits
-up to that long for any seed name to resolve (KIP-909).
-
-Rebootstrap follows KIP-899, KIP-1102 and KIP-1242.
-
-## Producer Architecture
-
-### Send Path
+## Producer
 
 ```
   send / enqueue                 engine task (one per producer)          brokers
@@ -354,15 +247,13 @@ Rebootstrap follows KIP-899, KIP-1102 and KIP-1242.
                                            │ fail + epoch bump / split      │
 ```
 
-The engine owns every piece of send state — queues, producer identity,
-in-flight requests — and polls its requests inline, so a producer runs one task
-however many partitions it writes to. Each batch resolves by
-`created + delivery_timeout`, checked before every attempt and by the engine's
-timer; a flush only seals, it never blocks the engine.
+The engine owns all send state (queues, producer identity, in-flight
+requests) and polls its requests inline, so a producer runs one task however
+many partitions it writes to. Each batch resolves by
+`created + delivery_timeout`; a flush only seals batches and never blocks the
+engine.
 
-### Partitioning
-
-A keyed record goes where the Java client sends it — murmur2 of the key:
+A keyed record goes where the Java client sends it, murmur2 of the key:
 
 ```rust,compile
 use krafka::producer::murmur2;
@@ -372,108 +263,33 @@ fn partition_for(key: &[u8], partition_count: u32) -> i32 {
 }
 ```
 
-A keyless record sticks to one partition until `batch_size` bytes have gone
-to it, then a partition is chosen at random (KIP-794, partly: the choice is
-not weighted by broker queue sizes). With `partitioner_rack_aware` only
-partitions led in `client_rack` are chosen (KIP-1123).
+A keyless record sticks to one partition until `batch_size` bytes have gone to
+it, then moves to a random partition (KIP-794, without queue-size weighting).
+With `partitioner_rack_aware`, only partitions led in `client_rack` are chosen
+(KIP-1123).
 
-## Consumer Architecture
+## Consumer
 
-### Poll Path
+A `poll()` sends one Fetch per leader broker, concurrently, then decompresses
+and decodes the responses into `ConsumerRecord`s that slice the fetched
+buffers. Surplus records stay buffered for the next poll (see
+[Performance → Read-ahead](@/docs/performance.md#read-ahead)).
 
-```
-  User Code                     Consumer                     Broker
-      │                            │                            │
-      │  poll(timeout)             │                            │
-      │ ─────────────────────────> │                            │
-      │                            │                            │
-      │                 ┌──────────┴──────────┐                 │
-      │                 │ One Fetch per leader│                 │
-      │                 │ broker, concurrently│                 │
-      │                 └──────────┬──────────┘                 │
-      │                            │    FetchRequest            │
-      │                            │ ─────────────────────────> │
-      │                            │                            │
-      │                            │    FetchResponse           │
-      │                            │ <───────────────────────── │
-      │                 ┌──────────┴──────────┐                 │
-      │                 │ Decompress &        │                 │
-      │                 │ Decode Records      │                 │
-      │                 └──────────┬──────────┘                 │
-      │  Vec<ConsumerRecord>       │                            │
-      │ <───────────────────────── │                            │
-```
+**Fetch sessions (KIP-227).** With Fetch v7+, a per-broker
+`FetchSessionState` tracks the partitions registered in the broker's session.
+Each fetch sends only partitions whose offset or `max_bytes` changed, plus
+removed partitions in `forgotten_topics`, under the session ID and an
+incrementing session epoch. `FetchSessionIdNotFound` or
+`InvalidFetchSessionEpoch` resets the session and the next fetch is full. On
+rebalance, `unsubscribe()` and `close()`, each session is closed with a
+final-epoch fetch.
 
-### Fetch Sessions (KIP-227)
+**Group membership.** The default `GroupProtocol::Auto` runs the KIP-848
+consumer protocol where the coordinator serves it and the classic
+`JoinGroup`/`SyncGroup`/`Heartbeat` protocol otherwise. See
+[Consumer](@/docs/consumer.md).
 
-With Fetch v7+, the consumer uses incremental fetch sessions. A per-broker `FetchSessionState` tracks the partitions registered with the broker's session.
-On each `poll()`, the consumer computes a diff against the previous state:
-
-- **New/changed partitions** go in the `topics` field (only offset and `max_bytes` changes)
-- **Removed partitions** go in the `forgotten_topics` field
-- The `session_id` and incrementing `session_epoch` (a per-session epoch, not the partition
-  leader epoch) maintain session continuity
-
-If the broker returns `FetchSessionIdNotFound` or `InvalidFetchSessionEpoch`, the session is reset
-and the next poll sends a full fetch. On rebalance, `unsubscribe()` and `close()`, every session
-is closed on its broker with a final-epoch fetch carrying the consumer's fetch settings.
-
-### Consumer Group Protocol
-
-```
-  ┌────────────────────────────────────────────────────────────┐
-  │                    Consumer Group Lifecycle                 │
-  │                                                            │
-  │  ┌──────────┐    ┌──────────┐    ┌──────────┐              │
-  │  │ Unjoined │───>│ Joining  │───>│ Awaiting │              │
-  │  └──────────┘    └──────────┘    │   Sync   │              │
-  │       ▲                          └────┬─────┘              │
-  │       │                               │                    │
-  │       │                               ▼                    │
-  │       │          ┌──────────┐    ┌──────────┐              │
-  │       └──────────│ Preparing│<───│  Stable  │<─ Heartbeat  │
-  │                  │ Rebalance│    └──────────┘              │
-  │                  └──────────┘                              │
-  └────────────────────────────────────────────────────────────┘
-```
-
-## Performance Optimizations
-
-### Hot and cold paths
-
-`#[inline]` sits on the protocol primitives (varints, fixed-width integers),
-request and response headers, record encode and decode, murmur2, CRC32C and
-the partitioners. Every `KrafkaError` constructor is `#[cold]`, so error paths
-stay out of the hot code's layout.
-
-### Buffers
-
-- **Shared buffers**: `Bytes` for shared ownership. Decoded record keys,
-  values and header values are slices of the response buffer (uncompressed) or
-  of the decompressed buffer.
-- **One allocation per frame**: the reader reserves each response frame once,
-  at the size its length prefix declares.
-- **Owned on the way in**: `Record::new` and its builders take
-  `impl Into<Bytes>`, so a `Vec<u8>`, `String` or `Bytes` value moves into the
-  record without a copy; it is copied once, into the batch.
-
-### Header-first decoding
-
-A record batch's 61-byte header is parsed before anything else. The consumer
-skips aborted transactional batches from the header alone, without
-decompressing them; other batches are CRC-checked, decompressed and decoded
-into records that slice the buffer.
-
-### Allocation caps
-
-A length decoded from the wire is checked against `MAX_DECODE_ARRAY_LEN`
-(100,000) before it is used, and a `Vec` is pre-sized to at most the bytes
-left in the buffer — every element takes at least one byte — so a hostile
-length cannot reserve memory the response does not contain.
-
-## Error Handling
-
-### Error Hierarchy
+## Errors
 
 ```rust
 pub enum KrafkaError {
@@ -495,48 +311,23 @@ pub enum KrafkaError {
 }
 ```
 
-`is_retriable()`, `requires_abort()` and `is_fatal()` classify any of them; see
-[Error Handling](@/docs/errors.md).
+`is_retriable()`, `requires_abort()` and `is_fatal()` classify any error.
+Retriable errors are transport failures and broker codes Kafka marks
+retriable; the clients retry them inside their deadline, refreshing the leader
+or coordinator first on `NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE` or
+`NOT_COORDINATOR`. See [Error Handling](@/docs/errors.md).
 
-### Retriable Errors
+## Concurrency
 
-`is_retriable()` is true for transport failures and for broker codes Kafka
-marks retriable. The clients retry them inside their deadline, refreshing
-the leader or coordinator first when the code says the cached one is wrong
-(`NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`, `NOT_COORDINATOR`).
-
-## Thread Safety
-
-The client types are `Send + Sync`:
-
-- `Producer`: `Send + Sync` - can be shared across tasks
-- `Consumer`: `Send + Sync` - can be shared across tasks
-- `ShareConsumer`: `Send + Sync` - can be shared across tasks (needs a Kafka 4.2+ broker)
-- `AdminClient`: `Send + Sync` - can be shared across tasks
-
-Shared state sits behind locks, atomics for flags such as the closed state, and `Arc` for what background tasks
-share with the client (the group coordinator with its heartbeat task, the
-producer with its engine). The connection pool's lookups take a read lock;
+`Producer`, `TransactionalProducer`, `Consumer`, `ShareConsumer` and
+`AdminClient` are `Send + Sync` and can be shared across tasks. Shared state
+sits behind locks, atomics (for flags such as closed) and `Arc` (for what
+background tasks share with the client: the group coordinator with its
+heartbeat task, the producer with its engine). Pool lookups take a read lock;
 dials run in their own task with no lock held.
 
-## Benchmarks
-
-Criterion benchmarks in `benches/`:
-
-- **`producer.rs`**: record batch encoding (1–1000 records), every codec,
-  murmur2, varints, encode/decode round trip, keyed and round-robin
-  partitioning
-- **`consumer.rs`**: record batch decoding, decompression per codec, record
-  iteration, and full decode against a header-only peek
-- **`protocol.rs`**: primitives, varints, CRC32C, request headers, error-code
-  and API-key conversions
-- **`send_path.rs`**, **`consume_path.rs`** (features `test-broker` and
-  `zstd`): the whole send and consume paths against the in-process fake
-  broker, including LZ4, Zstd, 32-partition, 16-header, TLS, typed and
-  subscriber shapes. They are a regression gate (`just bench-check`), not a
-  source of absolute numbers.
-
-```bash
-cargo bench
-cargo bench --bench send_path --features test-broker,zstd
-```
+Hot-path functions (protocol primitives, headers, record encode and decode,
+murmur2, CRC32C, the partitioners) are `#[inline]`; every `KrafkaError`
+constructor is `#[cold]`. Buffer and allocation behaviour is measured in
+[Performance](@/docs/performance.md#buffers-and-allocations); wire-level limits
+are in [Protocol → Protocol safety](@/docs/protocol.md#protocol-safety).
