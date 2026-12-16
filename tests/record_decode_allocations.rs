@@ -3,6 +3,9 @@
 //!
 //! - Decoding 1000 uncompressed 100-byte records allocates fewer than one
 //!   block per record, and a decoded value is a view into the fetched buffer.
+//! - Decoding records with 16 headers each and converting them to consumer
+//!   `Headers` costs at most one more block per record than the same records
+//!   without headers, and every header key is a view into the fetched buffer.
 //! - Reading a 16 MiB response frame reserves the frame once.
 //!
 //! Run: `cargo test --features internal --test record_decode_allocations -- --nocapture`
@@ -110,6 +113,80 @@ fn uncompressed_decode_allocates_less_than_once_per_record_and_shares_the_buffer
     assert!(
         copies >= N,
         "the allocation counter missed the planted payload copies"
+    );
+}
+
+/// Decode `encoded` and convert every record's headers as the fetch path
+/// does; return the allocations it took and the converted headers.
+fn decode_with_headers(encoded: &Bytes) -> (Vec<krafka::Headers>, usize) {
+    let (headers, allocs, _) = measure(|| {
+        let mut buf = encoded.clone();
+        let batch = RecordBatch::decode(&mut buf).unwrap();
+        batch
+            .records
+            .into_iter()
+            .map(|r| krafka::__private::headers_from_wire(r.headers))
+            .collect::<Vec<_>>()
+    });
+    (headers, allocs)
+}
+
+#[test]
+fn header_keys_cost_no_allocation_and_point_into_the_fetch() {
+    const N: usize = 1000;
+    const HEADERS: usize = 16;
+    let keys: Vec<String> = (0..HEADERS).map(|i| format!("header-key-{i:02}")).collect();
+    let mut plain = RecordBatchBuilder::new();
+    let mut with_headers = RecordBatchBuilder::new();
+    for i in 0..N {
+        plain = plain.add_record(Some(format!("key-{i}")), Some(vec![b'v'; 100]));
+        let headers: Vec<(Bytes, Option<Bytes>)> = keys
+            .iter()
+            .map(|k| (Bytes::from(k.clone()), Some(Bytes::from_static(b"value"))))
+            .collect();
+        with_headers = with_headers.add_record_with_headers(
+            Some(format!("key-{i}")),
+            Some(vec![b'v'; 100]),
+            headers,
+        );
+    }
+    let plain: Bytes = plain.build().encode().unwrap();
+    let encoded: Bytes = with_headers.build().encode().unwrap();
+
+    let (_, base) = decode_with_headers(&plain);
+    let (headers, allocs) = decode_with_headers(&encoded);
+    let per_record = (allocs - base) as f64 / N as f64;
+    eprintln!(
+        "{N} records with {HEADERS} headers: {allocs} allocations, {base} without headers \
+         ({per_record:.2} more per record)"
+    );
+    assert!(
+        allocs <= base + N,
+        "{per_record:.2} allocations per record for {HEADERS} headers"
+    );
+
+    let range = encoded.as_ptr() as usize..encoded.as_ptr() as usize + encoded.len();
+    for record in &headers {
+        assert_eq!(record.len(), HEADERS);
+        for (key, value) in record {
+            let ptr = key.as_ptr() as usize;
+            assert!(
+                range.contains(&ptr) && range.contains(&(ptr + key.len() - 1)),
+                "header key {key} was copied"
+            );
+            assert_eq!(value.map(|v| &v[..]), Some(&b"value"[..]));
+        }
+    }
+    let (_, copies, _) = measure(|| {
+        for record in &headers {
+            for (key, _) in record {
+                std::hint::black_box(key.to_string());
+            }
+        }
+    });
+    assert!(
+        copies >= N * HEADERS,
+        "the allocation counter missed the planted key copies"
     );
 }
 

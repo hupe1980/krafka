@@ -482,7 +482,7 @@ let owned = message.detach();
 if let Some(record) = consumer.recv().await? {
     let value: Option<&str> = record.value_str();
     let key = record.key.clone(); // Option<bytes::Bytes>
-    let trace = record.header_str("traceparent");
+    let trace = record.headers.get_str("traceparent");
     let (topic, partition, offset) = (record.topic.clone(), record.partition, record.offset);
 }
 ```
@@ -507,9 +507,11 @@ let record = Record::new("orders", "created")
 let headers: &Headers = &record.headers;
 ```
 
-`Headers` is `Vec<(String, Option<Bytes>)>`, the same type on a produced
-`Record` and a `ConsumerRecord`: order and duplicate keys are kept, and `None`
-is a null value, distinct from an empty one.
+`Headers` is the same type on a produced `Record` and a `ConsumerRecord`:
+order and duplicate keys are kept, and `None` is a null value, distinct from an
+empty one. `get` and `get_str` return the last header with a key, as Java's
+`lastHeader` does; `get_all` returns every one, and iterating yields
+`(&str, Option<&Bytes>)`. A consumed key points into the fetched bytes.
 
 ### rdkafka error codes → `KrafkaError` predicates
 

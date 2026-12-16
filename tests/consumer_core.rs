@@ -1759,10 +1759,7 @@ impl krafka::serdes::Serializer<Order> for Tagged {
         headers: &mut krafka::Headers,
         value: &Order,
     ) -> krafka::Result<bytes::Bytes> {
-        headers.push((
-            "content-type".into(),
-            Some(bytes::Bytes::from_static(b"json")),
-        ));
+        headers.insert("content-type", Some(bytes::Bytes::from_static(b"json")));
         Json::new().serialize(topic, headers, value)
     }
 }
@@ -1835,7 +1832,7 @@ async fn typed_records_round_trip_and_json_errors_stay_retryable() {
     let headers: Vec<(&str, Option<&[u8]>)> = first
         .headers
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .map(|(k, v)| (k, v.map(|v| &v[..])))
         .collect();
     assert_eq!(
         headers,
@@ -2105,4 +2102,251 @@ async fn auto_members_on_the_consumer_protocol_never_share_a_partition() {
     assert_eq!(b.group_protocol(), Some(GroupProtocol::Consumer));
     a.close().await.unwrap();
     b.close().await.unwrap();
+}
+
+// ── recv hands out buffered records without the full poll path ─────────
+
+const PROTOCOLS: [GroupProtocol; 2] = [GroupProtocol::Classic, GroupProtocol::Consumer];
+
+/// A member of `group` on `protocol`, subscribed to the one-partition
+/// `topic` holding `n` records, with records buffered after one `recv`.
+async fn buffered_member(
+    broker: &FakeBroker,
+    group: &str,
+    protocol: GroupProtocol,
+    topic: &str,
+    n: usize,
+    events: Events,
+) -> (Consumer, krafka::ConsumerRecord) {
+    broker.create_topic(topic, 1);
+    produce_to(broker, topic, 0, n).await;
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer(group)
+        .group_protocol(protocol)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .enable_auto_commit(false)
+        .max_poll_interval(Duration::from_secs(2))
+        .heartbeat_interval(Duration::from_millis(300))
+        .rebalance_listener(events)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe([topic]).await.unwrap();
+    let first = recv_n(&consumer, 1).await.remove(0);
+    (consumer, first)
+}
+
+/// Every `recv` moves the position past exactly the record it returns,
+/// whether it came from the buffer or from a fetch. Negative control: the
+/// `recv-batch-position` plant moves the position past the whole buffer.
+#[tokio::test]
+async fn recv_moves_the_position_one_record_at_a_time() {
+    for protocol in PROTOCOLS {
+        let broker = FakeBroker::start().await.unwrap();
+        let (consumer, first) =
+            buffered_member(&broker, "fp-pos", protocol, "fp", 30, Events::default()).await;
+        assert_eq!(first.offset, 0);
+        assert_eq!(
+            consumer.position("fp", 0).await,
+            Some(1),
+            "{protocol:?}: the position is past the returned record only"
+        );
+        for expected in 1..30 {
+            let record = recv_n(&consumer, 1).await.remove(0);
+            assert_eq!(record.offset, expected, "{protocol:?}: no record skipped");
+            assert_eq!(
+                consumer.position("fp", 0).await,
+                Some(expected + 1),
+                "{protocol:?}: the position is past the returned record only"
+            );
+        }
+        consumer.close().await.unwrap();
+    }
+}
+
+/// A seek while a typed `recv` decodes a buffered record: the record of the
+/// old position is not returned, the seeked one is. Negative control: the
+/// `recv-version-check` plant hands the record out without the version check.
+#[tokio::test]
+async fn a_seek_during_a_typed_recv_discards_the_record_in_flight() {
+    struct BlockSecond {
+        calls: AtomicUsize,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl krafka::serdes::TypedDeserializer for BlockSecond {
+        type Output = bytes::Bytes;
+        async fn deserialize(
+            &self,
+            _: &str,
+            _: &krafka::Headers,
+            bytes: bytes::Bytes,
+            _: bool,
+        ) -> krafka::Result<bytes::Bytes> {
+            if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(bytes)
+        }
+    }
+
+    for protocol in PROTOCOLS {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.create_topic("fp", 1);
+        produce_to(&broker, "fp", 0, 30).await;
+        let consumer = tracking_member(&broker, "fp-seek", protocol, None).await;
+        consumer.subscribe(["fp"]).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let typed = consumer.typed(
+            Ok,
+            BlockSecond {
+                calls: AtomicUsize::new(0),
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        let first = tokio::time::timeout(Duration::from_secs(10), typed.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.offset, 0);
+        let recv = typed.recv();
+        tokio::pin!(recv);
+        tokio::select! {
+            () = entered.notified() => {}
+            result = &mut recv => panic!("{protocol:?}: returned before decoding: {result:?}"),
+            () = tokio::time::sleep(T) => panic!("{protocol:?}: the decoder did not start"),
+        }
+        typed.consumer().seek("fp", 0, 20).await.unwrap();
+        release.notify_one();
+        let record = tokio::time::timeout(Duration::from_secs(10), recv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.offset, 20,
+            "{protocol:?}: the record of the old position was handed out"
+        );
+        assert_eq!(typed.consumer().position("fp", 0).await, Some(21));
+        typed.consumer().close().await.unwrap();
+    }
+}
+
+/// A member that stalls past `max_poll_interval` with records buffered: the
+/// next `recv` reports the loss before it returns a record. Negative
+/// control: the `recv-fast-liveness` plant takes the fast path with group
+/// work due, and the buffered record comes back before the loss.
+#[tokio::test]
+async fn recv_after_a_stall_reports_the_loss_before_a_buffered_record() {
+    for protocol in PROTOCOLS {
+        let broker = FakeBroker::start().await.unwrap();
+        let events = Events::default();
+        let (consumer, _) =
+            buffered_member(&broker, "fp-stall", protocol, "fp", 50, events.clone()).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let _ = recv_n(&consumer, 1).await;
+        assert_eq!(
+            events.count("lost"),
+            1,
+            "{protocol:?}: the loss is reported before a record is returned"
+        );
+        consumer.close().await.unwrap();
+    }
+}
+
+/// A member that calls `recv` more often than `max_poll_interval`, served
+/// from the buffer the whole time, stays in the group. Negative control:
+/// the `recv-no-note-poll` plant leaves the poll unrecorded on the fast path,
+/// and the member expires.
+#[tokio::test]
+async fn a_member_served_from_the_buffer_does_not_expire() {
+    for protocol in PROTOCOLS {
+        let broker = FakeBroker::start().await.unwrap();
+        let events = Events::default();
+        let (consumer, _) =
+            buffered_member(&broker, "fp-live", protocol, "fp", 50, events.clone()).await;
+        let fetches = broker.request_count(ApiKey::Fetch);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) {
+            let _ = recv_n(&consumer, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(events.count("lost"), 0, "{protocol:?}: the member stayed");
+        let age = consumer.metrics().consumer.last_poll_age;
+        assert!(
+            age < Duration::from_secs(1),
+            "{protocol:?}: a recv from the buffer counts as a poll: {age:?}"
+        );
+        assert!(consumer.health().is_live(), "{protocol:?}: still live");
+        assert_eq!(
+            broker.request_count(ApiKey::Fetch),
+            fetches,
+            "{protocol:?}: every record came from the buffer"
+        );
+        consumer.close().await.unwrap();
+    }
+}
+
+/// Headers survive produce and consume as written: order, duplicate keys,
+/// null and empty values. Negative controls: the `header-merge` and
+/// `header-null-empty` plants.
+#[tokio::test]
+async fn headers_round_trip_with_order_duplicates_and_nulls() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("hdr", 1);
+    let producer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .build()
+        .await
+        .unwrap();
+    let _ = producer
+        .send(
+            krafka::Record::new("hdr", "v")
+                .header("k", "1")
+                .null_header("k")
+                .header("empty", bytes::Bytes::new())
+                .header(String::from("k"), "2"),
+        )
+        .await
+        .unwrap();
+    producer.close().await.unwrap();
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("hdr", vec![0]).await.unwrap();
+    let record = recv_n(&consumer, 1).await.remove(0);
+    let one = bytes::Bytes::from_static(b"1");
+    let two = bytes::Bytes::from_static(b"2");
+    let empty = bytes::Bytes::new();
+    assert_eq!(
+        record.headers.iter().collect::<Vec<_>>(),
+        [
+            ("k", Some(&one)),
+            ("k", None),
+            ("empty", Some(&empty)),
+            ("k", Some(&two)),
+        ]
+    );
+    assert_eq!(record.headers.get_str("k"), Some("2"));
+    assert_eq!(record.headers.get("empty"), Some(Some(&empty)));
+    consumer.close().await.unwrap();
 }

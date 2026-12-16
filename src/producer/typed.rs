@@ -138,14 +138,14 @@ impl<'a, K: ?Sized, V: ?Sized> TypedRecord<'a, K, V> {
     }
 
     /// Append a header. Headers set here come before any the serializers add.
-    pub fn header(mut self, key: impl Into<String>, value: impl Into<Bytes>) -> Self {
-        self.headers.push((key.into(), Some(value.into())));
+    pub fn header(mut self, key: impl Into<crate::HeaderKey>, value: impl Into<Bytes>) -> Self {
+        self.headers.insert(key, Some(value.into()));
         self
     }
 
     /// Append a header with a null value.
-    pub fn null_header(mut self, key: impl Into<String>) -> Self {
-        self.headers.push((key.into(), None));
+    pub fn null_header(mut self, key: impl Into<crate::HeaderKey>) -> Self {
+        self.headers.insert(key, None);
         self
     }
 

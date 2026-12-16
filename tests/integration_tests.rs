@@ -1330,7 +1330,7 @@ async fn test_message_headers() {
     let metadata = producer
         .send({
             let mut r = krafka::Record::new(topic, "header-value").key("header-key");
-            r.headers = headers;
+            r.headers = headers.into();
             r
         })
         .await
@@ -1361,7 +1361,7 @@ async fn test_message_headers() {
     let record = &records[0];
 
     // Verify headers are present
-    assert!(record.header("trace-id").is_some());
+    assert!(record.headers.get("trace-id").is_some());
     consumer.close().await.expect("consumer close");
 }
 
@@ -1582,13 +1582,19 @@ async fn test_tombstone_round_trip_on_compacted_topic() {
     assert!(tombstone.is_tombstone());
 
     // Header nullness survives the broker too.
-    assert_eq!(tombstone.headers[0].0, "X-Reason");
     assert_eq!(
-        tombstone.headers[0].1.as_deref(),
+        tombstone.headers.iter().collect::<Vec<_>>()[0].0,
+        "X-Reason"
+    );
+    assert_eq!(
+        tombstone.headers.get("X-Reason").flatten().map(|v| &v[..]),
         Some(&b"gdpr-erasure"[..])
     );
-    assert_eq!(tombstone.headers[1].0, "X-Flag");
-    assert_eq!(tombstone.headers[1].1, None);
+    assert_eq!(tombstone.headers.iter().collect::<Vec<_>>()[1].0, "X-Flag");
+    assert_eq!(
+        tombstone.headers.iter().collect::<Vec<_>>()[1].1.cloned(),
+        None
+    );
 
     consumer.close().await.expect("consumer close");
 }

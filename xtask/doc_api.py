@@ -105,6 +105,9 @@ REMOVED = {
     # Renamed to `Raw` and `Utf8`, which encode and decode.
     "BytesSerializer",
     "StringSerializer",
+    # `Headers` lookups replace the `ConsumerRecord` helpers.
+    "header_str",
+    "headers_by_key",
 }
 
 

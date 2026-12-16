@@ -162,6 +162,7 @@ mod client;
 pub mod consumer;
 pub mod dlq;
 pub mod error;
+pub mod headers;
 /// Minimal async HTTP/1.1 client used by the OIDC token provider.
 ///
 /// Compiled only when `oauth-oidc` is enabled. This is an implementation
@@ -209,6 +210,11 @@ pub mod __private {
     /// The wire-protocol layer.
     pub mod protocol {
         pub use crate::protocol::*;
+    }
+    /// Wire headers to consumer [`Headers`](crate::Headers), as the fetch
+    /// path converts them.
+    pub fn headers_from_wire(headers: Vec<crate::protocol::RecordHeader>) -> crate::Headers {
+        crate::Headers::from_wire(headers)
     }
     /// Connections and the pool.
     pub mod network {
@@ -282,6 +288,7 @@ pub mod prelude {
 pub use client::{CloseOptions, GroupMembershipOperation, Kafka, KafkaBuilder};
 pub use consumer::{ConsumerRecord, TimestampType};
 pub use error::{KrafkaError, ProtocolErrorKind, Result};
+pub use headers::{HeaderKey, Headers};
 pub use metadata::{BrokerInfo, MetadataRecoveryStrategy, PartitionInfo, TopicInfo};
 pub use network::ProxyConfig;
 pub use producer::Record;
@@ -300,10 +307,6 @@ pub type Offset = i64;
 
 /// Kafka timestamp (milliseconds since epoch).
 pub type Timestamp = i64;
-
-/// Record headers, the same type on produce and consume: keys in order,
-/// duplicates kept, and `None` for a null value (distinct from an empty one).
-pub type Headers = Vec<(String, Option<bytes::Bytes>)>;
 
 /// Doctest-only guard: each snippet names an item that is not part of the
 /// public API and must not compile.

@@ -37,6 +37,12 @@ insertion order, an OpenTelemetry name in the default rendering, a lost
 member reported as stable, and a producer fatal error cleared from health.
 The `lib` suite runs the crate's unit tests.
 
+Consume-path plants: a fast-path `recv` that moves the position past the
+whole buffer, hands out a record without its version check, runs with group
+work due, or leaves the poll unrecorded; a header key copied into its own
+allocation, headers with one key merged, and a null header value turned
+empty.
+
 Cancel-safety plants: the send path's drop guard not reporting a cancelled
 send, an `enqueue` that appends before its last await, a consumer `poll` that
 moves the position before returning, a share `poll` that takes records before
@@ -72,6 +78,7 @@ class Plant:
     test: str  # the test that must fail
     expect: str  # text its failure must contain
     seeds: str | None = None  # simulation seed range, when not the default
+    features: str = "test-broker"  # cargo features the suite needs
 
 
 PLANTS = {
@@ -111,6 +118,14 @@ PLANTS = {
     "otel-default": Plant("lib", "metrics::tests::the_default_rendering_has_no_opentelemetry_name", "an OpenTelemetry name in the default rendering"),
     "stable-after-loss": Plant("consumer_core", "a_stalled_classic_member_leaves_and_rejoins", "health after the stall"),
     "fatal-cleared": Plant("operator_metrics", "a_producer_fatal_error_is_not_live", "the fatal error stays set"),
+    "recv-batch-position": Plant("consumer_core", "recv_moves_the_position_one_record_at_a_time", "the position is past the returned record only"),
+    "recv-version-check": Plant("consumer_core", "a_seek_during_a_typed_recv_discards_the_record_in_flight", "the record of the old position was handed out"),
+    "recv-fast-liveness": Plant("consumer_core", "recv_after_a_stall_reports_the_loss_before_a_buffered_record", "the loss is reported before a record is returned"),
+    "recv-no-note-poll": Plant("consumer_core", "a_member_served_from_the_buffer_does_not_expire", "the member stayed"),
+    "recv-no-poll-age": Plant("consumer_core", "a_member_served_from_the_buffer_does_not_expire", "a recv from the buffer counts as a poll"),
+    "header-key-string": Plant("record_decode_allocations", "header_keys_cost_no_allocation_and_point_into_the_fetch", "allocations per record for 16 headers", features="internal"),
+    "header-merge": Plant("consumer_core", "headers_round_trip_with_order_duplicates_and_nulls", "left: ["),
+    "header-null-empty": Plant("consumer_core", "headers_round_trip_with_order_duplicates_and_nulls", "left: ["),
     "auto-fallback": Plant("kip848_coordinator_move", "an_auto_member_fails_rather_than_switch_protocol_when_its_coordinator_loses_kip848", "never failed after its coordinator lost KIP-848"),
 }
 
@@ -122,7 +137,7 @@ CALIBRATION_ONLY = {"gate-slowdown"}
 def cargo_test(copy: Path, env: dict[str, str], plant: Plant) -> subprocess.CompletedProcess[str]:
     target = ["--lib"] if plant.suite == "lib" else ["--test", plant.suite]
     return subprocess.run(
-        ["cargo", "test", "--quiet", "--features", "test-broker", *target,
+        ["cargo", "test", "--quiet", "--features", plant.features, *target,
          "--", "--exact", plant.test, "--nocapture"],
         cwd=copy,
         env=env,

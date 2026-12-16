@@ -733,7 +733,13 @@ async fn consume_with_error_handling(consumer: &Consumer) -> krafka::Result<()> 
 
 ### Streaming with `recv()`
 
-`recv()` returns the records `poll()` would, one at a time, in the same order:
+`recv()` returns the records `poll()` would, one at a time, in the same order.
+When records are already fetched and no group work is due (a rebalance, a lost
+or expired membership, a pattern or subscription refresh, an auto-commit),
+`recv()` hands out the next one at once, without a fetch, group maintenance or
+a `poll` span, and counts it as a poll for `max_poll_interval`. Otherwise it
+runs the same path as `poll()`. Either way the position moves past the record
+it returns and nothing else. It returns:
 
 - `Ok(Some(record))` — a record;
 - `Ok(None)` — the consumer was closed;

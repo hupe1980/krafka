@@ -84,6 +84,32 @@ are a record builder, which also sets headers, partition and timestamp:
 `ConsumerStream` has an item type parameter, `ConsumerStream<'a, T = ConsumerRecord>`;
 code that names the type without it still compiles.
 
+### Record headers
+
+`Headers` is a type rather than `Vec<(String, Option<Bytes>)>`. Consumed
+header keys point into the fetched bytes instead of being copied.
+
+| Before | Now |
+|---|---|
+| `headers.push(("k".to_string(), Some(v)))` | `headers.insert("k", Some(v))` |
+| `for (k, v) in &headers` (`&String`, `&Option<Bytes>`) | `for (k, v) in &headers` (`&str`, `Option<&Bytes>`) |
+| `headers[i]`, `headers.iter().find(..)` | `headers.get(k)`, `get_str(k)`, `get_all(k)`, `iter()` |
+| `record.header(k)`, `header_str(k)` | `record.headers.get(k)`, `get_str(k)` |
+| `record.headers_by_key(k)` | `record.headers.get_all(k)` |
+| `let h: Headers = vec![..]` | `Headers::from(vec![..])` or `.collect()` |
+
+`get` and `get_str` return the last header with the key, as Java's
+`lastHeader` does; `record.header` returned the first. `insert` appends.
+`Record::header` and `null_header` take a `&'static str` or a `String` key,
+without copying it; pass `key.to_owned()` for a borrowed one. The
+[`headers` example](https://github.com/hupe1980/krafka/blob/main/examples/headers.rs)
+runs the whole round trip.
+
+The `polls` counter, `empty_polls`, the poll latency and the `poll` span
+count `poll` calls and the `recv` calls that run the full poll path. A
+`recv` that returns an already fetched record counts as a poll for
+`max_poll_interval` but adds none of them.
+
 ### Admin: `create_topics`
 
 `create_topics` returns a `Result<CreatedTopic>` per topic, with the topic ID,

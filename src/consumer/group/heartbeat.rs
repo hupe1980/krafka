@@ -43,7 +43,12 @@ impl PollTracker {
 
     /// Record that the application has just called `poll()`.
     pub(crate) fn note_poll(&self) {
-        *self.last_poll.lock() = tokio::time::Instant::now();
+        self.note_poll_at(tokio::time::Instant::now());
+    }
+
+    /// Record that the application called `poll()` at `now`.
+    pub(crate) fn note_poll_at(&self, now: tokio::time::Instant) {
+        *self.last_poll.lock() = now;
     }
 
     /// Time since the last `poll()`.

@@ -1,0 +1,13 @@
+--- a/src/headers.rs
++++ b/src/headers.rs
+@@ -193,7 +193,9 @@
+     /// Append a header. An existing header with the same key is kept.
+     #[inline]
+     pub fn insert(&mut self, key: impl Into<HeaderKey>, value: Option<Bytes>) {
+-        self.0.push((key.into(), value));
++        let key = key.into();
++        self.0.retain(|(k, _)| *k != key);
++        self.0.push((key, value));
+     }
+ 
+     /// The headers as stored, for encoding.

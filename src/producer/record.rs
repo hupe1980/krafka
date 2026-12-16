@@ -65,7 +65,7 @@ impl Record {
             key: None,
             value: Some(value.into()),
             timestamp: None,
-            headers: Vec::new(),
+            headers: crate::Headers::new(),
         }
     }
 
@@ -100,7 +100,7 @@ impl Record {
             key: Some(key.into()),
             value: None,
             timestamp: None,
-            headers: Vec::new(),
+            headers: crate::Headers::new(),
         }
     }
 
@@ -147,9 +147,10 @@ impl Record {
     ///
     /// Duplicate keys are allowed and preserved in insertion order. Use
     /// [`null_header`](Self::null_header) for a header whose value is
-    /// *null* rather than zero-length.
-    pub fn header(mut self, key: impl Into<String>, value: impl Into<Bytes>) -> Self {
-        self.headers.push((key.into(), Some(value.into())));
+    /// *null* rather than zero-length. A `&'static str` or `String` key is
+    /// not copied.
+    pub fn header(mut self, key: impl Into<crate::HeaderKey>, value: impl Into<Bytes>) -> Self {
+        self.headers.insert(key, Some(value.into()));
         self
     }
 
@@ -159,8 +160,8 @@ impl Record {
     /// zero-length one, and some ecosystems use a null-valued header as a bare
     /// flag. `header(k, Bytes::new())` produces the zero-length form
     /// instead.
-    pub fn null_header(mut self, key: impl Into<String>) -> Self {
-        self.headers.push((key.into(), None));
+    pub fn null_header(mut self, key: impl Into<crate::HeaderKey>) -> Self {
+        self.headers.insert(key, None);
         self
     }
 
@@ -171,7 +172,7 @@ impl Record {
     /// use krafka::{Headers, Record};
     ///
     /// let mut headers = Headers::new();
-    /// headers.push(("trace".into(), Some("abc".into())));
+    /// headers.insert("trace", Some("abc".into()));
     /// let record = Record::new("orders", "v").key("order-1").headers(headers);
     /// assert_eq!(record.headers.len(), 1);
     /// ```
@@ -466,7 +467,7 @@ impl RoutedRecord {
             key: None,
             value: None,
             timestamp: None,
-            headers: Vec::new(),
+            headers: crate::Headers::new(),
         }
     }
 
@@ -629,8 +630,8 @@ mod tests {
             .header("h2", b"v2".to_vec());
 
         assert_eq!(record.headers.len(), 2);
-        assert_eq!(record.headers[0].0, "h1");
-        assert_eq!(record.headers[1].0, "h2");
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[0].0, "h1");
+        assert_eq!(record.headers.iter().collect::<Vec<_>>()[1].0, "h2");
     }
 
     #[test]
@@ -677,7 +678,7 @@ mod tests {
         assert_eq!(routed.record.value, Some(Bytes::from_static(b"hello")));
         assert_eq!(routed.record.timestamp, Some(1234));
         assert_eq!(routed.record.headers.len(), 1);
-        assert_eq!(routed.record.headers[0].0, "h1");
+        assert_eq!(routed.record.headers.iter().collect::<Vec<_>>()[0].0, "h1");
     }
 
     // ── Tombstones: null value is not empty value ────────────────
@@ -753,9 +754,8 @@ mod tests {
             .null_header("flag")
             .header("empty", Bytes::new());
 
-        assert_eq!(record.headers[0], ("flag".to_string(), None));
-        assert_eq!(record.headers[1], ("empty".to_string(), Some(Bytes::new())));
-        assert_ne!(record.headers[0].1, record.headers[1].1);
+        let headers: Vec<_> = record.headers.iter().collect();
+        assert_eq!(headers, [("flag", None), ("empty", Some(&Bytes::new()))]);
     }
 
     /// A tombstone must survive validation — it is a legal record, and an
@@ -778,7 +778,12 @@ mod tests {
 
         assert_eq!(routed.record.value, None);
         assert_eq!(routed.record.key, Some(Bytes::from_static(b"k")));
-        assert_eq!(routed.record.headers[0].1, None);
+        assert_eq!(
+            routed.record.headers.iter().collect::<Vec<_>>()[0]
+                .1
+                .cloned(),
+            None
+        );
     }
 
     /// The end of the produce path: a routed tombstone must encode as a `-1`

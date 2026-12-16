@@ -8,7 +8,7 @@
 //! | Span | Target | Level | Opened |
 //! |---|---|---|---|
 //! | `send` | `krafka::producer` | `DEBUG` | once per record |
-//! | `poll` | `krafka::consumer` | `INFO` | once per `poll`/`recv` |
+//! | `poll` | `krafka::consumer` | `INFO` | once per `poll`, and per `recv` that runs the full poll path |
 //! | `commit` | `krafka::consumer` | `INFO` | once per commit |
 //! | `rebalance` | `krafka::consumer` | `INFO` | once per assignment change |
 //! | `Kafka {api}` | `krafka::network` | `DEBUG` | once per request awaiting a reply |
@@ -86,8 +86,9 @@ pub(crate) fn send_span(topic: &str, client_id: &str, key: Option<&[u8]>, tombst
     )
 }
 
-/// One `poll` span per `poll`/`recv` of a consumer or share consumer. Name
-/// it after its topic with [`record_destination`].
+/// One `poll` span per `poll` of a consumer or share consumer, and per
+/// `recv` that runs the full poll path. Name it after its topic with
+/// [`record_destination`].
 #[inline]
 pub(crate) fn poll_span(group: Option<&str>, client_id: &str) -> Span {
     tracing::info_span!(

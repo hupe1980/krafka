@@ -258,7 +258,7 @@ impl Drop for SendObligation<'_> {
             &self.topic,
             UNKNOWN_PARTITION,
             Err(&error),
-            &Vec::new(),
+            &crate::Headers::new(),
             &mut context,
         );
     }

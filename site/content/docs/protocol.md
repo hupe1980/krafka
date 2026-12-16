@@ -91,12 +91,12 @@ The tested images below do not establish compatibility with hosted services.
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
 |---|---|---|---|---|---|---|---|---|
-| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
-| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
-| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
-| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
-| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
-| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `apache/kafka-native:3.9.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
+| `apache/kafka:4.0.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
+| `apache/kafka:4.1.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
+| `apache/kafka:4.2.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
+| `apache/kafka:4.3.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
+| `apache/kafka:4.4.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
 | `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
 | `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
 | `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-16 |

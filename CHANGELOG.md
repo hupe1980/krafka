@@ -56,6 +56,22 @@ not a complete record.
   protocol where the coordinator serves it (Kafka 4.0+), classic otherwise.
   Keep classic with `.group_protocol(GroupProtocol::Classic)`.
 
+- `Headers` is a type, no longer `Vec<(String, Option<Bytes>)>`. Its keys
+  are `HeaderKey`s that borrow the fetched bytes. `iter()` and `&headers`
+  yield `(&str, Option<&Bytes>)`. Use `insert(key, value)` instead of
+  `push((key, value))`, `get`, `get_str` and `get_all` for lookups, and
+  `Headers::from(vec)` or `collect()` to build from pairs.
+  `Record::header`, `Record::null_header`, `TypedRecord::header` and
+  `TypedRecord::null_header` take `impl Into<HeaderKey>` (`&'static str` or
+  `String`). `ConsumerRecord::header`, `header_str` and `headers_by_key` are
+  removed: use `record.headers.get`, `get_str` and `get_all`. `get` and
+  `get_str` return the last header with the key, where `header` returned the
+  first.
+
+- The `polls` and `empty_polls` counters, the poll latency and the `poll`
+  span count `poll` calls and the `recv` calls that run the full poll path;
+  a `recv` served from the buffer adds none of them.
+
 ### Added
 
 - Python bindings: the `krafka` package on PyPI, an asyncio API over this
@@ -141,6 +157,14 @@ not a complete record.
 
 - `Metrics::prometheus_text_with(Naming::OpenTelemetry)` renders the
   OpenTelemetry messaging client metrics.
+
+### Changed
+
+- `recv`, a typed `recv` and the streams hand out an already fetched record
+  without a fetch, group maintenance or a `poll` span when no group work is
+  due, and the poll path decodes a full `max_poll_records` for them.
+  Consumed header keys are no longer copied: 16 headers cost one allocation
+  per record instead of 18.
 
 ### Fixed
 

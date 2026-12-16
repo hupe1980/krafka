@@ -1,0 +1,13 @@
+diff --git a/src/consumer/mod.rs b/src/consumer/mod.rs
+index ae4357b..012413e 100644
+--- a/src/consumer/mod.rs
++++ b/src/consumer/mod.rs
+@@ -928,7 +928,7 @@ impl Consumer {
+     /// time the eligibility check read, if it read one.
+     fn note_fast_poll(&self, now: Option<tokio::time::Instant>) {
+         let now = now.unwrap_or_else(tokio::time::Instant::now);
+-        self.metrics.note_poll_at(now);
++        let _ = &self.metrics;
+         if let Some(group) = &self.group_coordinator {
+             group.note_poll_at(now);
+         }

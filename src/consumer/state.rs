@@ -201,6 +201,16 @@ impl PartitionRecord {
         }
     }
 
+    /// Unpaused, not in a delivery, with buffered records.
+    fn deliverable(&self) -> bool {
+        !self.paused
+            && !self.delivering
+            && self
+                .buffered
+                .as_ref()
+                .is_some_and(|f| !f.records.is_empty())
+    }
+
     fn backoff_elapsed(&self, now: Instant) -> bool {
         self.backoff.is_none_or(|(next, _)| now >= next)
     }
@@ -219,6 +229,9 @@ impl PartitionRecord {
         Some((end - position).max(0) as u64)
     }
 }
+
+/// Buffered records, assigned and paused partitions, and `(total, max)` lag.
+pub(super) type GaugeValues = (usize, usize, usize, (u64, u64));
 
 /// A partition about to be fetched, captured with the version the response
 /// will be checked against.
@@ -384,6 +397,40 @@ impl SubscriptionState {
     /// Every assigned partition, in key order.
     pub(super) fn assigned_keys(&self) -> Vec<PartitionKey> {
         self.partitions.keys().cloned().collect()
+    }
+
+    /// Whether a client-side pattern is due for evaluation: never matched, a
+    /// fetch asked for a rematch, or `max_age` has passed, and not backing off
+    /// after a failed refresh. `now` is read from the clock when needed and
+    /// not given.
+    pub(super) fn pattern_refresh_due(&self, now: &mut Option<Instant>, max_age: Duration) -> bool {
+        if !matches!(self.kind, SubscriptionKind::ClientPattern(_)) {
+            return false;
+        }
+        let now = *now.get_or_insert_with(Instant::now);
+        let due = self.rematch_requested
+            || self
+                .pattern_matched_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= max_age);
+        due && !self.pattern_retry_at.is_some_and(|at| now < at)
+    }
+
+    /// Whether a group-less subscription is due for re-resolution: never
+    /// resolved, `max_age` has passed, or one of its topics has no assigned
+    /// partition yet. `now` is read from the clock when needed and not given.
+    pub(super) fn standalone_due(&self, now: &mut Option<Instant>, max_age: Duration) -> bool {
+        if self.standalone_topics.is_empty() && !self.has_subscription() {
+            return false;
+        }
+        self.standalone_resolved.is_none_or(|at| {
+            now.get_or_insert_with(Instant::now)
+                .saturating_duration_since(at)
+                >= max_age
+                || self
+                    .standalone_topics
+                    .iter()
+                    .any(|topic| !self.partitions.keys().any(|(t, _)| t == topic))
+        })
     }
 
     pub(super) fn assigned_count(&self) -> usize {
@@ -671,9 +718,7 @@ impl SubscriptionState {
 
     /// Whether any unpaused partition has records ready to hand out.
     pub(super) fn has_deliverable(&self) -> bool {
-        self.partitions.values().any(|r| {
-            !r.paused && !r.delivering && r.buffered.as_ref().is_some_and(|f| !f.records.is_empty())
-        })
+        self.partitions.values().any(PartitionRecord::deliverable)
     }
 
     /// The partitions a fetch may be issued for, rotated by one per call so
@@ -844,6 +889,29 @@ impl SubscriptionState {
 
     // ── delivery ────────────────────────────────────────────────────────
 
+    /// Hand out one buffered record and move its partition's position past
+    /// it, in one step: the record leaves the buffer of the partition's
+    /// current version, so no version check is pending. Partitions take turns
+    /// as in [`take_delivery`](Self::take_delivery).
+    pub(super) fn take_one(&mut self) -> Option<ConsumerRecord> {
+        let ready = self.partitions.values().filter(|r| r.deliverable()).count();
+        if ready == 0 {
+            return None;
+        }
+        let start = self.rotation % ready;
+        self.rotation = self.rotation.wrapping_add(1);
+        let r = self
+            .partitions
+            .values_mut()
+            .filter(|r| r.deliverable())
+            .nth(start)?;
+        let mut record = r.buffered.as_mut()?.records.pop_front()?;
+        record.window = r.version;
+        r.advance(&record);
+        r.settle_buffer();
+        Some(record)
+    }
+
     /// Take up to `max` buffered records out for delivery, without moving any
     /// position. The partitions involved are marked as delivering until
     /// [`complete_delivery`](Self::complete_delivery) or
@@ -856,11 +924,7 @@ impl SubscriptionState {
         let mut ready: Vec<PartitionKey> = self
             .partitions
             .iter()
-            .filter(|(_, r)| {
-                !r.paused
-                    && !r.delivering
-                    && r.buffered.as_ref().is_some_and(|f| !f.records.is_empty())
-            })
+            .filter(|(_, r)| r.deliverable())
             .map(|(key, _)| key.clone())
             .collect();
         if ready.is_empty() {
@@ -997,18 +1061,20 @@ impl SubscriptionState {
             .collect()
     }
 
-    /// `(total, max)` lag over the partitions whose position and end offset
-    /// are known.
-    pub(super) fn aggregate_lag(&self, isolation_level: IsolationLevel) -> (u64, u64) {
-        let mut total: u64 = 0;
-        let mut max: u64 = 0;
+    /// The gauge values in one pass: buffered records, assigned and paused
+    /// partitions, and the total and largest lag (partitions with an unknown
+    /// lag are skipped).
+    pub(super) fn gauge_values(&self, isolation_level: IsolationLevel) -> GaugeValues {
+        let (mut buffered, mut paused, mut total, mut max) = (0, 0, 0u64, 0u64);
         for r in self.partitions.values() {
+            buffered += r.buffered.as_ref().map_or(0, |f| f.records.len());
+            paused += usize::from(r.paused);
             if let Some(lag) = r.lag(isolation_level) {
                 total = total.saturating_add(lag);
                 max = max.max(lag);
             }
         }
-        (total, max)
+        (buffered, self.partitions.len(), paused, (total, max))
     }
 
     /// The `cap` assigned partitions with the highest known lag, and how
