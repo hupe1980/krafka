@@ -910,32 +910,36 @@ Plus one method that applies to all of them:
 |--------|--------|
 | `with_tls(TlsConfig)` | `PLAINTEXT` → `SSL`, `SASL_PLAINTEXT` → `SASL_SSL`; already-encrypted configs keep their protocol and take the new TLS settings |
 
-### From environment variables
+### From properties and environment variables
 
-`AuthConfig::from_env` builds any of the above from the standard Kafka
-environment variables.
+`Kafka::builder_from_properties` and `Kafka::builder_from_env` build any of the
+above from Kafka property names; see
+[Configuration › Kafka Properties](@/docs/configuration.md#kafka-properties).
 
-| Variable | Values |
+| Property (environment variable) | Values |
 |---|---|
-| `KAFKA_SECURITY_PROTOCOL` | `PLAINTEXT` (default), `SSL`, `SASL_PLAINTEXT`, `SASL_SSL` |
-| `KAFKA_SASL_MECHANISM` | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM` |
-| `KAFKA_SASL_USERNAME` / `KAFKA_SASL_PASSWORD` | required for `PLAIN` and both SCRAM mechanisms |
-| `KAFKA_SASL_OAUTHBEARER_TOKEN` | a JWT; required for `OAUTHBEARER` |
-| `KAFKA_SSL_CA_LOCATION` | CA bundle to pin (replaces the WebPKI roots) |
-| `KAFKA_SSL_CERTIFICATE_LOCATION` | client certificate for mTLS; requires the key too |
-| `KAFKA_SSL_KEY_LOCATION` | client private key for mTLS; requires the certificate too |
-| `KAFKA_SSL_KEY_PASSWORD` | passphrase for an encrypted client key; requires the key and the `tls-encrypted-keys` feature |
-| `KAFKA_SSL_SNI_HOSTNAME` | SNI override |
+| `security.protocol` (`KAFKA_SECURITY_PROTOCOL`) | `PLAINTEXT` (default), `SSL`, `SASL_PLAINTEXT`, `SASL_SSL` |
+| `sasl.mechanism` (`KAFKA_SASL_MECHANISM`) | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM` |
+| `sasl.jaas.config` | `PlainLoginModule` or `ScramLoginModule` with `username` and `password`; `OAuthBearerLoginModule` with `clientId`, `clientSecret`, `scope`; `IAMLoginModule` without options |
+| `sasl.username` / `sasl.password` | instead of `sasl.jaas.config`, for `PLAIN` and SCRAM |
+| `sasl.oauthbearer.token.endpoint.url` | the OIDC token endpoint for `OAUTHBEARER` (feature `oauth-oidc`) |
+| `sasl.oauthbearer.client.credentials.client.id` / `.client.secret` (`sasl.oauthbearer.client.id` / `.client.secret`) | the client credentials, sent with HTTP Basic |
+| `sasl.oauthbearer.scope` | the requested scope |
+| `ssl.ca.location`, or `ssl.truststore.location` with `ssl.truststore.type=PEM` | CA bundle to pin (replaces the WebPKI roots) |
+| `ssl.truststore.certificates` | the same, as inline PEM |
+| `ssl.certificate.location` + `ssl.key.location` | client certificate and key for mTLS |
+| `ssl.keystore.certificate.chain` + `ssl.keystore.key` | the same, as inline PEM |
+| `ssl.key.password` | passphrase for an encrypted client key; feature `tls-encrypted-keys` |
 
 With `aws-msk`, `AWS_MSK_IAM` uses the SDK region and credential chains.
 Without it, set static environment keys and `AWS_REGION` or `AWS_DEFAULT_REGION`.
-Setting only one half of the client-certificate pair, or a key passphrase
-without a key, is an error. No environment variable disables certificate
-verification; that takes `TlsConfig::insecure()` in code.
-
-`Kafka::builder_from_env()` calls it for you and also reads
-`KAFKA_BOOTSTRAP_SERVERS` and `KAFKA_CLIENT_ID`; see
-[Configuration](@/docs/configuration.md#environment-variables).
+Half of a client-certificate pair, a key passphrase without a key, SASL keys
+under `PLAINTEXT` or `SSL`, and TLS keys under `PLAINTEXT` or `SASL_PLAINTEXT`
+are errors. JKS and PKCS#12 stores are refused: convert them to PEM. No
+property disables certificate or hostname verification; that takes
+`TlsConfig::insecure()` in code. A static OAUTHBEARER token and an SNI
+override are code-only: `AuthConfig::sasl_oauthbearer` and
+`TlsConfig::with_sni_hostname`.
 
 ## Client Authentication
 

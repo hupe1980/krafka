@@ -296,7 +296,7 @@ impl Manager {
             )));
         }
 
-        let max_records = inner.config.max_poll_records;
+        let max_records = crate::consumer::wire_i32(inner.config.max_poll_records);
         let mut topics: Vec<ShareFetchTopic> = Vec::new();
         let mut add = |topic_id: [u8; 16], partition: ShareFetchPartition| match topics
             .iter_mut()
@@ -346,10 +346,10 @@ impl Manager {
             member_id: Some(inner.member.lock().member_id.clone()),
             share_session_epoch: self.session.epoch(),
             max_wait_ms: crate::util::duration_to_millis_i32(plan.max_wait),
-            min_bytes: inner.config.fetch_min_bytes,
-            max_bytes: inner.config.fetch_max_bytes,
+            min_bytes: crate::consumer::wire_i32(inner.config.fetch_min_bytes),
+            max_bytes: crate::consumer::wire_i32(inner.config.fetch_max_bytes),
             max_records,
-            batch_size: inner.config.batch_size.min(max_records),
+            batch_size: crate::consumer::wire_i32(inner.config.batch_size).min(max_records),
             topics,
             forgotten_topics,
         };

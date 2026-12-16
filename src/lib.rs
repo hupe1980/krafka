@@ -179,6 +179,7 @@ pub mod metrics;
 #[cfg_attr(not(feature = "internal"), allow(dead_code))]
 pub(crate) mod network;
 pub mod producer;
+mod properties;
 /// Kafka wire-protocol encode/decode layer. Request decoders and response
 /// encoders serve the fake broker in `testing`.
 #[cfg_attr(not(feature = "internal"), allow(dead_code))]
@@ -274,6 +275,7 @@ pub mod prelude {
     // `Result<T, E>` in the importing module. Write `krafka::Result<T>`.
     pub use crate::error::KrafkaError;
     pub use crate::producer::{Producer, Record, TransactionalProducer};
+    pub use crate::properties::Properties;
     pub use crate::protocol::Compression;
 }
 
@@ -283,6 +285,7 @@ pub use error::{KrafkaError, ProtocolErrorKind, Result};
 pub use metadata::{BrokerInfo, MetadataRecoveryStrategy, PartitionInfo, TopicInfo};
 pub use network::ProxyConfig;
 pub use producer::Record;
+pub use properties::Properties;
 pub use protocol::Compression;
 pub use tracing_ext::OTEL_SEMCONV_VERSION;
 

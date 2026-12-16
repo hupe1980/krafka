@@ -3171,7 +3171,9 @@ mod tests {
                 let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap().to_string();
-                let auth = AuthConfig::from_env().unwrap();
+                let auth = crate::properties::security(&crate::Properties::from_env())
+                    .unwrap()
+                    .unwrap();
                 let pool =
                     ConnectionPool::new(ConnectionConfig::builder().auth(auth).build().unwrap());
                 // Only accept one SASL exchange per TLS socket. Renewing in place would

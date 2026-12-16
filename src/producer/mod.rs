@@ -882,6 +882,36 @@ impl ProducerBuilder {
         }
     }
 
+    /// Apply one setting by its Kafka property name, such as
+    /// `("linger.ms", "5")`; durations are milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] for an unknown key
+    /// (naming the closest supported one), an unsupported key (naming the
+    /// reason), a key of another builder, or an invalid value. No error
+    /// contains the value.
+    pub fn set(self, key: &str, value: &str) -> crate::Result<Self> {
+        crate::properties::set(self, key, value)
+    }
+
+    /// Apply every producer key in `props` and skip the keys of the handle,
+    /// the other clients and the application, so one file serves every
+    /// client.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Self::set), for the first key that fails.
+    pub fn properties(self, props: &crate::Properties) -> crate::Result<Self> {
+        crate::properties::apply(self, props)
+    }
+
+    /// Every setting, for tests that read a setter's effect back.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> String {
+        format!("{:?}", self.config)
+    }
+
     /// Set the required acknowledgments. Default: [`Acks::All`].
     pub fn acks(mut self, acks: Acks) -> Self {
         self.config.acks = acks;

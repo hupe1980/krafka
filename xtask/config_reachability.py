@@ -50,6 +50,7 @@ CONFIGS = {
 EXEMPT = {
     ("KafkaBuilder", "bootstrap_servers"): "the argument of Kafka::builder(..)",
     ("KafkaBuilder", "transport"): "flattened: TransportConfig's fields are KafkaBuilder setters",
+    ("KafkaBuilder", "security_properties"): "filled by set()/properties() with security.protocol, sasl.* and ssl.*; assembled into security at connect()",
     ("ConsumerConfig", "group_id"): "the argument of Kafka::consumer(..)",
     ("ConsumerConfig", "partition_assignment_strategies"): "set by partition_assignment_strategies()/partition_assignment_strategy()",
     ("ShareConsumerConfig", "group_id"): "the argument of Kafka::share_consumer(..)",

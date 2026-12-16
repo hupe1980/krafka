@@ -3996,7 +3996,7 @@ async fn a_second_poll_is_served_from_the_prefetch_buffer_without_a_fetch() {
         .consumer_without_group()
         .auto_offset_reset(AutoOffsetReset::Earliest)
         .max_poll_records(5)
-        .max_buffered_records(50)
+        .max_buffered_records(Some(50))
         .build()
         .await
         .expect("consumer should connect");
@@ -4084,7 +4084,7 @@ async fn a_commit_never_acknowledges_records_still_parked_in_the_buffer() {
         .auto_offset_reset(AutoOffsetReset::Earliest)
         .enable_auto_commit(false)
         .max_poll_records(5)
-        .max_buffered_records(50)
+        .max_buffered_records(Some(50))
         .build()
         .await
         .expect("consumer should connect");

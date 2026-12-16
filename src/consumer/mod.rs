@@ -27,6 +27,7 @@
 mod assignor;
 mod builder;
 mod config;
+pub(crate) use config::{wire_i32, wire_size};
 mod fetch_session;
 mod fetcher;
 mod group;
@@ -703,11 +704,7 @@ impl Consumer {
         timeout: Duration,
         deliver: impl Fn(usize) -> F,
     ) -> Result<Vec<T>> {
-        let max = if self.config.max_poll_records > 0 {
-            self.config.max_poll_records as usize
-        } else {
-            usize::MAX
-        };
+        let max = self.config.max_poll_records;
         let span = self.poll_span();
         let result = self
             .poll_records(max, timeout, &deliver)
@@ -778,7 +775,7 @@ impl Consumer {
 
             let buffered = self.state.lock().buffered_count();
             let cap = self.config.max_buffered_records;
-            if cap > 0 && buffered >= cap as usize {
+            if cap.is_some_and(|cap| buffered >= cap) {
                 // Only records of paused partitions can be left buffered here.
                 debug!(buffered, cap, "Buffer cap reached, skipping fetch");
                 break;
@@ -787,11 +784,7 @@ impl Consumer {
             // so the next poll is often served without a round trip. The
             // rest of a large response stays undecoded until it is wanted.
             let mut budget = (max != usize::MAX).then(|| {
-                let headroom = if cap > 0 {
-                    (cap as usize).saturating_sub(buffered)
-                } else {
-                    max
-                };
+                let headroom = cap.map_or(max, |cap| cap.saturating_sub(buffered));
                 max.saturating_add(headroom)
             });
             // Bytes an earlier fetch left undecoded are decoded first, from

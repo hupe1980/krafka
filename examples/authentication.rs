@@ -1,7 +1,8 @@
-//! TLS and SASL (PLAIN, SCRAM, static OAUTHBEARER) configured from the
-//! environment.
+//! TLS and SASL configured by Kafka property name, from the environment or
+//! a `client.properties` file.
 //!
-//! `AuthConfig::from_env` reads the security settings:
+//! `Kafka::builder_from_env` reads every `KAFKA_<KEY>` variable that names a
+//! supported property (`KAFKA_SASL_USERNAME` is `sasl.username`):
 //!
 //! | Variable | Values |
 //! |---|---|
@@ -11,6 +12,9 @@
 //! | `KAFKA_SSL_CA_LOCATION` | a CA bundle to trust instead of the WebPKI roots |
 //! | `KAFKA_SSL_CERTIFICATE_LOCATION`, `KAFKA_SSL_KEY_LOCATION` | a client certificate (mTLS) |
 //!
+//! With `KRAFKA_PROPERTIES=path/to/client.properties` the example reads the
+//! file instead, as a Java client would.
+//!
 //! The same settings in code, for SCRAM-SHA-512 over TLS with a private CA:
 //!
 //! ```rust,ignore
@@ -18,9 +22,8 @@
 //!     .with_tls(TlsConfig::new().with_ca_cert("/etc/kafka/ca.pem"))
 //! ```
 //!
-//! The example connects, prints what it authenticated with, and describes
-//! the cluster. The `oauth_oidc` and `msk_iam` examples cover token and IAM
-//! authentication.
+//! The example connects and describes the cluster. The `oauth_oidc` and
+//! `msk_iam` examples cover token and IAM authentication in code.
 //!
 //! Run with:
 //! ```sh
@@ -30,24 +33,18 @@
 //! cargo run --example authentication
 //! ```
 
-use krafka::Kafka;
-use krafka::auth::AuthConfig;
+use krafka::{Kafka, Properties};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bootstrap =
-        std::env::var("KAFKA_BOOTSTRAP_SERVERS").unwrap_or_else(|_| "localhost:9092".into());
-    let security = AuthConfig::from_env()?;
-    println!(
-        "security protocol {}, mechanism {:?}",
-        security.security_protocol(),
-        security.sasl_mechanism()
-    );
+    let builder = match std::env::var("KRAFKA_PROPERTIES") {
+        Ok(path) => Kafka::builder_from_properties(&Properties::from_file(path)?)?,
+        Err(_) => Kafka::builder_from_env()?,
+    };
 
     // Every client built from this handle uses its security settings.
-    let kafka = Kafka::builder(bootstrap)
+    let kafka = builder
         .client_id("krafka-authentication-example")
-        .security(security)
         .connect()
         .await?;
 

@@ -222,6 +222,12 @@ gen-claims:
     python3 xtask/claims.py --write
     python3 xtask/brokers.py --write
 
+# Rewrite the property table in the migration guide from the mapping in
+# `src/properties.rs`; `just test` fails while they differ.
+[doc("Regenerate the migration guide's property table")]
+gen-properties:
+    KRAFKA_BLESS=1 cargo test --lib properties::tests::the_migration_guide_carries_the_generated_table
+
 [doc("Measure the broker contract on each pinned Docker listener and regenerate the matrix")]
 broker-record:
     python3 xtask/brokers.py --record

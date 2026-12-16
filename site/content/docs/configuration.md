@@ -190,13 +190,13 @@ partitions and commits nothing.
 | `auto_offset_reset` | AutoOffsetReset | `Latest` | Where to start when no offset |
 | `enable_auto_commit` | bool | `true` | Auto-commit offsets |
 | `auto_commit_interval` | Duration | `5s` | Auto-commit interval |
-| `fetch_min_bytes` | i32 | `1` | Min bytes to return from fetch |
-| `fetch_max_bytes` | i32 | `52428800` | Max bytes per fetch response |
-| `max_partition_fetch_bytes` | i32 | `1048576` | Max bytes per partition |
-| `topic_fetch_max_bytes` | per topic | — | Override `max_partition_fetch_bytes` for one topic |
+| `fetch_min_bytes` | usize | `1` | Min bytes to return from fetch |
+| `fetch_max_bytes` | usize | `52428800` | Max bytes per fetch response; positive |
+| `max_partition_fetch_bytes` | usize | `1048576` | Max bytes per partition; positive |
+| `topic_fetch_max_bytes` | per topic, usize | — | Override `max_partition_fetch_bytes` for one topic; positive |
 | `fetch_max_wait` | Duration | `500ms` | How long a broker holds a fetch waiting for `fetch_min_bytes`. Independent of the `poll()` timeout: `poll()` long-polls client-side until its own deadline. |
-| `max_poll_records` | i32 | `500` | Max records per poll; `-1` = unlimited; `0` and other negative values rejected |
-| `max_buffered_records` | i32 | `500` | Fetched records held before they are handed out; `0` = no cap |
+| `max_poll_records` | usize | `500` | Max records per poll; positive (`usize::MAX` for no limit) |
+| `max_buffered_records` | `Option<usize>` | `Some(500)` | Fetched records held before they are handed out; `None` = no cap |
 | `session_timeout` | Duration | `45s` | Group session timeout (`session.timeout.ms`) |
 | `heartbeat_interval` | Duration | `3s` | Heartbeat interval; must be below `session_timeout` |
 | `max_poll_interval` | Duration | `5m` | Max time between `poll()` calls, and the rebalance timeout. **Enforced**: exceeding it leaves the group so the partitions are reassigned; the next `poll()` reports the loss and rejoins. |
@@ -272,10 +272,10 @@ let consumer = kafka
 |--------|------|---------|-------------|
 | `acknowledgement_mode` | AcknowledgementMode | `Implicit` | `Implicit` accepts a poll's records when the next `poll()`/`recv()` starts; `Explicit` settles each record with `ack`, `release` or `reject` |
 | `acquire_mode` | AcquireMode | `BatchOptimized` | `RecordLimit` makes `max_poll_records` a hard limit (KIP-1206, Kafka 4.2+) |
-| `max_poll_records` | i32 | `500` | Records per `poll()`, and the `MaxRecords` of every `ShareFetch`; at least 1 |
-| `batch_size` | i32 | `500` | Acquisition batch-size hint, capped at `max_poll_records` |
-| `fetch_min_bytes` | i32 | `1` | Bytes a broker must have before answering a `ShareFetch` |
-| `fetch_max_bytes` | i32 | `52428800` | Max bytes per `ShareFetch` response |
+| `max_poll_records` | usize | `500` | Records per `poll()`, and the `MaxRecords` of every `ShareFetch`; positive |
+| `batch_size` | usize | `500` | Acquisition batch-size hint, capped at `max_poll_records`; positive |
+| `fetch_min_bytes` | usize | `1` | Bytes a broker must have before answering a `ShareFetch` |
+| `fetch_max_bytes` | usize | `52428800` | Max bytes per `ShareFetch` response; positive |
 | `fetch_max_wait` | Duration | `500ms` | How long a broker may hold a `ShareFetch`; capped by the `poll()` timeout |
 | `client_rack` | String | none | The consumer's rack |
 | `max_decompressed_size` | usize | `128MiB` | Decompression-bomb limit per record batch |
@@ -411,27 +411,69 @@ let topic = NewTopic::new("my-topic", 12, 3)?
 | `compression.type` | String | `producer` | Server compression |
 | `max.message.bytes` | Int | `1048588` | Max record batch size |
 
-## Environment Variables
+## Kafka Properties
 
-`Kafka::builder_from_env()` returns a `Kafka::builder` filled from the
-environment, which can still be changed in code before `connect()`:
-
-| Variable | Effect |
-|---|---|
-| `KAFKA_BOOTSTRAP_SERVERS` | the bootstrap list; required |
-| `KAFKA_CLIENT_ID` | `client_id`; default `krafka` |
-
-An empty `KAFKA_BOOTSTRAP_SERVERS` or `KAFKA_CLIENT_ID` counts as unset.
-
-It takes the security settings from `AuthConfig::from_env()`, which reads the
-standard `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_*` and `KAFKA_SSL_*` variables;
-see [Authentication](@/docs/authentication.md). Everything else is read by your
-application and passed to the builders.
+Every builder also takes settings by their Java property name, with the
+librdkafka spelling as an alias. `Properties` holds them, read from a
+`client.properties` file, from the environment, or built in code:
 
 ```rust,compile
-use krafka::Kafka;
+use krafka::{Kafka, Properties};
 
+let props = Properties::parse(
+    "bootstrap.servers=kafka1:9092\n\
+     security.protocol=SASL_SSL\n\
+     sasl.mechanism=SCRAM-SHA-512\n\
+     sasl.username=alice\n\
+     sasl.password=secret\n\
+     linger.ms=5\n\
+     auto.offset.reset=earliest\n",
+)?;
+let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
+let producer = kafka.producer().properties(&props)?.build().await?;
+let consumer = kafka.consumer("orders").properties(&props)?.build().await?;
+```
+
+- `Kafka::builder_from_properties` needs `bootstrap.servers` and applies the
+  connection and security keys. Each role builder's `properties` applies its
+  own keys. Every builder skips the keys of the others, and of the
+  application (`group.id`, `transactional.id`, serializers, `schema.registry.*`),
+  so one file serves every client.
+- `set(key, value)` applies one key: `kafka.producer().set("linger.ms", "5")?`.
+  A key of another builder fails naming that builder.
+- Values are strings as in Java; durations are milliseconds. A later value for
+  a key replaces an earlier one.
+- An unknown key fails with `KrafkaError::Config` naming the closest supported
+  key; a refused key (`batch.num.messages`, a JKS keystore, Kerberos) names the
+  reason. No error repeats a value, and `Properties`' `Debug` prints only keys.
+- `security.protocol`, `sasl.*` and `ssl.*` are checked together by
+  `connect()`. `sasl.jaas.config` accepts the PLAIN, SCRAM, OAUTHBEARER
+  (`clientId`, `clientSecret`, `scope`; feature `oauth-oidc`) and MSK IAM login
+  modules; TLS material is PEM. SASL keys without a SASL protocol, TLS keys
+  without TLS, and properties that would turn off certificate or hostname
+  verification are errors, as is setting both `security(..)` and security
+  keys.
+
+The [migration guide](@/docs/migrating-from-rdkafka.md#property-mapping)
+lists every key.
+
+### Environment variables
+
+`Kafka::builder_from_env()` is `builder_from_properties` over
+`Properties::from_env()`, which reads every `KAFKA_<KEY>` variable whose
+`<KEY>`, lowercased with `_` as `.`, is a supported property:
+`KAFKA_BOOTSTRAP_SERVERS` (required), `KAFKA_CLIENT_ID`,
+`KAFKA_REQUEST_TIMEOUT_MS`, `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`,
+`KAFKA_SASL_USERNAME`, `KAFKA_SSL_CA_LOCATION` and so on. Other `KAFKA_*`
+variables and empty values are ignored. Pass the same set to a role builder
+for its keys:
+
+```rust,compile
+use krafka::{Kafka, Properties};
+
+let env = Properties::from_env();
 let kafka = Kafka::builder_from_env()?.connect().await?;
+let producer = kafka.producer().properties(&env)?.build().await?;
 ```
 
 ## Performance Tuning Profiles

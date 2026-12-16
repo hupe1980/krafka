@@ -50,15 +50,15 @@ pub(crate) struct ShareConsumerConfig {
     /// How the broker bounds acquisition per `ShareFetch` (KIP-1206).
     pub(crate) acquire_mode: AcquireMode,
     /// Minimum bytes to fetch.
-    pub(crate) fetch_min_bytes: i32,
+    pub(crate) fetch_min_bytes: usize,
     /// Maximum bytes to fetch.
-    pub(crate) fetch_max_bytes: i32,
+    pub(crate) fetch_max_bytes: usize,
     /// Maximum records returned to the application per `poll()`, and the
     /// `MaxRecords` of every `ShareFetch`. Must be >= 1. Defaults to 500.
-    pub(crate) max_poll_records: i32,
+    pub(crate) max_poll_records: usize,
     /// Batch-size hint sent with every `ShareFetch`, capped at
     /// `max_poll_records`.
-    pub(crate) batch_size: i32,
+    pub(crate) batch_size: usize,
     /// How long a broker may hold a `ShareFetch` waiting for
     /// [`fetch_min_bytes`](Self::fetch_min_bytes) to accumulate.
     pub(crate) fetch_max_wait: Duration,

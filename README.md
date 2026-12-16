@@ -53,6 +53,17 @@ consumer.close().await?;
 producer.close().await?;
 ```
 
+Already have a Java `client.properties`, or `KAFKA_*` variables? Every builder
+takes Kafka property names, and one file serves every client:
+
+```rust,compile
+use krafka::{Kafka, Properties};
+
+let props = Properties::from_file("client.properties")?;
+let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
+let producer = kafka.producer().properties(&props)?.build().await?;
+```
+
 `Kafka` holds every connection setting — bootstrap servers, client id, TLS and
 SASL, transport, proxy, metadata — and one connection pool. Every client is
 built from it and shares the pool: `kafka.producer()`, `kafka.consumer(group)`,
@@ -373,7 +384,7 @@ Broker examples use `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`).
 | [`admin`](examples/admin.rs) | describe the cluster; create, describe and delete a topic | `cargo run --example admin` |
 | [`metrics`](examples/metrics.rs) | read `Metrics` fields and print Prometheus text | `cargo run --example metrics` |
 | [`tracing`](examples/tracing.rs) | print the clients' spans with `tracing-subscriber` | `cargo run --example tracing` |
-| [`authentication`](examples/authentication.rs) | TLS and SASL from environment variables (`AuthConfig::from_env`) | `cargo run --example authentication` |
+| [`authentication`](examples/authentication.rs) | TLS and SASL from `KAFKA_*` variables or a `client.properties` file | `cargo run --example authentication` |
 | [`recovery`](examples/recovery.rs) | retry a decode, skip malformed input, reconcile a timeout and abort a transaction | `cargo run --example recovery --features test-broker` |
 | [`fake_broker`](examples/fake_broker.rs) | test your own code against `FakeBroker` under injected faults | `cargo run --example fake_broker --features test-broker` |
 | [`oauth_oidc`](examples/oauth_oidc.rs) | the OIDC token provider with a client secret or an assertion file | `cargo run --example oauth_oidc --features oauth-oidc` |

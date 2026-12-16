@@ -321,6 +321,17 @@ let kafka = Kafka::builder("pkc-xxxxx.us-east-1.aws.confluent.cloud:9092")
     .await?;
 ```
 
+The `client.properties` that Confluent Cloud generates for Java clients works
+unchanged, `sasl.jaas.config` line, serializer and Schema Registry keys
+included:
+
+```rust,compile
+use krafka::{Kafka, Properties};
+
+let props = Properties::from_file("client.properties")?;
+let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
+```
+
 ### OAuth (OAUTHBEARER)
 
 The token comes from your own identity provider, registered with Confluent

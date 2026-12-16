@@ -227,7 +227,7 @@ deeper on high-throughput consumers; lower it to bound resident memory:
 let consumer = kafka
     .consumer("my-group")
     .max_poll_records(500)
-    .max_buffered_records(2000) // read up to 4 polls ahead
+    .max_buffered_records(Some(2000)) // read up to 4 polls ahead
     .build()
     .await?;
 ```

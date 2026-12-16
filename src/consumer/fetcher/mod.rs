@@ -483,12 +483,13 @@ impl Consumer {
                     // at the position is unknown.
                     last_fetched_epoch: target.last_fetched_epoch,
                     log_start_offset: -1,
-                    partition_max_bytes: self
-                        .config
-                        .topic_fetch_max_bytes
-                        .get(topic.as_str())
-                        .copied()
-                        .unwrap_or(self.config.max_partition_fetch_bytes),
+                    partition_max_bytes: crate::consumer::config::wire_i32(
+                        self.config
+                            .topic_fetch_max_bytes
+                            .get(topic.as_str())
+                            .copied()
+                            .unwrap_or(self.config.max_partition_fetch_bytes),
+                    ),
                     replica_directory_id: None,
                     high_watermark: None,
                 });
@@ -556,8 +557,8 @@ impl Consumer {
         let request = FetchRequest {
             replica_id: -1,
             max_wait_ms: crate::util::duration_to_millis_i32(max_wait),
-            min_bytes: self.config.fetch_min_bytes,
-            max_bytes: self.config.fetch_max_bytes,
+            min_bytes: crate::consumer::config::wire_i32(self.config.fetch_min_bytes),
+            max_bytes: crate::consumer::config::wire_i32(self.config.fetch_max_bytes),
             isolation_level: self.config.isolation_level.to_i8(),
             session_id,
             session_epoch,
@@ -725,8 +726,8 @@ fn fetch_session_close_request(
     FetchRequest {
         replica_id: -1,
         max_wait_ms: crate::util::duration_to_millis_i32(config.fetch_max_wait),
-        min_bytes: config.fetch_min_bytes,
-        max_bytes: config.fetch_max_bytes,
+        min_bytes: crate::consumer::config::wire_i32(config.fetch_min_bytes),
+        max_bytes: crate::consumer::config::wire_i32(config.fetch_max_bytes),
         isolation_level: config.isolation_level.to_i8(),
         session_id: close.session_id,
         session_epoch: close.session_epoch,

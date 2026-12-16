@@ -111,6 +111,11 @@ let kafka = Kafka::builder("localhost:9092")
 `connect()` validates the settings and fetches the cluster metadata, so a
 wrong address or credential fails here. The handle is cheap to clone.
 
+A Java `client.properties` file or `KAFKA_*` environment variables work too:
+`Kafka::builder_from_properties(&Properties::from_file("client.properties")?)?`
+or `Kafka::builder_from_env()?`; see
+[Configuration › Kafka Properties](@/docs/configuration.md#kafka-properties).
+
 ## Your First Producer
 
 ```rust,compile
