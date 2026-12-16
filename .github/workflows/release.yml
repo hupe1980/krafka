@@ -249,8 +249,8 @@ jobs:
               *) echo "::error::$f is not krafka $VERSION"; exit 1 ;;
             esac
           done
-          # Eight wheels and the sdist.
-          test "$count" -eq 9
+          # Seven wheels and the sdist.
+          test "$count" -eq 8
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist

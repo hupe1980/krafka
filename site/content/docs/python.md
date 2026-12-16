@@ -21,7 +21,7 @@ pip install krafka
 ```
 
 Wheels are abi3: one per platform serves CPython 3.11 and later on Linux (glibc and musl,
-x86-64 and AArch64), macOS (Apple silicon and Intel) and Windows (x64 and ARM64). Nothing else
+x86-64 and AArch64), macOS (Apple silicon) and Windows (x64 and ARM64). Nothing else
 needs to be installed. They are built with the Zstd encoder, OIDC client credentials,
 encrypted client keys, the platform's root certificates and the fake broker. Amazon MSK IAM
 works with credentials from the `AWS_*` environment variables; discovery through the AWS SDK
