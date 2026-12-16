@@ -202,16 +202,16 @@ pub enum ClientCredentials {
         /// OAuth client secret.
         client_secret: Zeroizing<String>,
     },
-    /// Send the secret in the form body instead of an HTTP Basic header.
-    SecretPost {
-        /// OAuth client secret.
-        client_secret: Zeroizing<String>,
-    },
     /// `private_key_jwt` / client assertion (KIP-1258, RFC 7523): a signed JWT
     /// is sent instead of a shared secret.
     Assertion {
         /// Where the signed JWT comes from.
         source: AssertionSource,
+    },
+    /// Send the secret in the form body instead of an HTTP Basic header.
+    SecretPost {
+        /// OAuth client secret.
+        client_secret: Zeroizing<String>,
     },
 }
 
