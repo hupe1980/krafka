@@ -5,7 +5,7 @@ weight = 22
 
 [extra]
 slug_id = "upgrading"
-seo_title = "Upgrade krafka 0.35 to 0.36: Breaking Changes"
+seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
 
 Each section lists the breaking changes of one release as before/after pairs.
