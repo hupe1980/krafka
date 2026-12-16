@@ -411,8 +411,9 @@ just t <pattern>  # one test by name, with output
 ```
 
 For a performance change, run `just client-cost matrix` and inspect the JSONL
-file under `target/`. Each producer run reconciles 500 acknowledgements with
-the broker log. The [performance guide](https://hupe1980.github.io/krafka/docs/performance/#benchmarking)
+file under `target/`. Each producer run reconciles every acknowledgement with
+the broker log and checks the codec of every stored batch. Run
+`just bench-check` against a baseline from a known-good commit as well. The [performance guide](https://hupe1980.github.io/krafka/docs/performance/#benchmarking)
 explains queue delay, allocation counts and the identical-build noise check.
 
 `just ci` includes the API-surface and boundary checks

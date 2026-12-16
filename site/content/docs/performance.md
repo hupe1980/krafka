@@ -13,16 +13,82 @@ slug_id = "performance"
 |---------|------------------|
 | `just bench` | The criterion suite in `benches/`: varints, CRC32C, murmur2, record-batch encode/decode, compression, the partitioners, and the send and consume paths against `krafka::testing::FakeBroker` |
 | `cargo bench --bench send_cpu --features test-broker` | Process CPU time per enqueued record, including the in-process broker, with and without an INFO log subscriber |
-| `just bench-baseline` | Saves a baseline for `bench-check`; run it on a known-good commit |
-| `just bench-check` | Compares `benches/send_path.rs` and `benches/consume_path.rs` against the baseline; fails when a measurement regresses by more than 10 % with a confidence interval excluding zero. It never overwrites the baseline |
+| `just bench-baseline` | Saves the baseline for `bench-check` with a manifest; run it on a clean known-good commit |
+| `just bench-check` | Compares `benches/send_path.rs` and `benches/consume_path.rs` against the baseline; fails when a gated measurement regresses by more than 10 % with a confidence interval excluding zero. It never overwrites the baseline |
+| `just bench-calibrate` | Ten identical-build pairs and five runs with a planted 15 % slowdown, to decide which cases this host can gate |
 | `just client-cost` | Scheduled sends, consumer replay and a delayed broker control on Unix |
-| `just client-cost matrix` | 100 B and 16 KiB records, 1 and 32 partitions, balanced and skewed traffic |
+| `just client-cost matrix` | 100 B and 16 KiB records, 1 and 32 partitions, balanced and skewed traffic, and LZ4 and Zstd at 16 KiB and 1 MiB requests |
 | `just client-cost noise` | Ten adjacent pairs using the same executable to estimate local variability |
 
-Run `bench-check` after changing the producer, codecs or consumer. Save a
-fresh baseline on the reference revision when upgrading the gate. Missing
+Run `bench-check` after changing the producer, codecs or consumer. Missing
 cases, malformed estimates and stale comparisons fail the check. Criterion
 includes the in-process broker, whose work and scheduling can vary across runs.
+These are krafka-against-krafka regression numbers; none of them is a
+throughput claim.
+
+### The regression gate
+
+Besides the single-record, concurrent and batched sends and the raw `poll`
+and `recv` reads, the gate times the shapes production traffic has. Each
+iteration sends or reads 4,096 JSON rows of about 130 bytes on default
+settings:
+
+| Shape | What varies |
+|-------|-------------|
+| `none` | Nothing: the uncompressed single-partition reference |
+| `lz4`, `zstd` | The batch codec |
+| `partitions_32`, `partitions_32_lz4` | Keyed records spread over 32 partitions, uncompressed and LZ4 |
+| `headers_16` | 16 headers per record, 8-byte keys and 32-byte values |
+| `tls` | Every connection through a rustls terminator on loopback |
+| `typed` (consume) | `TypedConsumer::poll` decoding a 64-byte fixed-width row |
+| `consume_subscriber/poll`, `/recv` | Both delivery modes with a `tracing_subscriber` fmt subscriber at INFO writing to a sink |
+
+A shape checks what actually happened before it is timed: the codec bits of
+every batch the broker stored, records on all 32 partitions, 16 headers on
+every record, a TLS handshake for every connection, an installed subscriber.
+A shape that fails its check aborts the run instead of producing a number.
+Every `bench-baseline`, `bench-check` and `bench-calibrate` first builds
+each shape with a planted misconfiguration (no codec, one partition, no
+headers, plaintext, no subscriber) and stops unless every check refuses it.
+The check also prints `recv` time per record relative to `poll` with the
+subscriber installed; that ratio is information, not a verdict.
+
+The gate needs the `zstd` feature for the Zstd encoder, so it compiles C;
+the default build does not.
+
+### Baselines
+
+`bench-baseline` refuses a dirty tree and writes `gate-manifest.json` beside
+the Criterion data: revision, toolchain, features, a hashed host fingerprint
+and the case list. `bench-check` refuses to compare when:
+
+- the baseline was recorded from a dirty tree;
+- the baseline is the candidate's own revision and the candidate tree is clean;
+- the case list, toolchain, feature set or host differs.
+
+An edited working tree on the baseline's revision is a valid candidate. To
+keep a baseline apart from `target/criterion`, set `CRITERION_HOME` for both
+commands:
+
+```sh
+git switch --detach <known-good>
+CRITERION_HOME=$PWD/target/gate-ref just bench-baseline
+git switch -
+CRITERION_HOME=$PWD/target/gate-ref just bench-check
+```
+
+### Calibrating a host
+
+`just bench-calibrate` runs the gate eleven times on one build, comparing
+each run with the one before it (ten pairs), then five times with a planted
+15 % slowdown applied in a scratch copy. A case gates when no pair fails,
+the median absolute change is at most 3 % and the largest at most 7 %, and
+every planted run fails it. Other cases are listed in `DIAGNOSTIC` in
+`xtask/bench_check.py`: `bench-check` prints their change and never fails on
+them. Calibration writes every comparison and the load average to a JSONL
+file under the target directory, and fails when its classification
+disagrees with `DIAGNOSTIC`. A gate run takes about five minutes after the
+build, a calibration about an hour and a half.
 
 ### Reading a client cost report
 
@@ -33,8 +99,13 @@ revision and dirty flag, and includes the settings and raw sample columns.
 Keep the file with the exact source changes used for the build.
 
 Each run starts two loopback fake brokers in one process and a single-threaded
-client in another. The client warms up with 64 records, then offers 500 at
-5,000 records/s with up to 64 outstanding. The skewed 32-partition case
+client in another. Record values are JSON rows, built before measurement
+starts. The client warms up with 64 records, then offers 500 at
+5,000 records/s with up to 64 outstanding. The compressed cases send 16 KiB
+records: one per request with a 16 KiB batch size, or 1 MiB batches with a
+100 ms linger, where they offer 4,096 records so the p99 rests on enough
+requests. Every case checks the codec bits of each stored batch and reports
+records per stored batch. The skewed 32-partition case
 routes 90% to partition zero. The last two runs offer 20,000 records/s with
 and without a 20 ms delay on one broker. A failed tail control makes the
 suite inconclusive. Inspect the raw samples before repeating it.

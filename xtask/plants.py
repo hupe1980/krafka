@@ -94,6 +94,10 @@ PLANTS = {
     "drop-warning": Plant("producer_overhead", "drop_warns_only_with_records_at_risk", "a producer that never sent"),
 }
 
+# Applied by `xtask/bench_check.py calibrate`, not by this script: 15 % more
+# work per benchmark iteration, which the regression gate must catch.
+CALIBRATION_ONLY = {"gate-slowdown"}
+
 
 def cargo_test(copy: Path, env: dict[str, str], plant: Plant) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -179,7 +183,7 @@ def main() -> int:
         print(f"unknown plant(s): {unknown}; known: {list(PLANTS)}", file=sys.stderr)
         return 2
     patches = {p.stem for p in PATCHES.glob("*.patch")}
-    if strays := sorted(patches - set(PLANTS)):
+    if strays := sorted(patches - set(PLANTS) - CALIBRATION_ONLY):
         print(f"patches without an entry in PLANTS: {strays}", file=sys.stderr)
         return 2
     seeds = os.environ.get("KRAFKA_SIM_SEEDS", DEFAULT_SEEDS)

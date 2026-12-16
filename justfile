@@ -597,9 +597,10 @@ bench:
     cargo bench --all-features
 
 # Save the performance reference the regression gate compares against: the
-# send-path and consume-path benchmarks, as criterion baseline `gate`.
+# send-path and consume-path benchmarks, as criterion baseline `gate`, with a
+# manifest of revision, toolchain, features, host and case list.
 #
-# Run this on a known-good commit, then `just bench-check` after a change.
+# Run this on a clean known-good commit, then `just bench-check` after a change.
 [doc("Record the benchmark baseline")]
 bench-baseline:
     python3 xtask/bench_check.py baseline
@@ -608,10 +609,18 @@ bench-baseline:
 #
 # The in-process broker and changes in host load affect both timings.
 # Run on a quiet machine when touching send, codecs, buffering or delivery.
-# A changed case list requires a fresh reference on a known-good commit.
+# Refuses a dirty baseline, the candidate's own revision, and a different
+# case list, toolchain, feature set or host.
 [doc("Fail if a benchmark regressed against the saved baseline")]
 bench-check:
     python3 xtask/bench_check.py check
+
+# Measure this host's noise: ten identical-build pairs and five runs with a
+# planted 15 % slowdown. Fails when the admitted cases disagree with
+# DIAGNOSTIC in xtask/bench_check.py. About an hour; run on a quiet machine.
+[doc("Calibrate the benchmark gate on this host")]
+bench-calibrate pairs="10" planted="5":
+    python3 xtask/bench_check.py calibrate {{pairs}} {{planted}}
 
 # Run one fuzz target for `time` seconds. Requires nightly and cargo-fuzz.
 #

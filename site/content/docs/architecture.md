@@ -513,11 +513,13 @@ Criterion benchmarks in `benches/`:
   iteration, and full decode against a header-only peek
 - **`protocol.rs`**: primitives, varints, CRC32C, request headers, error-code
   and API-key conversions
-- **`send_path.rs`**, **`consume_path.rs`** (feature `test-broker`): the whole
-  send and consume paths against the in-process fake broker. They are a
-  regression gate (`just bench-check`), not a source of absolute numbers.
+- **`send_path.rs`**, **`consume_path.rs`** (features `test-broker` and
+  `zstd`): the whole send and consume paths against the in-process fake
+  broker, including LZ4, Zstd, 32-partition, 16-header, TLS, typed and
+  subscriber shapes. They are a regression gate (`just bench-check`), not a
+  source of absolute numbers.
 
 ```bash
 cargo bench
-cargo bench --bench send_path --features test-broker
+cargo bench --bench send_path --features test-broker,zstd
 ```
