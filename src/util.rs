@@ -160,9 +160,6 @@ impl BackoffPolicy {
         // * `base_backoff + jitter` → `-`: the jitter is sampled symmetrically
         //   from `[-range, +range]`, so negating it yields the same
         //   distribution.
-        //
-        // Recorded here so the next person to run mutation testing does not
-        // spend the afternoon contorting a test around them.
         let jitter_factor = self.jitter_factor();
         let jitter_range = base_backoff * jitter_factor;
         let jitter = if jitter_factor > 0.0 && jitter_range > 0.0 {
@@ -323,17 +320,12 @@ pub fn duration_to_millis_i64(d: Duration) -> i64 {
 /// buffer.
 ///
 /// Split out of [`random_uuid_v4`] so the bit manipulation can be checked
-/// against every possible input byte rather than against whatever the RNG
-/// happened to produce. The previous test asserted the version and variant
-/// nibbles of a single random UUID, which caught a corrupted variant mask only
-/// half the time — a coin flip dressed up as an assertion.
+/// against every input byte, not one random sample.
 ///
-/// `cargo mutants` reports the two `|` operators below as surviving mutants
-/// (`| 0x40` → `^ 0x40`, `| 0x80` → `^ 0x80`). Both are *equivalent*: the
-/// preceding mask has already cleared exactly the bits being set, so `|` and
-/// `^` agree for all 256 inputs — checked exhaustively in
-/// `stamp_uuid_v4_bits_is_correct_for_every_input`. The mutants that are *not*
-/// equivalent, notably `& 0x3F` → `| 0x3F`, are killed by that same test.
+/// `cargo mutants` reports `| 0x40` → `^ 0x40` and `| 0x80` → `^ 0x80` as
+/// surviving; both are equivalent, because the preceding mask has cleared the
+/// bits being set (checked for all 256 inputs in
+/// `stamp_uuid_v4_bits_is_correct_for_every_input`).
 #[inline]
 fn stamp_uuid_v4_bits(bytes: &mut [u8; 16]) {
     // Version 4: high nibble of byte 6 becomes 0b0100.
@@ -704,8 +696,8 @@ mod tests {
 
     #[test]
     fn test_decode_unsigned_varint_rejects_overflowing_fifth_byte() {
-        // FF FF FF FF 7F sets bits 32-34, which do not fit in a u32. It used
-        // to decode to u32::MAX (silent truncation); it must now be rejected.
+        // FF FF FF FF 7F sets bits 32-34, which do not fit in a u32: reject
+        // it rather than truncate to u32::MAX.
         let mut buf = &[0xFFu8, 0xFF, 0xFF, 0xFF, 0x7F][..];
         let err = varint::decode_unsigned_varint(&mut buf).unwrap_err();
         assert!(

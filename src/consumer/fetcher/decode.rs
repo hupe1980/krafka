@@ -388,29 +388,12 @@ impl PartitionDecoder {
                     );
                 }
                 Err(e) => {
-                    // Two very different situations arrive here.
-                    //
-                    // 1. The broker cut the response at
-                    //    `partition_max_bytes`, so the trailing
-                    //    batch is incomplete. Expected and benign:
-                    //    the prefix that did decode advances the
-                    //    position and the next fetch requests the
-                    //    rest.
-                    //
-                    // 2. The bytes are corrupt (CRC mismatch,
-                    //    unsupported magic, an out-of-range field).
-                    //    When the *first* batch is the bad one,
-                    //    nothing decodes and no offset update is
-                    //    produced, so breaking silently would
-                    //    stall the partition at that offset.
-                    //
-                    // A decode error that leaves the partition
-                    // unable to advance is therefore reported to
-                    // the caller. Whether it is truncation or
-                    // corruption, a partition that cannot get past
-                    // its current offset is a stall, and a stall
-                    // the application cannot see is worse than one
-                    // it can.
+                    // Either the broker cut the trailing batch at
+                    // `partition_max_bytes` (benign: the decoded
+                    // prefix advances the position), or the bytes
+                    // are corrupt. If nothing decoded, the
+                    // partition cannot advance, so the error is
+                    // reported rather than stalling silently.
                     let made_progress = self.progressed || outcome.last_offset.is_some();
                     let truncated_tail =
                         e.protocol_error_kind() == Some(ProtocolErrorKind::TruncatedFrame);

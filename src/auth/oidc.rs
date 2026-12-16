@@ -950,8 +950,7 @@ mod tests {
 
     /// Every byte outside the unreserved set must be escaped. A secret
     /// containing `&` or `=` that escaped unencoded would inject extra form
-    /// fields — the form-encoding equivalent of the HTTP request splitting a
-    /// previous review found in the schema-registry path.
+    /// fields.
     #[test]
     fn form_urlencode_escapes_separators() {
         assert_eq!(form_urlencode("a&b=c"), "a%26b%3Dc");

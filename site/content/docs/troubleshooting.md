@@ -1,13 +1,17 @@
 +++
 title = "Troubleshooting"
-description = "Find a symptom, its usual cause and the fix: missing records, duplicates, rebalances, stuck commits, timeouts and connection failures."
+description = "Fix common Kafka client problems in Rust: consumer receives nothing, duplicates, rebalance loops, growing lag, delivery timeouts and connection failures."
 weight = 118
 
 [extra]
 slug_id = "troubleshooting"
+seo_title = "Troubleshooting Kafka Consumers and Producers in Rust"
 +++
 
-Find the symptom, then check the causes in order. For what an error means and
+Most Kafka client problems are configuration, not bugs: a new group starting at
+the end of the log, auto-commit skipping records after a crash, processing that
+outlasts `max_poll_interval`, or brokers advertising an address the client
+cannot reach. Find the symptom below, then check the causes in order. For what an error means and
 whether it is retriable, see [Error Handling](@/docs/errors.md). For a stall,
 start with the busy and active timers in [Metrics](@/docs/metrics.md) and
 enable `krafka::network=debug` to see which broker handled each request.
@@ -116,5 +120,7 @@ A token or credential expired and its renewal failed. See
 
 ## A request fails with `UNSUPPORTED_VERSION`
 
-krafka needs Apache Kafka 3.9 or later. The consumer group protocol
-(`GroupProtocol::Consumer`) needs 4.0, and share groups need 4.2.
+krafka needs Apache Kafka 3.9 or later. An explicit
+`GroupProtocol::Consumer` needs 4.0 (the default `Auto` falls back to classic),
+and share groups need 4.2. The error names the missing feature and the setting
+that avoids it ([table](@/docs/protocol.md#a-cluster-without-a-feature)).

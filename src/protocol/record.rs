@@ -107,9 +107,8 @@ impl Compression {
     /// no level.
     ///
     /// `Gzip` is zlib's 0–9. `Zstd`'s range comes from the linked libzstd
-    /// rather than a hard-coded constant, because it has widened over time:
-    /// negative "fast" levels were added in 1.3.4 and the floor has moved
-    /// since.
+    /// rather than a hard-coded constant, because it differs between libzstd
+    /// versions.
     #[must_use]
     pub fn level_range(&self) -> Option<std::ops::RangeInclusive<i32>> {
         match self {
@@ -1447,10 +1446,8 @@ mod tests {
     /// A payload that is structured enough to compress but varied enough that
     /// match-finding effort actually matters.
     ///
-    /// The first attempt at these tests used `(i % 7) as u8`, which zstd
-    /// reduces to 24 bytes at *every* level — so the assertion compared 24
-    /// against 24 and the test failed for a reason that had nothing to do with
-    /// the code. Kafka payloads are records, so the fixture is records.
+    /// A trivially periodic payload compresses to the same size at every
+    /// level, so the fixture is JSON-like records, as Kafka payloads are.
     fn compressible_payload() -> Vec<u8> {
         let mut out = String::new();
         let mut x: u64 = 0x2545_F491_4F6C_DD1D;

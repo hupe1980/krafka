@@ -295,23 +295,11 @@ impl AwsMskIamCredentials {
 
     /// Replace the AWS region, preserving every other field.
     ///
-    /// # Why this exists
-    ///
-    /// `secret_access_key` and `session_token` are deliberately unreadable —
-    /// see the type-level note. Without a consuming setter that hygiene became
-    /// an obstacle: an embedder that loads credentials with
-    /// [`from_env`](Self::from_env) but takes the region from its own
-    /// configuration file had no way to combine the two. The natural-looking
-    /// workaround —
-    ///
-    /// ```rust,ignore
-    /// AwsMskIamCredentials::new(creds.access_key_id(), secret, configured_region)
-    /// ```
-    ///
-    /// — silently **drops the session token**, and every deployment using an
-    /// assumed role, an EC2/ECS instance profile or an EKS web identity then
-    /// fails SigV4 verification at connect time with an error that never
-    /// mentions the token.
+    /// Use this to combine credentials from [`from_env`](Self::from_env)
+    /// with a region from your own configuration: the secret and session
+    /// token are not readable, and rebuilding with [`new`](Self::new) would
+    /// drop the session token, so assumed roles, instance profiles and EKS
+    /// web identities would fail SigV4 verification.
     ///
     /// ```rust
     /// use krafka::auth::AwsMskIamCredentials;

@@ -5,7 +5,13 @@ weight = 22
 
 [extra]
 slug_id = "upgrading"
+seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
+
+Each section lists the breaking changes of one release as before/after pairs.
+Upgrade one minor version at a time; the compiler finds most of these, and the
+tables below give the replacement. The full list of changes is in the
+[CHANGELOG](https://github.com/hupe1980/krafka/blob/main/CHANGELOG.md).
 
 ## From 0.35
 
@@ -27,18 +33,17 @@ let consumer = kafka
     .await?;
 ```
 
-`group_remote_assignor` is accepted with the default and ignored when the
-coordinator serves only classic. Exhaustive matches on `GroupProtocol` need
-an `Auto` arm. `Consumer::group_protocol()` reports the protocol in use. The
-property `group.protocol` takes `classic`, `consumer` or `auto`.
+- Exhaustive matches on `GroupProtocol` need an `Auto` arm.
+- `Consumer::group_protocol()` reports the protocol in use.
+- `group_remote_assignor` is ignored when `Auto` chooses classic.
+- The property `group.protocol` takes `classic`, `consumer` or `auto`.
 
 ### Consumer and share-consumer sizes
 
-Size settings take `usize`, like the producer's. Zero is rejected where it
-would stall the client, and a byte size above `i32::MAX` is a build-time
-`KrafkaError::Config` instead of a negative number on the wire.
+Size settings take `usize`. Zero is rejected where it would stall the client;
+a byte size above `i32::MAX` is a `KrafkaError::Config` at `build()`.
 
-| Before | Now |
+| 0.35 | 0.36 |
 |---|---|
 | `max_poll_records(-1)` | `max_poll_records(usize::MAX)` |
 | `max_buffered_records(0)` | `max_buffered_records(None)` |
@@ -58,23 +63,22 @@ let consumer = kafka
 
 ### Security from the environment
 
-`AuthConfig::from_env` is gone. `Kafka::builder_from_env()` reads the same
-`KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_*` and `KAFKA_SSL_*` variables as
-Kafka properties (`KAFKA_SASL_USERNAME` is `sasl.username`), and every other
-`KAFKA_<KEY>` that names a supported property. `KAFKA_SASL_OAUTHBEARER_TOKEN`
-and `KAFKA_SSL_SNI_HOSTNAME` are no longer read: use the OIDC keys
-(`KAFKA_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL`, `KAFKA_SASL_OAUTHBEARER_CLIENT_ID`,
-`KAFKA_SASL_OAUTHBEARER_CLIENT_SECRET`), or `AuthConfig::sasl_oauthbearer` and
-`TlsConfig::with_sni_hostname` in code. Where code called
-`.security(AuthConfig::from_env()?)`, start from `Kafka::builder_from_env()?`
-and keep the other setters.
+| 0.35 | 0.36 |
+|---|---|
+| `Kafka::builder(..).security(AuthConfig::from_env()?)` | `Kafka::builder_from_env()?`, other setters unchanged |
+| `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_*`, `KAFKA_SSL_*` | the same names, read as Kafka properties (`KAFKA_SASL_USERNAME` is `sasl.username`) |
+| `KAFKA_SASL_OAUTHBEARER_TOKEN` | `KAFKA_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL`, `_CLIENT_ID`, `_CLIENT_SECRET`, or `AuthConfig::sasl_oauthbearer` |
+| `KAFKA_SSL_SNI_HOSTNAME` | `TlsConfig::with_sni_hostname` |
+
+`builder_from_env()` also reads every other `KAFKA_<KEY>` that names a
+supported property.
 
 ### Typed producer and serdes
 
-`TypedProducer::send(topic, key, value)` and `enqueue(topic, key, value)`
-are a record builder, which also sets headers, partition and timestamp:
+`TypedProducer` sends through a record builder, which also sets headers,
+partition and timestamp:
 
-| Before | Now |
+| 0.35 | 0.36 |
 |---|---|
 | `typed.send("t", &k, &v).await?` | `typed.record("t").key(&k).value(&v).send().await?` |
 | `typed.enqueue("t", &k, &v).await?` | `typed.record("t").key(&k).value(&v).enqueue().await?` |
@@ -86,10 +90,10 @@ code that names the type without it still compiles.
 
 ### Record headers
 
-`Headers` is a type rather than `Vec<(String, Option<Bytes>)>`. Consumed
-header keys point into the fetched bytes instead of being copied.
+`Headers` is a type rather than `Vec<(String, Option<Bytes>)>`; consumed keys
+point into the fetched bytes.
 
-| Before | Now |
+| 0.35 | 0.36 |
 |---|---|
 | `headers.push(("k".to_string(), Some(v)))` | `headers.append("k", Some(v))` |
 | `for (k, v) in &headers` (`&String`, `&Option<Bytes>`) | `for (k, v) in &headers` (`&str`, `Option<&Bytes>`) |
@@ -98,69 +102,48 @@ header keys point into the fetched bytes instead of being copied.
 | `record.headers_by_key(k)` | `record.headers.get_all(k)` |
 | `let h: Headers = vec![..]` | `Headers::from(vec![..])` or `.collect()` |
 
-`get` and `get_str` return the last header with the key, as Java's
-`lastHeader` does; `record.header` returned the first. `append` keeps repeated keys.
-`Record::header` and `null_header` take a `&'static str` or a `String` key,
-without copying it; pass `key.to_owned()` for a borrowed one. The
-[`headers` example](https://github.com/hupe1980/krafka/blob/main/examples/headers.rs)
-runs the whole round trip.
-
-The `polls` counter, `empty_polls`, the poll latency and the `poll` span
-count `poll` calls and the `recv` calls that run the full poll path. A
-`recv` that returns an already fetched record counts as a poll for
-`max_poll_interval` but adds none of them.
+- `get` and `get_str` return the **last** header with the key (Java's
+  `lastHeader`); `record.header` returned the first. `append` keeps repeated keys.
+- `Record::header` and `null_header` take a `&'static str` or `String` key;
+  pass `key.to_owned()` for a borrowed one.
+- The [`headers` example](https://github.com/hupe1980/krafka/blob/main/examples/headers.rs)
+  runs the whole round trip.
 
 ### Admin: `create_topics`
 
-`create_topics` returns a `Result<CreatedTopic>` per topic, with the topic ID,
-partition count, replication factor and effective configs. Match `Ok(_)`
-where code matched `Ok(())`.
+`create_topics` returns `Result<CreatedTopic>` per topic (ID, partition count,
+replication factor, effective configs). Match `Ok(_)` where code matched `Ok(())`.
 
 ### Latency metrics
 
-Every `krafka_*_seconds` latency renders as a Prometheus histogram
-(`_bucket{le}`, `_sum`, `_count`) instead of a summary. The `_sum` and
-`_count` series keep their names, so mean-latency queries are unchanged; a
-scraper or recording rule that expects `# TYPE … summary` needs the new type.
-`_max_seconds` is the largest sample of the last 30 to 60 seconds, not of the
-client's life; the lifetime maximum stays in `Latency::max`. KIP-714 pushes
-the same recent maximum as `.max`.
+| 0.35 | 0.36 |
+|---|---|
+| `krafka_*_seconds` is a Prometheus summary | a histogram (`_bucket{le}`, `_sum`, `_count`); `_sum` and `_count` keep their names |
+| `_max_seconds`: lifetime maximum | maximum of the last 30–60 s (also KIP-714 `.max`); lifetime maximum in `Latency::max` |
+| `polls`, `empty_polls`, poll latency and the `poll` span count every `recv` | they count `poll` and the `recv` calls that run the full poll path |
 
-### Testing
+Recording rules that expect `# TYPE … summary` need the new type.
 
-`FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
-return a `FaultHandle` that counts hits; drop the value where it is not needed.
+### Testing, OIDC and error text
 
-### Error messages
-
-A missing AWS region reads "no AWS region: set AWS_REGION or a region in the
-AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects `assertion`:
-use `ClientCredentials::assertion`. Code that matched on the old text needs
-the new one.
+| 0.35 | 0.36 |
+|---|---|
+| `FakeBroker::clear_hooks` | `clear_faults` |
+| `on`, `on_once`, `on_times` return `()` | return a `FaultHandle` that counts hits |
+| `form_parameter("assertion", ..)` | `ClientCredentials::assertion` (the form key is rejected) |
+| missing-region error text | "no AWS region: set AWS_REGION or a region in the AWS profile" |
 
 ## From 0.34
 
-Run `cargo add krafka@0.35` and keep the features your service uses.
+| 0.34 | 0.35 |
+|---|---|
+| exhaustive match on `ClientCredentials` | add `ClientCredentials::SecretPost` |
+| form secret via `.form_parameter("client_secret", ..)` | `.credentials(ClientCredentials::secret_post(secret)).client_id(id)` |
+| `.form_parameter()` with `grant_type`, `client_id`, `client_secret`, `client_assertion`, `client_assertion_type` or `scope` | `.credentials()`, `.client_id()`, `.scope()`; the provider sets grant and assertion types |
+| MSK IAM region from the environment at build time | resolved on first connection: set `AWS_REGION` or a profile; cross-region clusters keep `aws_msk_iam_default_chain(region)` |
+| MSK credentials fetched per connection | reused until one minute before expiry (five minutes without one); use [a custom provider](@/docs/authentication.md#aws-msk-iam-authentication) to fetch per dial |
 
-### OIDC client credentials
-
-Handle `ClientCredentials::SecretPost` in exhaustive matches. Use
-`.credentials(ClientCredentials::secret_post(secret)).client_id(id)` for
-form authentication. Keep `ClientCredentials::secret(id, secret)` for HTTP Basic.
-
-Remove `grant_type`, `client_id`, `client_secret`, `client_assertion`,
-`client_assertion_type` and `scope` from `.form_parameter()` calls. Use
-`.credentials()`, `.client_id()` and `.scope()` instead. The provider sets
-the grant and assertion types. Custom providers must return valid, unexpired tokens.
-
-### Amazon MSK IAM
-
-With `aws-msk`, environment configuration resolves the region on first
-connection. Set `AWS_REGION` or configure a profile. For a cross-region
-cluster, keep `AuthConfig::aws_msk_iam_default_chain(region)`.
-
-Connections reuse credentials until one minute before expiry, or for five
-minutes without an expiry. If credentials must be fetched on every dial,
-use [a custom provider](@/docs/authentication.md#aws-msk-iam-authentication).
+`ClientCredentials::secret(id, secret)` stays HTTP Basic. Custom token
+providers must return valid, unexpired tokens.
 
 For earlier versions, start with the [0.34 migration guide](https://github.com/hupe1980/krafka/blob/v0.34.1/site/content/docs/upgrading.md).

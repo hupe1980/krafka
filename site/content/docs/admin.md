@@ -1,28 +1,31 @@
 +++
 title = "Admin Client"
-description = "Topics, partitions, configs, ACLs, quotas, consumer groups, delegation tokens and cluster features."
+description = "Manage Kafka from Rust: topics, partitions, configs, ACLs, quotas, consumer and share group offsets, transactions, features and the KRaft quorum."
 weight = 60
 
 [extra]
 slug_id = "admin"
+seo_title = "Kafka Admin Client for Rust"
 +++
 
-## Overview
-
-`AdminClient` manages a cluster: topics and partitions, configurations,
-ACLs, consumer, share and Streams groups, offsets, transactions, client
-quotas, SCRAM credentials, delegation tokens, features, log directories,
-leader elections, reassignments and the KRaft quorum.
+`AdminClient` is krafka's Kafka admin API, the Rust counterpart of Java's
+`Admin`: create and delete topics, add partitions, describe and alter configs,
+manage ACLs, client quotas, SCRAM credentials and delegation tokens, inspect
+and reset consumer, share and Streams group offsets, find and abort hanging
+transactions, and change features, replica placement and the KRaft quorum. Get
+one with `kafka.admin()`; it shares the handle's connections and security.
 
 ## Basic Usage
 
 ```rust,compile
 use krafka::admin::{AdminClient, ListTopicsOptions};
+use krafka::auth::AuthConfig;
 use krafka::error::Result;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let admin = krafka::Kafka::builder("localhost:9092")
+        .security(AuthConfig::sasl_scram_sha512("username", "password")) // optional
         .connect()
         .await?
         .admin();
@@ -35,12 +38,13 @@ async fn main() -> Result<()> {
 }
 ```
 
+Security is set on the handle; see [Authentication](@/docs/authentication.md).
+
 ## The shape of every operation
 
-Every operation is one method. It takes its arguments as krafka types and an
-options struct named after it — `CreateTopicsOptions`,
-`DescribeConfigsOptions`, `ListOffsetsOptions` — whose `Default` is the usual
-choice. Options are set with builder methods:
+Every operation is one method taking krafka types and an options struct named
+after it (`CreateTopicsOptions`, `ListOffsetsOptions`); `Default` is the usual
+choice:
 
 ```rust,compile
 use krafka::admin::{CreateTopicsOptions, NewTopic};
@@ -56,13 +60,10 @@ let results = admin
 
 ### One result per item
 
-An operation over several items — topics, partitions, groups, resources,
-brokers — returns a `Result` **per item**, keyed by the item. One item's
-failure does not fail the others. The outer `Result` fails only for what
-applies to the whole call: a closed client or invalid arguments.
-
-Per-item errors keep the broker's code as `KrafkaError::Broker { code, .. }`,
-so they can be matched and `is_retriable()` means what it says:
+An operation over several items returns a `Result` **per item**, keyed by the
+item; one failure does not fail the others. The outer `Result` fails only for
+the whole call (closed client, invalid arguments). Per-item errors keep the
+broker's code as `KrafkaError::Broker { code, .. }`:
 
 ```rust,compile
 use krafka::admin::{CreateTopicsOptions, NewTopic};
@@ -82,13 +83,14 @@ for (topic, result) in results {
 }
 ```
 
-An operation that asks one node one question — `describe_cluster`,
-`describe_acls`, `list_consumer_group_offsets` for one group — returns that
-answer, and a broker error for the request as a whole is its `Err`.
+A single-question operation (`describe_cluster`, `describe_acls`) returns the
+answer directly, and a broker error is its `Err`.
 
 ### Routing
 
-Each request goes to the node that can answer it:
+Each request goes to the node that can answer it. Keys for the same node share
+one request; requests to different nodes run concurrently. Coordinator lookups
+are batched (`FindCoordinator` v4+) and cached until the coordinator moves.
 
 | Target | Operations |
 |---|---|
@@ -99,16 +101,11 @@ Each request goes to the node that can answer it:
 | A named broker | broker and broker-logger configs, log directories, `list_consumer_groups` and `list_transactions` (every broker), replica log-dir moves |
 | Any broker | describe cluster/ACLs/quotas/features/quorum/topics, other configs, token renew/expire/describe, FindCoordinator |
 
-Keys bound for the same node go in one request; requests to different nodes
-run concurrently.
-
 ### Retries and the deadline
 
-Items whose attempt can succeed elsewhere or later are retried with backoff,
-with the node chosen again: a coordinator is looked up again after
-`NOT_COORDINATOR`, metadata is fetched again after `NOT_CONTROLLER` or a
-leader change, and an any-broker request moves to another broker when the
-first one fails.
+Retriable items are retried with backoff against a freshly chosen node: a new
+coordinator lookup after `NOT_COORDINATOR`, new metadata after
+`NOT_CONTROLLER` or a leader change, another broker for any-broker requests.
 
 - **Reads** are retried on any retriable error, including a connection that
   dropped with the request in flight.
@@ -119,10 +116,9 @@ first one fails.
   `THROTTLING_QUOTA_EXCEEDED`. A write that was sent and never answered fails
   with its `Network` or `Timeout` error, because it may have been applied.
 
-Every call is bounded by its `timeout`, by default the client's
-`default_api_timeout` (60 s, as Java's `default.api.timeout.ms`). Lookups,
-attempts and backoff all fit inside it. An item still failing at the deadline
-reports the broker's last answer, or `KrafkaError::Timeout`.
+Every call is bounded by its `timeout`, by default `default_api_timeout` (60 s,
+Java's `default.api.timeout.ms`). An item still failing at the deadline reports
+the broker's last answer, or `KrafkaError::Timeout`.
 
 ```rust,compile
 use std::time::Duration;
@@ -146,35 +142,6 @@ only the `connections` section. KIP-714 metrics push is **off** for the admin
 client, as in Java; `metrics_push(true)` turns it on, and
 `client_instance_id(timeout)` then returns the broker-assigned id. See
 [Metrics](@/docs/metrics.md).
-
-## Authentication
-
-### SASL/SCRAM
-
-```rust,compile
-let admin = krafka::Kafka::builder("localhost:9092")
-    .security(krafka::auth::AuthConfig::sasl_scram_sha512("username", "password"))
-    .connect()
-    .await?
-    .admin();
-admin.close().await?;
-```
-
-### Generic AuthConfig
-
-For AWS MSK IAM or other configurations:
-
-```rust,compile
-use krafka::auth::AuthConfig;
-
-let auth = AuthConfig::aws_msk_iam("access_key", "secret_key", "us-east-1");
-let admin = krafka::Kafka::builder("msk-broker:9098")
-    .security(auth)
-    .connect()
-    .await?
-    .admin();
-admin.close().await?;
-```
 
 ## Topics
 
@@ -201,13 +168,11 @@ for (topic, result) in &results {
 }
 ```
 
-Each created topic is a `CreatedTopic` carrying what the controller reports:
-the topic ID, the partition count, the replication factor and `configs`, the
-topic's effective configuration. A `validate_only` request returns the same
-shape without a topic ID, so a dry run shows the defaults the controller
-would apply. A caller allowed to create a topic but not to describe its
-configs gets `configs: Err(..)` with `TopicAuthorizationFailed` while the
-topic itself succeeds. Sensitive values are `None`.
+Each `CreatedTopic` carries the topic ID, partition count, replication factor
+and effective `configs` (sensitive values `None`). A `validate_only` dry run
+returns the same without an ID, showing the defaults the controller would
+apply. Without permission to describe configs, `configs` is
+`Err(TopicAuthorizationFailed)` while the topic itself succeeds.
 
 `NewTopic::with_replica_assignment` places replicas explicitly (partition →
 broker IDs, the first being the preferred leader).
@@ -418,7 +383,9 @@ for (broker, listing) in &per_broker {
 }
 ```
 
-`delete_consumer_groups` deletes each group at its coordinator.
+`delete_consumer_groups` deletes each group at its coordinator; a failure
+carries the broker's error code and message (treat the message as untrusted
+text).
 
 ### Committed offsets and lag
 
@@ -504,16 +471,13 @@ for (tp, result) in &offsets {
 
 ## Streams groups (KIP-1071)
 
-To inspect the full processing graph on Kafka 4.4+, pass
-`DescribeStreamsGroupsOptions::default().include_topology_description(true)`.
-Check `topology_description` for `Available`, `NotStored`, `Error` or
-`NotRequested`. The available graph includes source topics, state stores,
-downstream nodes and global stores. An explicit request fails on older
-coordinators. The default keeps the smaller response.
-
-`describe_streams_groups` returns a Streams application's topology, members,
-task assignments and offsets (Kafka 4.1+). It only reads: krafka cannot join a
-Streams group.
+`describe_streams_groups` returns a Kafka Streams application's topology,
+members, task assignments and offsets (Kafka 4.1+). It only reads: krafka
+cannot join a Streams group. On Kafka 4.4+,
+`include_topology_description(true)` also returns the processing graph
+(source topics, state stores, nodes, global stores); check
+`topology_description` for `Available`, `NotStored`, `Error` or
+`NotRequested`. Older coordinators refuse that request.
 
 ```rust,compile
 use krafka::admin::DescribeStreamsGroupsOptions;
@@ -645,27 +609,6 @@ println!("{:?}", quotas.get(&alice));
 
 A value of `None` in an alteration removes that quota.
 
-## Coordinator lookups
-
-Pass multiple group IDs in one admin call. On brokers supporting
-`FindCoordinator` v4 or later, krafka deduplicates keys and looks up up to
-256 at once. Group IDs and transactional IDs use separate requests.
-Responses are matched by key, so broker reply order does not matter.
-Older brokers receive one lookup per key. A coordinator move invalidates
-the affected route, and completed operations keep their results.
-
-## Controller registrations
-
-Kafka 4.4 adds `AdminClient::unregister_controller`. This operation removes
-an inactive controller registration and requires an explicit controller ID
-and `UnregisterControllerOptions`. Verify the ID against quorum membership
-before calling. A broker ID from cluster discovery is insufficient.
-An active controller rejects removal. If the connection drops before the
-reply, inspect the quorum before deciding whether to retry.
-
-Group deletion on Kafka 4.4 preserves each failed group's broker message
-alongside its error code. Treat diagnostic text as untrusted input.
-
 ## Features (KIP-584)
 
 ```rust,compile
@@ -685,10 +628,9 @@ let results = admin
     .await?;
 ```
 
-Supported features come from one broker's `ApiVersions` answer, and differ
-between brokers during a rolling upgrade. Name the broker to ask with
-`node_id` (KIP-1160); an id that is not in the cluster metadata fails the call
-instead of falling back to another broker:
+Supported features come from one broker's `ApiVersions` and can differ during
+a rolling upgrade. `node_id` (KIP-1160) names the broker to ask; an unknown id
+fails rather than fall back:
 
 ```rust,compile
 use krafka::admin::DescribeFeaturesOptions;
@@ -813,12 +755,11 @@ let aborted = admin
     .await?;
 ```
 
-`abort_transaction` writes ABORT markers to each partition's leader. The
-coordinator epoch is read from the producer state on those partitions unless
-`AbortTransactionOptions::coordinator_epoch` gives it; a leader with no cached
-epoch accepts any epoch, so krafka does not send a guessed one. Partitions that disagree
-on the epoch are a retriable `CONCURRENT_TRANSACTIONS`: the transaction is
-mid-transition.
+`abort_transaction` writes ABORT markers at each partition's leader, taking
+the coordinator epoch from the partitions' producer state unless
+`AbortTransactionOptions::coordinator_epoch` sets it. Partitions that disagree
+on the epoch give a retriable `CONCURRENT_TRANSACTIONS` (the transaction is
+mid-transition).
 
 `list_transactions` asks every broker and returns a result per broker;
 `transactional_id_pattern` needs Kafka 4.1+ (KIP-1152).
@@ -878,33 +819,25 @@ if let Some(directory_id) = quorum.voters[0].directory_id {
 }
 ```
 
-`QuorumListener::new(name, host, port)` builds an endpoint by hand. Both
-calls return once the controller commits the new voter set. `cluster_id` on
-either options struct makes a controller of any other cluster refuse the
-change with `INCONSISTENT_CLUSTER_ID`.
+`QuorumListener::new(name, host, port)` builds an endpoint by hand. Both calls
+return once the controller commits the new voter set; `cluster_id` on the
+options makes another cluster's controller refuse with
+`INCONSISTENT_CLUSTER_ID`. Arguments are validated before sending (non-negative
+ID, non-zero directory ID, at least one complete listener, unique listener
+names). "Not applied" answers such as `NOT_CONTROLLER` are retried within the
+deadline; a lost reply or `REQUEST_TIMED_OUT` leaves the outcome unknown, so
+describe the quorum before retrying (a blind retry can report
+`DUPLICATE_VOTER` or `VOTER_NOT_FOUND` for a change that succeeded).
 
-The arguments are checked and the API version is negotiated before anything
-is sent. Invalid arguments are a negative ID, an all-zero directory ID, no
-listener, or a listener without a name, a host or a port. A repeated listener
-name is also invalid. A change is sent once. `NOT_CONTROLLER` and the other
-answers that mean "not applied" are retried within the deadline. A lost
-reply, a deadline that passes after sending, or `REQUEST_TIMED_OUT` fail the
-call with the outcome unknown. Describe the quorum before trying again,
-because a blind retry can report `DUPLICATE_VOTER` or `VOTER_NOT_FOUND` for a
-change that succeeded.
+### Unregistering a controller
 
-## Common topic configurations
+`unregister_controller(controller_id, UnregisterControllerOptions::default())`
+removes an inactive controller registration (Kafka 4.4+). Take the ID from the
+quorum, not from broker discovery; an active controller refuses. After a lost
+reply, inspect the quorum before retrying.
 
-| Configuration | Type | Default | Description |
-|--------------|------|---------|-------------|
-| `cleanup.policy` | String | `delete` | `delete` or `compact` |
-| `compression.type` | String | `producer` | Compression type |
-| `retention.ms` | Long | `604800000` | Message retention time (-1 = infinite) |
-| `retention.bytes` | Long | `-1` | Max partition size (-1 = infinite) |
-| `segment.bytes` | Int | 1GB | Segment file size |
-| `min.insync.replicas` | Int | `1` | Min ISR for writes with acks=all |
-| `max.message.bytes` | Int | `1048588` | Max record batch size |
-| `unclean.leader.election.enable` | Bool | `false` | Allow unclean leader election |
+Common topic settings for `NewTopic::with_config` are listed under
+[Topic Configuration](@/docs/configuration.md#topic-configuration).
 
 ## Next Steps
 

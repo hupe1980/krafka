@@ -1,14 +1,18 @@
 +++
 title = "Production Checklist"
-description = "What to decide before running krafka in production: delivery guarantees, commits, rebalances, shutdown, security and monitoring."
+description = "Kafka production checklist for Rust services: offset commits, rebalances, delivery guarantees, graceful shutdown, security, metrics and health probes."
 weight = 95
 
 [extra]
 slug_id = "production"
+seo_title = "Kafka Production Checklist for Rust Services"
 +++
 
-Each item names the default and when to change it. When something goes wrong,
-start from [Troubleshooting](@/docs/troubleshooting.md).
+Before a krafka service goes live, decide where new consumer groups start,
+when offsets are committed, how shutdown leaves the group, which delivery
+guarantee the producer gives, and what you alert on. Each item below names the
+default and when to change it. When something goes wrong, start from
+[Troubleshooting](@/docs/troubleshooting.md).
 
 ## Consumers
 
@@ -28,8 +32,10 @@ start from [Troubleshooting](@/docs/troubleshooting.md).
 - [ ] **Slow batches.** The slowest batch must finish within
   `max_poll_interval` (5 min). Lower `max_poll_records` (500) for slow
   handlers.
-- [ ] **Group protocol.** `GroupProtocol::Consumer` (Kafka 4.0+) rebalances
-  incrementally on the broker. Classic is the default and works with 3.9
+- [ ] **Group protocol.** `GroupProtocol::Auto` (the default) uses the KIP-848
+  consumer protocol, which rebalances incrementally on the broker, where the
+  coordinator serves it (Kafka 4.0+), and classic otherwise. Pin `Consumer` or
+  `Classic` only to rule out the other
   ([Choosing the group protocol](@/docs/consumer.md#choosing-the-group-protocol)).
 - [ ] **Restarts without rebalances.** Give each replica a stable
   `group_instance_id`, such as the StatefulSet pod name
@@ -69,7 +75,8 @@ start from [Troubleshooting](@/docs/troubleshooting.md).
   `partition_lag_series` to name a stuck partition, and on poll age against
   `max_poll_interval` ([Metrics](@/docs/metrics.md#alerting-on-a-consumer)).
 - [ ] **Probes.** Answer the liveness probe with `kafka.health().is_live()`
-  and the readiness probe with `is_ready()`
+  and the readiness probe with `is_ready()`; each producer, consumer and share consumer also has its own
+  `health()`
   ([Health probes](@/docs/metrics.md#health-probes)).
 - [ ] **Traces.** Bridge the `tracing` spans to your collector. Keys and
   values are never recorded.

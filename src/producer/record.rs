@@ -563,9 +563,8 @@ impl RecordMetadata {
     /// broker has already committed the batch from an earlier attempt. The data
     /// **is** in Kafka, but the original log offset is not available.
     ///
-    /// This is now driven by an explicit discriminator rather than
-    /// `offset == -1`, which also matched the `acks = 0` path and therefore
-    /// reported "deduplicated" for records with no durability guarantee at all.
+    /// Records sent with `acks = 0` also have no offset, but are never
+    /// reported as deduplicated.
     #[inline]
     pub fn is_deduplicated(&self) -> bool {
         self.delivery == DeliveryConfirmation::Deduplicated

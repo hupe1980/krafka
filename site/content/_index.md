@@ -1,11 +1,11 @@
 +++
-title = "krafka — Apache Kafka client for Rust and Tokio"
-description = "krafka is an async Apache Kafka client for Rust and Tokio. Produce and consume records, run transactions and test without a cluster or librdkafka."
+title = "krafka: pure-Rust Apache Kafka client for Tokio and Python asyncio"
+description = "Pure-Rust Apache Kafka client for Tokio, without librdkafka: exactly-once transactions, KIP-848 consumer groups, share groups, admin, and Python bindings."
 template = "index.html"
 
 [extra]
 tagline = "Apache Kafka client for Rust and Tokio"
-lede = "Use krafka to produce and consume records asynchronously on Kafka 3.9+. Run transactions and test locally without librdkafka."
+lede = "Produce, consume and administer Apache Kafka 3.9+ from async Rust, with exactly-once transactions and an in-process test broker. No librdkafka, no OpenSSL. Also on PyPI for asyncio."
 
 [[extra.pillars]]
 title = "Build requirements"
@@ -26,6 +26,18 @@ body = "Producers are idempotent by default. A delivery timeout tells you whethe
 [[extra.faq]]
 q = "Does krafka need librdkafka?"
 a = "No. krafka implements the Kafka protocol in Rust. The default build needs Rust and a C compiler for `ring`, and links neither librdkafka nor OpenSSL."
+
+[[extra.faq]]
+q = "Is krafka an alternative to rust-rdkafka?"
+a = "Yes. rust-rdkafka wraps the C library librdkafka; krafka is written in Rust on Tokio. The [migration guide](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) maps librdkafka properties and `FutureProducer`/`StreamConsumer` calls."
+
+[[extra.faq]]
+q = "Does krafka support KIP-848 consumer groups and share groups?"
+a = "Yes. The default `GroupProtocol::Auto` runs the KIP-848 protocol where the broker serves it (Kafka 4.0+) and the classic protocol otherwise. `ShareConsumer` joins KIP-932 share groups on Kafka 4.2+."
+
+[[extra.faq]]
+q = "Is there a Python asyncio Kafka client built on krafka?"
+a = "Yes. `pip install krafka` installs an asyncio producer, transactional producer, consumer and admin client, one abi3 wheel per platform with no librdkafka. See the [Python guide](https://hupe1980.github.io/krafka/docs/python/)."
 
 [[extra.faq]]
 q = "Which Kafka versions does krafka support?"
@@ -125,5 +137,7 @@ async fn main() -> krafka::Result<()> {
 - [Test without Kafka](@/docs/testing.md#run-the-round-trip) shows how to verify delivery and committed offsets in process.
 - [Authentication](@/docs/authentication.md) covers TLS, SASL, [OAuth token sharing](@/docs/authentication.md#sharing-a-bearer-token) and [Amazon MSK IAM](@/docs/authentication.md#aws-msk-iam-authentication).
 - [Metrics](@/docs/metrics.md) covers Prometheus output, tracing spans and broker telemetry.
-- [Compression](@/docs/configuration.md#compression-values) explains which codecs need a Cargo feature.
+- [Compression](@/docs/producer.md#compression) explains which codecs need a Cargo feature.
+- [Exactly-once transactions](@/docs/producer.md) and [consumer groups](@/docs/consumer.md) cover delivery guarantees and rebalancing.
+- [Python](@/docs/python.md) covers the asyncio package.
 - [Migrating from rdkafka](@/docs/migrating-from-rdkafka.md) maps configuration and client calls.

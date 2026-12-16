@@ -702,9 +702,8 @@ pub struct GroupState {
     /// KIP-848 members, keyed by client-generated member ID.
     ///
     /// Separate from [`Self::members`], which models the classic
-    /// JoinGroup/SyncGroup protocol. The two protocols have different member
-    /// identity and epoch rules, and conflating them in one map made it
-    /// impossible to model either faithfully.
+    /// JoinGroup/SyncGroup protocol: the two protocols have different member
+    /// identity and epoch rules.
     pub consumer_members: HashMap<String, ConsumerGroupMemberState>,
     /// Epoch the whole group is on. Bumped whenever the set of members or
     /// their subscriptions changes, which is what forces reconciliation.

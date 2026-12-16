@@ -1,18 +1,19 @@
 +++
 title = "Producer"
-description = "Batching, compression, partitioning, idempotence and exactly-once transactions."
+description = "Produce to Kafka from Rust: acks, batching, compression, partitioning, idempotence, exactly-once transactions and two-phase commit."
 weight = 30
 
 [extra]
 slug_id = "producer"
+seo_title = "Kafka Producer in Rust: Idempotence and Exactly-Once"
 +++
 
-## Overview
-
-The producer is idempotent by default, batches per partition, compresses with
-gzip, snappy, lz4 or zstd, partitions keys as the Java client does, and
-supports exactly-once transactions, typed serializers, interceptors, metrics
-and `tracing` spans.
+krafka's `Producer` is an async Kafka producer for Tokio, written in pure Rust.
+It is idempotent by default (`acks=all`, no duplicates on retry), batches per
+partition, compresses with gzip, Snappy, LZ4 or Zstd, and hashes keys with
+murmur2 like the Java client. For exactly-once processing, build a
+`TransactionalProducer` with `build_transactional(id)` and commit consumer
+offsets with `send_offsets` (KIP-447).
 
 ## Basic Usage
 
@@ -73,8 +74,6 @@ mutes the connection. Prefer `Acks::Leader` unless you measured the difference.
 
 ### Compression
 
-Choose the right compression codec for your workload:
-
 ```rust,compile
 use krafka::producer::Producer;
 use krafka::Compression;
@@ -125,10 +124,9 @@ let producer = krafka::Kafka::builder("localhost:9092")
 | Zstd | what the linked libzstd reports — negative "fast" levels through 22 | 3 |
 | Snappy, LZ4 | takes no level | — |
 
-A level on a codec that takes none, or outside the codec's range, is rejected
-at `build()` (and `build_transactional`); per-topic codec overrides are checked
-against it too. Higher zstd levels are not reliably smaller and cost much more
-CPU above about 9 — measure against your own payloads.
+`build()` and `build_transactional` reject a level the codec does not take or
+outside its range, including against per-topic codec overrides. Zstd levels
+above about 9 cost much more CPU and are not reliably smaller.
 
 ### Batching
 
@@ -162,8 +160,6 @@ travel in one Produce request (at most 5 in flight per broker), up to
 locally before any I/O.
 
 ### Memory Backpressure
-
-The producer limits memory usage to prevent unbounded growth under high load:
 
 ```rust,compile
 use krafka::producer::Producer;
@@ -200,26 +196,19 @@ queues an update and a tombstone before an invalid topic stops admission.
 cargo run --example producer_page --features test-broker
 ```
 
-The example caps a page at 1,024 records before enqueueing anything. Bound
-the bytes you read from the source too. The producer's buffer budget excludes
-records still held by the caller.
+1. Cap the page (the example uses 1,024 records) and its bytes: the producer's
+   buffer budget does not count records the caller still holds.
+2. Pass one absolute deadline to the admission loop; each enqueue is also
+   bounded by `max_block`. A synchronous interceptor can run past it.
+3. Validate mandatory policy before enqueueing: an interceptor error is only
+   logged.
+4. Settle the accepted prefix even if admission stopped. `outcomes[i]` then
+   belongs to input `i`, and the first unqueued index is `outcomes.len()`.
+   Reconcile ambiguous deliveries by a durable ID before replaying.
 
-1. Pass one absolute deadline to the admission loop. Each enqueue also has
-   its own `max_block` limit. A synchronous interceptor can run past a deadline.
-2. Keep the original record until enqueue returns a handle. Cloning shares
-   the payload bytes but can copy topic and header data. A returned interceptor
-   error is advisory. Validate mandatory policy before enqueue.
-3. Settle the accepted prefix even if admission stopped. Delivery runs concurrently.
-   Reading handles in input order keeps indices stable across brokers. It can
-   delay observing a later success behind a slow earlier request.
-4. After settling, `outcomes[i]` corresponds to input `i`. The first unqueued
-   index is `outcomes.len()`. Fix the rejected input before resubmitting the
-   suffix. Reconcile ambiguous deliveries by durable ID before replay.
-
-Keep the page itself alive when cancelling a wait. Resume settlement to
-observe pending outcomes. Dropping handles discards access to the results
-while delivery continues. A page has no atomicity guarantee. Use a transaction
-when all updates must become visible together.
+Dropping the handles does not stop delivery; it only discards the results. A
+page is not atomic: use a transaction when all updates must become visible
+together.
 
 ## Flushing
 
@@ -268,7 +257,8 @@ with the default partitioner the same key is enough.
 
 ### Null header values
 
-Header values carry the same distinction, as `Vec<(String, Option<Bytes>)>`:
+`Headers` keeps the same distinction: each value is an `Option<Bytes>`, and a
+key may repeat. `get`, `get_all` and `get_str` read them back.
 
 ```rust,compile
 use krafka::producer::Record;
@@ -278,9 +268,8 @@ let record = Record::new("events", b"payload".to_vec())
     .null_header("X-Flag");            // null, not zero-length
 ```
 
-`headers(list)` replaces the whole list in one step, for headers filled
-elsewhere, such as by a schema-registry encoder or copied from a consumed
-record:
+`headers(..)` replaces all headers at once, for example with ones copied
+from a consumed record:
 
 ```rust,compile
 use krafka::producer::Record;
@@ -300,21 +289,15 @@ removed from the table and reported as a `TableChange` with `is_delete()`.
 
 ### Default partitioning
 
-The default partitioner implements the sticky byte threshold from KIP-794.
-It does not weight partitions by broker queue size or exclude slow brokers.
+- A keyed record goes to `murmur2(key) mod partitions`, the partition a Java
+  producer picks. A leader outage never changes the divisor, so a keyed write
+  waits for its partition to recover.
+- Keyless records stick to one partition until at least `batch_size` bytes
+  have been routed to it, then switch at random (KIP-794). They switch early
+  when metadata marks the partition unavailable.
 
-- a keyed record goes to `murmur2(key) mod partitions`, the partition a Java
-  producer picks;
-- keyless records stick to one partition until at least `batch_size` bytes
-  have been routed to it, then switch at random among eligible alternatives.
-  When refreshed metadata marks the current partition unavailable, the next
-  keyless write can switch early. If there are no known routes, the producer
-  falls back to the full range and the usual delivery deadline still applies.
-
-A temporary leader outage never changes the hash divisor. A keyed write
-can therefore wait for its partition to recover even when another leader
-is available. Explicit partitions and custom partitioners keep control of
-their own choices.
+The switch is uniform: Java's `partitioner.adaptive.partitioning.enable` and
+`partitioner.availability.timeout.ms` have no equivalent.
 
 ```rust,compile
 // Messages with the same key go to the same partition
@@ -324,10 +307,6 @@ producer.send(krafka::Record::new("topic", "event2").key("user-123")).await?;  /
 // Keyless messages stay on one partition for about `batch_size` bytes
 producer.send(krafka::Record::new("topic", "event")).await?;
 ```
-
-The keyless switch is uniform: it is not weighted by broker queue size and does
-not avoid slow brokers (Java's `partitioner.adaptive.partitioning.enable` and
-`partitioner.availability.timeout.ms` have no equivalent).
 
 ### Rack-aware partitioning (KIP-1123)
 
@@ -355,12 +334,11 @@ partitioner, is a configuration error.
 
 ### Custom Partitioners
 
-`RoundRobinPartitioner` is the one built-in alternative:
+`RoundRobinPartitioner` ignores keys and spreads records evenly:
 
 ```rust,compile
 use krafka::producer::{Producer, RoundRobinPartitioner};
 
-// Round-robin: ignores keys, distributes evenly
 let producer = krafka::Kafka::builder("localhost:9092")
     .connect()
     .await?
@@ -485,7 +463,7 @@ let producer = krafka::Kafka::builder("localhost:9092")
     .await?;
 ```
 
-The broker must also run with `auto.create.topics.enable=true`. The flag is **off by default** (the Java producer always asks), so a misspelled topic name fails instead of creating a topic. It is set on the `Kafka` builder and applies to every client built from the handle.
+The broker must also set `auto.create.topics.enable=true`. The flag is **off by default**, unlike the Java producer, so a misspelled topic fails instead of being created. It applies to every client built from the `Kafka` handle.
 
 ## Error Handling
 
@@ -532,8 +510,8 @@ duplicate it.
 
 ### Resending after a failure
 
-The producer has already retried every retriable failure when `send()`
-returns, so a resend is a decision about duplicates, not a retry loop:
+When `send()` returns an error, retriable failures were already retried. A
+resend is a decision about duplicates:
 
 ```rust,compile
 use krafka::Record;
@@ -571,8 +549,7 @@ acknowledged record is written exactly once.
 
 For exactly-once across producer restarts, use `TransactionalProducer`.
 In-flight limits are fixed (one batch per partition, 5 requests per broker);
-the connection-level [`max_in_flight_requests`](@/docs/configuration.md)
-applies underneath. See [Performance](@/docs/performance.md) for tuning.
+see [Performance](@/docs/performance.md) for tuning.
 
 ## Graceful Shutdown
 
@@ -607,15 +584,14 @@ producer
     .await?;
 ```
 
-A producer dropped without `close()`, or a `close()` future dropped after its
-first poll, still delivers what is buffered in the background, but nothing
-waits for it. Bound the wait with `close_with`, not by dropping the future.
+A producer or `close()` future dropped early still delivers what is buffered
+in the background, unobserved. Bound the wait with `close_with` instead.
 
 ## Transactional Producer
 
-`TransactionalProducer` writes records across partitions and topics — and
-consumer offsets — atomically. Building it registers the transactional id and
-fences any earlier instance with the same id.
+`TransactionalProducer` writes records across partitions and topics, and
+consumer offsets, atomically: Kafka exactly-once semantics. Building it
+registers the transactional id and fences any earlier instance with that id.
 
 ### Basic Usage
 
@@ -644,11 +620,8 @@ async fn main() -> Result<()> {
 
 ### Configuration
 
-A transactional producer is built from the same `ProducerBuilder` as a plain
-one — `kafka.producer()…build_transactional(id)` — so every producer setter
-applies: compression and compression levels, delivery timeout, interceptors,
-partitioning (including `client_rack` and `partitioner_rack_aware`). Two
-setters only take effect there: `transaction_timeout` and `two_phase_commit`.
+Every `ProducerBuilder` setter applies to `build_transactional(id)` as well;
+`transaction_timeout` and `two_phase_commit` take effect only there.
 
 ```rust,compile
 use krafka::Compression;
@@ -843,9 +816,8 @@ before the next poll, or those records are skipped. See the
 transactional-id resource.*
 
 Two-phase commit lets an external coordinator (a database, an XA manager)
-own the commit decision while Kafka holds the transaction prepared.
-`two_phase_commit(true)` sends `enable2Pc` on `InitProducerId`, so the broker
-never times these transactions out.
+own the commit decision while Kafka holds the transaction prepared, with no
+broker timeout (`enable2Pc` on `InitProducerId`).
 
 ```rust,ignore
 use krafka::producer::{PreparedTxnState, TransactionOutcome, TransactionalProducer};
@@ -912,12 +884,9 @@ back through `FromStr`, so storing it needs no bespoke serialisation.
 > `read_committed` consumers on its partitions until an operator resolves it.
 > Store the state durably before reporting the prepare as successful.
 
-When the group coordinator supports `TxnOffsetCommit` v6 (Kafka 4.4+),
-the producer binds each input topic to its UUID. It checks every partition
-in the reply and retries only unresolved offsets after a partial response.
-If a refresh finds a recreated topic, abort the transaction and re-read the
-input. Older coordinators identify topics by name and cannot provide this
-identity check.
+With `TxnOffsetCommit` v6 (Kafka 4.4+), `send_offsets` binds each input topic
+to its UUID and retries only the unresolved partitions of a partial reply. If
+the topic was recreated, abort and re-read the input.
 
 ## Typed keys and values
 
@@ -960,17 +929,15 @@ krafka ships three codecs, each usable as a serializer and as a
 
 `NoKey` is the key serializer of a producer that never sends keys.
 
-The key is serialized first, then the value. A serializer may append headers,
-which is where a schema registry puts its schema ID. They come after the
-headers set on the record. The interceptors see the encoded record. An unset key
-or value is not serialized, so a record without a value is a tombstone. A
-serializer error fails the send with `KrafkaError::Serialization` before
-anything is reserved or queued. `producer()` reaches the producer underneath
-for `flush` and `metrics`.
+The key is serialized before the value; a serializer may append headers (a
+schema ID, say) after the record's own. Interceptors see the encoded record. An
+unset value is not serialized, so the record is a tombstone. A serializer error
+fails the send with `KrafkaError::Serialization` before anything is queued.
+`producer()` reaches the underlying producer for `flush` and `metrics`.
 
-Implement `Serializer` for your own encoding. The
-[Avro recipe](@/docs/cookbook.md#use-a-schema-registry) prepares the subject
-before sending and also supports payload framing.
+Implement `Serializer` for your own encoding; the
+[Avro recipe](@/docs/cookbook.md#use-a-schema-registry) shows a schema
+registry.
 
 ```rust,compile
 use bytes::Bytes;
@@ -1001,14 +968,10 @@ counters.close().await?;
 
 ## Producer Interceptors
 
-Interceptors allow you to observe and modify records before they are sent, and
-observe the outcome after a send completes: `on_acknowledgement` receives
-`Result<&RecordMetadata, &KrafkaError>` exactly once per record, and both
-producers call `close()` once. A panic in `on_send` fails that record's send
-(it is not produced); an `Err` is logged and the chain continues. Each record
-carries a `RecordContext` from one hook to the other, so an interceptor can hold
-a span or a timer across the send — see the
-[Interceptors Guide](@/docs/interceptors.md) for full details.
+`on_send` may modify a record before it is queued; `on_acknowledgement`
+receives its outcome exactly once. A `RecordContext` carries state, such as a
+span or a timer, from one hook to the other. See the
+[Interceptors Guide](@/docs/interceptors.md).
 
 ```rust,compile
 use krafka::interceptor::{InterceptorResult, ProducerInterceptor, RecordContext};
@@ -1062,19 +1025,21 @@ dead-letter a *consumed* record that cannot be processed, build the record with
 
 ## Metrics and telemetry
 
-`producer.metrics()` returns an owned `krafka::metrics::Metrics` snapshot;
-`prometheus_text()` renders it. Each record's send is a `tracing` span. The
-producer pushes its metrics to the brokers when the cluster subscribes to them
-(KIP-714); `metrics_push(false)` turns that off. See [Metrics](@/docs/metrics.md).
+`producer.metrics()` returns a `Metrics` snapshot; `prometheus_text()` renders
+it, with latencies as Prometheus histograms. `producer.health()` is a
+snapshot for liveness and readiness probes. Each send is a `tracing` span. The producer pushes its
+metrics to brokers that subscribe to them (KIP-714); `metrics_push(false)`
+turns that off. See [Metrics](@/docs/metrics.md).
 
 ```rust,compile
 let producer = kafka.producer().metrics_push(false).build().await?;
 let snapshot = producer.metrics();
 println!("{}", snapshot.prometheus_text());
+let _health = producer.health();
 ```
 
 ## Next Steps
 
-- [Interceptors Guide](@/docs/interceptors.md) - Producer and consumer interceptor hooks
-- [Consumer Guide](@/docs/consumer.md) - Learn about consuming messages
-- [Configuration Reference](@/docs/configuration.md) - All producer options
+- [Consumer](@/docs/consumer.md): consumer groups and offsets
+- [Configuration](@/docs/configuration.md): every producer option and default
+- [Cookbook](@/docs/cookbook.md): exactly-once and dead-letter recipes

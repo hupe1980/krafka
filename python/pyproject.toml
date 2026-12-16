@@ -7,13 +7,13 @@ name = "krafka"
 # From python/Cargo.toml: the version and the readme. A static readme would resolve to the
 # crate's README.md when a wheel is built from the sdist.
 dynamic = ["version", "readme"]
-description = "Asyncio Apache Kafka client backed by Rust: producer, transactions, consumer groups, admin and an in-process fake broker"
+description = "Async Apache Kafka client for Python, written in Rust: asyncio producer, transactions, KIP-848 consumer groups, admin and a fake broker. No librdkafka."
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 # Copies of the repository's files (`just python` checks they are identical).
 license-files = ["licenses/*"]
 authors = [{ name = "hupe1980" }]
-keywords = ["kafka", "asyncio", "async", "streaming", "messaging"]
+keywords = ["kafka", "apache-kafka", "asyncio", "kafka-client", "rust"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",
@@ -24,7 +24,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
     "Typing :: Typed",
 ]

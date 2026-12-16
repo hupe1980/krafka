@@ -1,14 +1,21 @@
 +++
 title = "Cookbook"
-description = "Task-oriented recipes for common Kafka application patterns."
+description = "Rust Kafka recipes: exactly-once consume-transform-produce, at-least-once commits, backpressure, replay, dead-letter topics, schema registry, testing."
 weight = 15
 
 [extra]
 slug_id = "cookbook"
+seo_title = "Rust Kafka Recipes: Exactly-Once, DLQ, Backpressure"
 +++
 
-The recipes use a connected `Kafka` handle and the clients built from it.
-See [Getting Started](@/docs/getting-started.md) for setup.
+Copyable Rust solutions to common Kafka tasks, each built on krafka's public
+API: an exactly-once pipeline with a `TransactionalProducer` and
+`send_offsets`, at-least-once processing with manual `commit()`, concurrent
+processing with `OffsetTracker`, backpressure with `pause()`, replay with
+`seek_to_timestamp`, dead-letter topics with `dlq::record_for`, and tests
+against the in-process fake broker. The recipes use a connected `Kafka` handle
+(`kafka`) and the clients built from it; see
+[Getting Started](@/docs/getting-started.md) for setup.
 
 ## Recipes
 
@@ -26,13 +33,11 @@ See [Getting Started](@/docs/getting-started.md) for setup.
 - [Export lag to Prometheus](#export-lag-to-prometheus)
 - [Test without Docker](#test-without-docker)
 
----
-
 ## Exactly-once consume-transform-produce
 
-The canonical Kafka pipeline: read from one topic, transform, write to another,
-and have the whole thing be atomic. The offsets must be committed **inside** the
-transaction — that is what makes the read and the write one unit.
+Read from one topic, transform, write to another, atomically. The consumer's
+offsets are committed **inside** the transaction, which makes the read and the
+write one unit.
 
 ```rust,compile
 use krafka::consumer::{AutoOffsetReset, ConsumerRecord, IsolationLevel};
@@ -43,9 +48,7 @@ fn transform(record: &ConsumerRecord) -> bytes::Bytes {
     record.value.clone().unwrap_or_default()
 }
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("transformer")
     .auto_offset_reset(AutoOffsetReset::Earliest)
     // Never read a record whose transaction has not committed, or the pipeline
@@ -58,9 +61,7 @@ let consumer = krafka::Kafka::builder("localhost:9092")
     .await?;
 consumer.subscribe(["orders"]).await?;
 
-let producer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let producer = kafka
     .producer()
     .build_transactional("orders-transformer-1")
     .await?;
@@ -123,8 +124,6 @@ a new producer. See [Transaction States](@/docs/producer.md#transaction-states).
 
 Full example: [`examples/exactly_once.rs`](https://github.com/hupe1980/krafka/blob/main/examples/exactly_once.rs).
 
----
-
 ## At-least-once with manual commits
 
 Commit only after the work is durable: process, *then* commit.
@@ -136,9 +135,7 @@ async fn write_to_database(record: &ConsumerRecord) -> krafka::Result<()> {
     Ok(())
 }
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .consumer("billing")
     .enable_auto_commit(false)
     .build()
@@ -159,14 +156,11 @@ loop {
 }
 ```
 
-`commit()` acknowledges the records `poll()` actually returned — never the ones
-krafka has read ahead into its buffer. A crash between `poll()` and `commit()`
-re-delivers, which is the "at least" in at-least-once.
+`commit()` covers the records `poll()` returned, never those read ahead into
+the buffer. A crash between `poll()` and `commit()` redelivers them.
 
 To checkpoint application state alongside the offset, use
 [`commit_offsets`](@/docs/consumer.md#commit-with-metadata).
-
----
 
 ## Process partitions concurrently and commit what finished
 
@@ -280,13 +274,10 @@ that the commit stops before it and that the redelivered copy is committed:
 cargo run --example concurrent --features test-broker
 ```
 
----
-
 ## Backpressure: stop reading when the sink stalls
 
-`pause()` is the right tool, not sleeping or dropping records. It stops delivery
-for the named partitions while the rest keep flowing, and the consumer stays
-alive in its group — no rebalance.
+`pause()` stops delivery for the named partitions while the rest keep flowing;
+the consumer stays in its group, so nothing rebalances.
 
 ```rust,compile
 /// Your downstream: a channel, a connection pool, a write buffer.
@@ -323,8 +314,6 @@ reassigned.
 Records already buffered for a paused partition are withheld, not discarded:
 they are delivered on `resume()` without a re-fetch.
 
----
-
 ## Replay from a point in time
 
 `seek_to_timestamp` resolves a wall-clock instant to an offset with `ListOffsets`
@@ -353,8 +342,6 @@ A seek discards anything already fetched for that partition, so the next
 `poll()` returns data from the new position and the next commit reflects it.
 A partition with no record that new fails with `KrafkaError::NoOffset`.
 `seek_many()` repositions several partitions at once: all or none.
-
----
 
 ## Build an in-memory table from a compacted topic
 
@@ -385,11 +372,9 @@ loop {
 }
 ```
 
-Tombstones (null values) delete the key. On an actively written topic `scan()`
-is best-effort rather than a bounded snapshot — see
-[Compacted Topics](@/docs/consumer.md).
-
----
+Tombstones (null values) delete the key. `scan()` reads up to the high
+watermarks it saw when it started, so writes during the scan do not prolong
+it; see [CompactedTopicConsumer](@/docs/consumer.md#compactedtopicconsumer).
 
 ## Delete a key from a compacted topic
 
@@ -416,8 +401,6 @@ compaction preserves. Only `None` deletes. Details, including partition
 co-location and serializer behaviour, are in
 [Tombstones and Compacted Topics](@/docs/producer.md#tombstones-and-compacted-topics);
 the read side is [Build an in-memory table from a compacted topic](#build-an-in-memory-table-from-a-compacted-topic).
-
----
 
 ## Use a schema registry
 
@@ -568,23 +551,17 @@ A registry outage maps to a retriable `Network` error, anything else to
 `Serialization`. Check `is_retriable()` before deciding to
 [skip a record](@/docs/errors.md#handling-poll-errors).
 
-### Beyond schemas
-
-A serializer is any `T -> Bytes` encoding, so the same hook covers envelope
-encryption, an application-level compression scheme, or a bare `serde_json`
-encoding.
-
----
+The same serializer hook covers any `T -> Bytes` encoding: envelope
+encryption, custom compression, plain `serde_json`.
 
 ## Route poison records to a dead-letter topic
 
-When a consumed record cannot be processed, send it to a dead-letter topic
-and keep consuming. `krafka::dlq::record_for` builds the record: it keeps the
-key, value and headers and adds `__krafka.dlq.original.topic`,
-`__krafka.dlq.original.partition`, `__krafka.dlq.original.offset` and
-`__krafka.dlq.exception.message`, so a replay job can tell where it came from
-and why it is here. The source partition index is not carried over, because
-the dead-letter topic has its own partition count.
+Send a record that cannot be processed to a dead-letter topic and keep
+consuming. `krafka::dlq::record_for` keeps the key, value and headers and adds
+`__krafka.dlq.original.topic`, `__krafka.dlq.original.partition`,
+`__krafka.dlq.original.offset` and `__krafka.dlq.exception.message`. The
+partition is chosen afresh, since the dead-letter topic has its own partition
+count.
 
 ```rust,compile
 use krafka::consumer::Consumer;
@@ -593,9 +570,7 @@ use std::time::Duration;
 
 // A *dedicated* producer, so dead-letter writes do not queue behind the
 // application's own sends.
-let dlq = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let dlq = kafka
     .producer()
     .build()
     .await?;
@@ -613,8 +588,6 @@ error, and `send` takes the record by value, so clone it first to route it
 elsewhere on failure. See
 [Dead Letter Queue](@/docs/errors.md#dead-letter-queue).
 
----
-
 ## Share one connection pool across clients
 
 A producer, a consumer and an admin client built from one `Kafka` handle share
@@ -631,8 +604,6 @@ let admin = kafka.admin();
 A client's `close()` leaves the pool alone, so shutting one client down does
 not tear out its siblings' connections. The pool closes when the handle and
 every client built from it are gone.
-
----
 
 ## Rotate TLS certificates without a restart
 
@@ -656,10 +627,8 @@ tokio::spawn(async move {
 });
 ```
 
-The connection pool can also do this for you on a timer — see
-[TLS certificate rotation](@/docs/authentication.md).
-
----
+The connection pool can also reload on a timer; see
+[Authentication](@/docs/authentication.md).
 
 ## Export lag to Prometheus
 
@@ -677,24 +646,19 @@ fn scrape(kafka: &Kafka) -> String {
 
 Before alerting on the output:
 
-- **Lag counts records read ahead into the buffer.** Fetched is not delivered,
-  so the number reflects what the application still has to process.
-- **Under `read_committed`, lag is measured against the last stable offset**,
-  not the high watermark, so an open transaction does not hold a drained
-  consumer at non-zero lag.
+- Lag counts records read ahead into the buffer: fetched is not delivered.
+- Under `read_committed`, lag is measured against the last stable offset, so
+  an open transaction does not hold a drained consumer at non-zero lag.
+- `consumer.lag()` marks a partition `stale` when its watermarks are old.
 
-`consumer.lag()` additionally marks each partition `stale` when its watermarks
-are old, so a lag value that is merely out of date is distinguishable from a
-real one. See
-[Metrics](@/docs/metrics.md).
-
----
+Latencies are Prometheus histograms; `health()` on each client backs liveness
+and readiness probes. See [Metrics](@/docs/metrics.md).
 
 ## Test without Docker
 
-The `test-broker` feature ships a real TCP listener speaking the real wire
-protocol, with fault injection — including the full transaction protocol, so
-exactly-once paths are testable in a unit test.
+The `test-broker` feature adds an in-process fake broker: a TCP listener
+speaking the Kafka wire protocol, transactions included, with fault
+injection.
 
 ```rust,compile
 use krafka::testing::{Control, FakeBroker};

@@ -1,16 +1,21 @@
 +++
 title = "Interceptors"
-description = "Producer and consumer hooks for tracing, redaction, auditing and record rewriting."
+description = "Kafka producer and consumer interceptors in Rust: add trace headers, time deliveries, audit headers and watch commits with per-record state."
 weight = 90
 
 [extra]
 slug_id = "interceptors"
+seo_title = "Kafka Producer and Consumer Interceptors in Rust"
 +++
 
-Interceptors hook into the producer and consumer pipelines, as the Kafka Java
-client's `ProducerInterceptor` and `ConsumerInterceptor` do, in ordered chains.
+krafka's `ProducerInterceptor` and `ConsumerInterceptor` traits are the Rust
+counterparts of the Java client's interceptors. Register them with
+`.interceptor(..)` on a producer or consumer builder; they run in the order
+added. `on_acknowledgement` fires exactly once for every record `on_send` saw,
+and a `RecordContext` carries per-record state such as a span or a start time
+between the two.
 
-## Overview
+## Hooks
 
 | Hook | Pipeline | When |
 |------|----------|------|
@@ -22,10 +27,8 @@ client's `ProducerInterceptor` and `ConsumerInterceptor` do, in ordered chains.
 | `close` | Consumer | When the consumer is shutting down |
 
 krafka already emits a `send` span per record (see
-[Metrics](@/docs/metrics.md#spans)); use an interceptor for what it does not
-do, such as trace-context propagation headers, auditing, or a span of your own
-held from `on_send` to `on_acknowledgement` — see
-[Per-Record State](#per-record-state).
+[Metrics](@/docs/metrics.md#spans)). Use an interceptor for trace-context
+headers, auditing, or a span of your own held across the send.
 
 ## Producer Interceptor
 
@@ -69,8 +72,7 @@ suppressed by dropping the `DeliveryHandle` or the `send()` future. A record
 rejected before it was routed reports `Err` with partition
 `krafka::producer::UNKNOWN_PARTITION`.
 
-That makes it safe to hold a span, a timer or a permit across the two
-callbacks.
+So a span, timer or permit held across the two callbacks is always released.
 
 ### Example: Tracing Headers
 
@@ -126,11 +128,9 @@ let producer = krafka::Kafka::builder("localhost:9092")
 
 ## Per-Record State
 
-`on_acknowledgement` gets the topic, partition, outcome and headers, but
-nothing that identifies the record to the interceptor that saw it in
-`on_send`. `RecordContext` carries that: krafka creates one per record before
-`on_send` and hands the same context to `on_acknowledgement`, through
-batching, retries and batch splits.
+`RecordContext` identifies a record between the two hooks: krafka creates one
+per record before `on_send` and hands the same context to
+`on_acknowledgement`, through batching, retries and batch splits.
 
 ```rust
 pub struct RecordContext { /* ... */ }
@@ -144,8 +144,12 @@ impl RecordContext {
 }
 ```
 
-Values are keyed by type within one interceptor; storing the same type again
-replaces and returns the previous value.
+Values are keyed by `(interceptor, type)`, so two interceptors that both
+store a `Span` each see only their own; storing a type again replaces the
+previous value. An unused context does not allocate. Values live until the
+record's outcome (up to `delivery_timeout`), are not counted against
+`buffer_memory`, and are dropped on the send task: store handles, not payloads,
+and keep their `Drop` cheap. Wrap non-`Sync` values in a `Mutex`.
 
 ### Example: End-to-end delivery latency
 
@@ -258,25 +262,10 @@ impl ProducerInterceptor for SpanInterceptor {
 By [the pairing guarantee](#the-pairing-guarantee), the span is always closed,
 including for records rejected before they are queued.
 
-### Isolation between chained interceptors
-
-Values are keyed by `(interceptor, type)`: two interceptors in one chain that
-both store a `Span` each see only their own.
-
-### Cost and lifetime
-
-An unused context does not allocate; the first `insert` allocates once for the
-whole chain. Stored values live until the record's outcome — up to
-`delivery_timeout` — are **not** counted against `buffer_memory`, and are
-dropped on the producer's send task. Store handles (a span, an `Instant`, an
-ID), not payloads, and keep their `Drop` cheap. Wrap non-`Sync` values in a
-`Mutex`.
-
 ### Headers at acknowledgement
 
-`on_acknowledgement` receives the record's **final** header set: everything
-this interceptor, later interceptors and a `TypedProducer`'s serializers
-wrote — the Java client's `onAcknowledgement(RecordMetadata, Exception, Headers)`
+`on_acknowledgement` receives the record's **final** headers, including those
+written by later interceptors and a `TypedProducer`'s serializers
 ([KIP-512](https://cwiki.apache.org/confluence/display/KAFKA/KIP-512%3A+make+Record+Headers+available+in+onAcknowledgement)).
 
 ```rust,compile
@@ -442,11 +431,9 @@ locks.
 | panic in `on_send` | `error!` (payload redacted) | No — the send fails |
 | panic elsewhere | `error!` (payload redacted) | Yes |
 
-An `Err` from `on_send` keeps whatever changes the interceptor made to the
-record. A panic in `on_send` may leave the record half-modified, so it is not
-produced; the error names the interceptor's position in the chain, and
-`on_acknowledgement` still fires. Other interceptors' per-record state is
-unaffected.
+An `Err` from `on_send` keeps the interceptor's changes to the record. A panic
+in `on_send` may leave the record half-modified, so it is not produced; the
+error names the interceptor's position and `on_acknowledgement` still fires.
 
 Both producers call every interceptor's `close()` exactly once: on the first
 `close()`, or when the producer is dropped without one.
@@ -463,6 +450,5 @@ Both producers call every interceptor's `close()` exactly once: on the first
 
 ## Next Steps
 
-- [Producer Guide](@/docs/producer.md) - Producer configuration and usage
-- [Consumer Guide](@/docs/consumer.md) - Consumer groups and offset management
-- [Admin Client](@/docs/admin.md) - Cluster administration
+- [Metrics](@/docs/metrics.md): built-in spans and metrics
+- [Producer](@/docs/producer.md) and [Consumer](@/docs/consumer.md)

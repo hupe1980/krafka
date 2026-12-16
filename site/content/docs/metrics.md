@@ -1,34 +1,34 @@
 +++
 title = "Metrics"
-description = "Each client's metrics snapshot, the Prometheus text format, health probes, the spans krafka emits, and KIP-714 client telemetry."
+description = "Monitor a Rust Kafka client: Prometheus metrics with latency histograms, consumer lag, Kubernetes health probes, OpenTelemetry spans and KIP-714."
 weight = 100
 
 [extra]
 slug_id = "metrics"
+seo_title = "Kafka Client Metrics, Prometheus and Tracing in Rust"
 +++
 
-## Overview
+krafka exposes metrics without a metrics crate: every client's `metrics()`
+returns a `Metrics` snapshot, and `prometheus_text()` renders it in the
+Prometheus text format, latencies as histograms. `health()` answers Kubernetes
+liveness and readiness probes, spans follow the OpenTelemetry messaging
+conventions through `tracing`, and producers and consumers push KIP-714
+client telemetry to brokers that subscribe to it.
 
-krafka reports what its clients do in three ways:
-
-- **Metrics.** Every client's `metrics()` returns one owned `Metrics`
-  snapshot. `Kafka::metrics()` sums the clients of a handle, and
-  `Metrics::prometheus_text()` renders a snapshot for a scrape endpoint.
-- **Health.** `health()` on `Kafka` and on every data client returns a
-  `Health` snapshot with `is_live()` and `is_ready()` for Kubernetes probes.
-- **Spans.** The clients emit spans through `tracing`, named and attributed
-  per the OpenTelemetry messaging semantic conventions.
-- **KIP-714 telemetry.** Producers and consumers push their metrics to the
-  brokers when the cluster operator has subscribed to them.
+| Signal | API |
+|---|---|
+| Metrics | `metrics()` on every client and on `Kafka` (the sum of its clients); `Metrics::prometheus_text()` |
+| Health | `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer`, `ShareConsumer`: `is_live()`, `is_ready()` |
+| Spans | `send`, `poll`, `commit`, `rebalance` through `tracing` |
+| KIP-714 | `metrics_push` on every role builder |
 
 ## Reading a client's metrics
 
-`metrics()` is synchronous on every client — `Producer`,
-`TransactionalProducer`, `Consumer`, `ShareConsumer` and `AdminClient` — and on
-`Kafka`. It returns the same type everywhere: a `Metrics` value with a
-`producer`, a `consumer` and a `connections` section. The sections a client
-does not use read zero, and `connections` is the pool the client shares with
-every client of its `Kafka` handle.
+`metrics()` is synchronous on `Producer`, `TransactionalProducer`,
+`Consumer`, `ShareConsumer`, `AdminClient` and `Kafka`, and returns the same
+`Metrics` type everywhere, with `producer`, `consumer` and `connections`
+sections. Unused sections read zero; `connections` is the pool shared by every
+client of the `Kafka` handle.
 
 ```rust,compile
 use krafka::{Kafka, Record};
@@ -46,9 +46,8 @@ println!(
 );
 ```
 
-A snapshot is a copy: later activity does not change it. Counters are
-monotonic for a client's lifetime and there is no reset; take two snapshots
-and subtract to get a rate.
+A snapshot is a copy. Counters are monotonic for a client's lifetime with no
+reset; subtract two snapshots to get a rate.
 
 A latency is a `Latency`: `count`, `sum`, the lifetime `max`, the
 `recent_max` of the current and previous 30-second window, and `buckets`, the
@@ -56,17 +55,17 @@ samples per bucket of the fixed table `LATENCY_BUCKETS` (0.5 ms to 10 s, plus
 one bucket above). `mean()` is `sum / count`, or `None` without samples.
 Recording is a few atomic operations: no lock and no allocation.
 
-`Kafka::metrics()` adds up the producer and consumer counters of every live
-client built from the handle and counts the shared pool's connections once.
-A dropped client's counters leave the sum. Its `client_id` is `None`.
+`Kafka::metrics()` sums the producer and consumer counters of every live
+client of the handle and counts the shared pool once; a dropped client leaves
+the sum. Its `client_id` is `None`.
 
 ## Investigating a stall
 
-Read two snapshots a few seconds apart. Each activity reports `active` and
-`busy_for`. The timer starts when the first operation enters and resets
-when the last leaves. Overlapping calls can keep it running while records
-are flowing. Compare completed record counts before diagnosing a stall.
-Across clients, counts add and the longest current interval wins.
+Read two snapshots a few seconds apart. Each activity below reports `active`
+(operations in progress) and `busy_for` (time since the first of them entered;
+reset when the last leaves). Overlapping calls can keep the timer running while
+records flow, so compare completed record counts too. Across clients, counts
+add and the longest interval wins.
 
 | Snapshot field | Work in progress |
 |---|---|
@@ -77,26 +76,26 @@ Across clients, counts add and the longest current interval wins.
 | `consumer.decoding` | Consumer transforms and typed decoders, including asynchronous lookups |
 | `connections.throttled` | Waits for broker quota delays to expire |
 
-For an assigned consumer, compare `assigned_partitions` and `paused_partitions`.
-Equal positive counts mean all assignments are paused. Zero assignments can
-be normal during a rebalance. Zero active polls means no poll at that instant.
-Sample again before inferring inactivity. A long fetch can be a healthy long
-poll. Check the broker wait setting and lag. A busy decoder with flat delivery
-counts is a reason to check lookup deadlines and [retry policy](@/docs/errors.md#handling-poll-errors).
+Reading them:
 
-Prometheus exposes each row as two gauges. Join the field names with
-underscores, use singular `connection`, then add `krafka_` and the suffix
-`_active` or `_busy_ms`. For example, watch `krafka_consumer_decoding_active`
-and `krafka_consumer_decoding_busy_ms`. Push metric suffixes use the phase
-name followed by `.active` or `.busy.ms`. These gauges add no record labels.
+- `assigned_partitions` equal to `paused_partitions` (and positive): every
+  assignment is paused. Zero assignments can be normal during a rebalance.
+- No active poll means none at that instant; sample again.
+- A long fetch can be a healthy long poll; check `fetch_max_wait` and lag.
+- A busy decoder with flat delivery counts: check lookup deadlines and the
+  [retry policy](@/docs/errors.md#handling-poll-errors).
+
+In Prometheus each row is two gauges, `krafka_<section>_<field>_active` and
+`..._busy_ms` with `connection` singular, e.g.
+`krafka_consumer_decoding_active` and `krafka_consumer_decoding_busy_ms`.
+KIP-714 pushes them as `<phase>.active` and `<phase>.busy.ms`.
 
 ## Prometheus
 
-`prometheus_text()` renders a snapshot in the Prometheus text exposition
-format under `krafka_*` names. A client's snapshot labels every series with
-`client_id`; the `Kafka` sum carries no client label. Serve the sum. In a web
-framework the handler is `kafka.metrics().prometheus_text()`; with nothing but
-Tokio it is a few lines:
+`prometheus_text()` renders a snapshot under `krafka_*` names. A client's
+snapshot labels every series with `client_id`; the `Kafka` sum has no client
+label. Serve the sum: in a web framework the handler is
+`kafka.metrics().prometheus_text()`, with plain Tokio it is a few lines:
 
 ```rust,compile
 use krafka::Kafka;
@@ -125,12 +124,10 @@ async fn serve_metrics(kafka: Kafka, addr: &str) -> std::io::Result<()> {
 tokio::spawn(serve_metrics(kafka.clone(), "0.0.0.0:9464"));
 ```
 
-Every client of one handle shares its `client_id`, so rendering two clients
-of one handle into one scrape produces duplicate series. Scrape
-`Kafka::metrics()`, or give separate handles distinct `client_id`s.
-
-The snapshot's fields are public, so any other format — StatsD, JSON, an
-OpenTelemetry meter — is a function of the snapshot in the application.
+Clients of one handle share its `client_id`, so rendering two of them into
+one scrape duplicates series; scrape `Kafka::metrics()` or give handles
+distinct `client_id`s. The snapshot's fields are public, so StatsD, JSON or an
+OpenTelemetry meter is a function of the snapshot in the application.
 
 Latencies are histograms (`_seconds_bucket{le}`, `_seconds_sum`,
 `_seconds_count`) over the same bucket table in every client, so they add up
@@ -165,14 +162,13 @@ let consumer = kafka
     .await?;
 ```
 
-`krafka_consumer_partition_lag{topic,partition}` then names the 100 assigned
-partitions with the highest lag, highest first, ties by topic then
-partition. `krafka_consumer_lag_series_omitted` counts the rest. A revoked
-partition leaves at the next snapshot. The cap is 1 to 10 000, and the series
-are off by default: each one is a stored series in the metrics backend.
+`krafka_consumer_partition_lag{topic,partition}` then covers the 100
+highest-lag assigned partitions; `krafka_consumer_lag_series_omitted` counts
+the rest. The cap is 1 to 10 000; the series are off by default because each
+is a stored series in the backend.
 
-A handler that takes too long between polls loses the group's partitions
-when it passes `max_poll_interval`. Alert before it does:
+A consumer that passes `max_poll_interval` between polls loses its
+partitions. Alert before it does:
 
 ```text
 # A partition more than 10 000 records behind
@@ -183,10 +179,8 @@ krafka_consumer_last_poll_age_seconds
 ```
 
 `krafka_consumer_last_poll_age_seconds` is the time since a `poll` or `recv`
-round last started or returned. An idle `recv` starts a round every second, so
-waiting on an empty topic does not count as drift. It is zero before the
-first poll, which is what joins the group: a consumer that has not polled
-yet reads live and not ready.
+round last started or returned; an idle `recv` starts a round every second,
+so an empty topic does not count as drift. It is zero before the first poll.
 
 ### OpenTelemetry names
 
@@ -197,8 +191,8 @@ messaging client metrics from the same snapshot instead:
 `messaging_client_sent_messages_total` and
 `messaging_client_consumed_messages_total`, labelled
 `messaging_system_name="kafka"` and `messaging_client_id`. These conventions
-are in Development status as of 2026-12-16 and may change, so the default
-names stay `krafka_*`. Append both renderings when a dashboard needs both:
+are in Development status and may change, so the default names stay
+`krafka_*`. Append both renderings when a dashboard needs both:
 
 ```rust,compile
 use krafka::Kafka;
@@ -287,10 +281,9 @@ Under `read_committed`, lag is measured against the last stable offset.
 | `krafka_oauth_token_expiry_epoch_ms` | `oauth.token.expiry.epoch.ms` | gauge | Cached token expiry; `0` when unknown |
 | `krafka_request_latency_seconds{api}` | — | histogram | Request round trip per API |
 
-The `oauth_*` metrics are populated only with an OAUTHBEARER token
-**provider**. They make a misconfigured `token_endpoint` visible: without them
-it looks like an unreachable broker. A failed fetch counts in both
-`oauth_token_fetches_total` and `oauth_token_fetch_failures_total` and leaves
+The `oauth_*` metrics are populated only with an OAUTHBEARER token provider,
+and make a misconfigured `token_endpoint` visible instead of looking like an
+unreachable broker. A failed fetch counts in both fetch counters and leaves
 the expiry alone.
 
 ```text
@@ -301,28 +294,28 @@ rate(krafka_oauth_token_fetch_failures_total[5m]) > 0
 ## Health probes
 
 `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
-`ShareConsumer` returns an owned `Health` snapshot without I/O: brokers
-connected and known, the group state, the poll and commit ages, the
-configured `max_poll_interval`, and whether the client is closed or hit a
-fatal error. `Kafka::health()` folds every live client of the handle: the
-worst group state, the consumer closest to its poll interval, any closed or
-fatal client.
+`ShareConsumer` returns a `Health` snapshot without I/O: brokers connected and
+known, group state, poll and commit ages, `max_poll_interval`, and whether the
+client is closed or failed fatally. `Kafka::health()` folds every live client:
+the worst group state, the consumer closest to its poll interval, any closed
+or fatal client.
 
 | Rule | False when |
 |---|---|
 | `is_live()` | The client is closed or hit a fatal error, the group state is `Lost` or `Closed`, or the poll age exceeds `max_poll_interval` |
 | `is_ready()` | Not live, no broker connected, or a group member that is not `Stable` |
 
-A rebalancing or `Fenced` member is live and not ready: its next poll
-rejoins, and a member that stops polling trips the poll-age rule. `Lost`
-means the member missed `max_poll_interval`. A fatal error is a producer whose
-every later send fails, a share consumer that can receive nothing more, or a
-member whose `group_instance_id` another process holds. The snapshot holds
-counts, durations, a state and flags, never error text, records or member
-ids. Idle connections close after `connections_max_idle`, so a client that
-sends nothing for longer reads not ready until its next request.
+- A rebalancing or `Fenced` member is live and not ready: its next poll
+  rejoins. `Lost` means the member missed `max_poll_interval`.
+- Fatal: a producer whose every later send fails, a share consumer that can
+  receive nothing more, or a member whose `group_instance_id` another process
+  holds.
+- Idle connections close after `connections_max_idle`, so a client idle for
+  longer reads not ready until its next request.
+- The snapshot holds counts, durations, a state and flags; never error text,
+  records or member IDs.
 
-krafka serves nothing; the handler is a few lines in the application:
+krafka serves no HTTP; the probe handler is a few lines:
 
 ```rust,compile
 use krafka::Kafka;
@@ -353,10 +346,9 @@ tokio::spawn(serve_probes(kafka.clone(), "0.0.0.0:8080"));
 
 ## Spans
 
-The clients emit spans through `tracing`, following OpenTelemetry semantic
-conventions **v1.45.0** (`krafka::OTEL_SEMCONV_VERSION`). The messaging
-conventions are still marked *Development* there; krafka follows one named
-version and moves to a newer one as a breaking change.
+Spans follow OpenTelemetry semantic conventions **v1.45.0**
+(`krafka::OTEL_SEMCONV_VERSION`). The messaging conventions are marked
+*Development*; moving to a newer version is a breaking change.
 
 | Span | When | Level | `otel.kind` | `messaging.operation.type` |
 |---|---|---|---|---|
@@ -369,18 +361,15 @@ version and moves to a newer one as a breaking change.
 `krafka::consumer`.
 
 Once metadata identifies the cluster, send, poll and commit spans carry
-`kafka.cluster.id`. A single poll may contact several brokers. Enable
-`krafka::network=debug` for one `request` span per request expecting a reply.
-Its name is `Kafka {api}` and its fields include `krafka.api`, the known
-cluster ID and the target `server.address` and `server.port` when available.
-Bootstrap requests can precede cluster discovery. A successful response at
-the transport layer can still contain a partition error. Check the logical
-operation's outcome too. Treat broker addresses as infrastructure metadata
-when deciding who can access traces.
+`kafka.cluster.id`. The topic is left out of a `poll` or `commit` name when
+more than one topic applies. There is no `process` span: processing is the
+application's.
 
-The topic is left out of a `poll` or `commit` name when more than one topic
-applies. There is no `process` span: krafka hands records to the application
-and does not run its processing.
+`krafka::network=debug` adds one `Kafka {api}` span per request expecting a
+reply, with `krafka.api`, the cluster ID once known, and `server.address` and
+`server.port`. A successful request span can still carry a partition error, so
+check the logical operation's outcome. Broker addresses are infrastructure
+metadata; restrict trace access accordingly.
 
 Attributes: `messaging.system.name` (`kafka`), `messaging.operation.name`,
 `messaging.operation.type`, `messaging.destination.name`,
@@ -397,15 +386,13 @@ generation, and the partitions assigned, revoked and held.
 Record keys and values are never recorded, and neither is anything derived
 from a key but its size.
 
-The span name and kind travel in the `otel.name` and `otel.kind` fields, which
-the `tracing-opentelemetry` bridge reads. krafka depends on no OpenTelemetry
-crate (`just no-otel` checks the dependency graph); the subscriber, the bridge
-and the SDK belong to the application.
+Span name and kind travel in `otel.name` and `otel.kind`, which the
+`tracing-opentelemetry` bridge reads. krafka depends on no OpenTelemetry crate;
+the subscriber, bridge and SDK are the application's.
 
-A span no subscriber enables costs one callsite check. A subscriber that
-enables it pays for constructing it, a log layer included, even if it never
-prints spans. With per-layer filters the log layer stays at `info` and only the
-tracing layer constructs `send` spans:
+A disabled span costs one callsite check; an enabled one is constructed even
+if a log layer never prints it. Per-layer filters keep the log layer at `info`
+while only the tracing layer builds `send` spans:
 
 ```rust,ignore
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
@@ -416,9 +403,8 @@ tracing_subscriber::registry()
     .init();
 ```
 
-To drop krafka's spans altogether, filter its targets — for example
-`EnvFilter::new("info,krafka=warn")`. To see them without an OpenTelemetry
-pipeline, log each one when it closes:
+Filter `krafka=warn` to drop krafka's spans. To see them without an
+OpenTelemetry pipeline, log each one when it closes:
 
 ```rust,compile
 use tracing_subscriber::EnvFilter;
@@ -428,16 +414,12 @@ let filter = EnvFilter::new("warn,krafka=info,krafka::producer=debug");
 tracing_subscriber::fmt().with_env_filter(filter).with_span_events(FmtSpan::CLOSE).init();
 ```
 
-To export them, add the `tracing-opentelemetry` layer to the subscriber with
-the application's OpenTelemetry tracer.
-
 ## KIP-714 client telemetry
 
-Every client can push its metrics to the brokers, as Java clients do with
-`enable.metrics.push`. A client asks a broker for its subscription
-(`GetTelemetrySubscriptions`), pushes the subscribed metrics of its `Metrics`
-snapshot as OTLP at the interval the broker sets (`PushTelemetry`), and sends
-one last push marked `terminating` when it closes, within the close timeout.
+Clients push their metrics to brokers that subscribe to them, like Java's
+`enable.metrics.push`: `GetTelemetrySubscriptions`, then the subscribed
+metrics as OTLP at the broker's interval (`PushTelemetry`), and a final
+`terminating` push on close.
 
 | Client | Default |
 |---|---|
@@ -456,21 +438,16 @@ let consumer = kafka.consumer("my-group").metrics_push(false).build().await?;
 let admin = kafka.admin().metrics_push(true);
 ```
 
-With the switch off a client never sends API key 71 or 72. With it on,
-nothing is sent to a cluster without a client-telemetry plugin: such a broker
-does not advertise the two APIs, and the reporter stops at once, logging only
-at `debug`. A subscription that requests no metrics is re-polled once per push
-interval and never pushed to.
+Off, a client never sends API keys 71 or 72. On, a cluster without a
+client-telemetry plugin does not advertise them and the reporter stops at once
+(logged at `debug`). An empty subscription is re-polled once per interval.
 
-Pushed names are `org.apache.kafka.<client type>.<metric>` with
-`producer`, `consumer` (the share consumer too) or `admin` as the client type —
-the KIP-714 names in the tables above, Java's where Java has the same metric.
-A subscription prefix such as `org.apache.kafka.producer.` selects them.
-Latencies are pushed as `.avg` and `.max` in milliseconds; `.max` is the
-recent maximum of the last 30 to 60 seconds, as in Java. A consumer also
-pushes `last.poll.seconds.ago`, as Java does.
+Pushed names are `org.apache.kafka.<producer|consumer|admin>.<metric>` (the
+share consumer is `consumer`), as in the tables above and matching Java where
+Java has the metric. Latencies are pushed as `.avg` and `.max` in
+milliseconds, `.max` over the last 30 to 60 seconds.
 
-The broker-assigned client instance id lets an operator find a client's
+The broker-assigned client instance ID lets an operator find a client's
 metrics:
 
 ```rust,compile
@@ -488,9 +465,8 @@ match producer.client_instance_id(Duration::from_secs(5)).await? {
 It fails with `KrafkaError::IllegalState` when `metrics_push` is off and with
 `KrafkaError::Timeout` when no broker answers in time.
 
-## Next Steps
+## Next steps
 
-- [Producer Guide](@/docs/producer.md)
-- [Consumer Guide](@/docs/consumer.md)
-- [Interceptors](@/docs/interceptors.md) — per-record context from `on_send` to its outcome
-- [Configuration Reference](@/docs/configuration.md)
+- [Production checklist](@/docs/production.md): what to alert on
+- [Interceptors](@/docs/interceptors.md): per-record context from `on_send` to its outcome
+- [Troubleshooting](@/docs/troubleshooting.md)

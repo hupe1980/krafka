@@ -1,11 +1,18 @@
 +++
 title = "Getting Started"
-description = "Install krafka, connect, and produce and consume your first records."
+description = "Add krafka to a Tokio project, connect to Apache Kafka 3.9+, and send and receive your first records in Rust. No librdkafka, no C toolchain."
 weight = 10
 
 [extra]
 slug_id = "getting-started"
+seo_title = "Getting Started with Kafka in Rust"
 +++
+
+To use Apache Kafka from Rust, add `krafka` and `tokio`, build a `Kafka`
+handle with `Kafka::builder("host:9092").connect()`, then create a producer
+with `kafka.producer().build()` and a consumer with
+`kafka.consumer("group").build()`. krafka is pure Rust: no librdkafka, no
+OpenSSL, no system libraries.
 
 ## Quick start
 
@@ -26,11 +33,8 @@ while let Some(rec) = consumer.recv().await? { println!("{rec:?}"); }
 ```
 
 One `Kafka` handle holds the connection settings and the connection pool;
-the producer, consumers and admin client are built from it. The rest of this
-page takes the same steps one at a time.
-
-`Earliest` makes a new group read the record sent just before. The default,
-`Latest`, starts after it and would wait for the next one.
+every client is built from it. `Earliest` makes a new group read the record
+sent just before; the default, `Latest`, would wait for the next one.
 
 ## Installation
 
@@ -56,42 +60,26 @@ cargo add krafka --features aws-msk
 | `test-broker` | | The in-process fake broker in `krafka::testing` |
 | `unstable-protocol` | | Protocol versions Kafka marks unstable |
 
-gzip, Snappy and LZ4 compression, the share consumer, SOCKS5 and client
-telemetry are always compiled in.
-
-krafka links no C library and needs no system dependency. The default build
-compiles C only for `ring`; `zstd`, `rustls-aws-lc-rs` and `aws-msk` compile
-more.
+gzip, Snappy and LZ4 compression, Zstd decompression, the share consumer,
+SOCKS5 and client telemetry are always compiled in. The default build compiles
+C only for `ring`; `zstd`, `rustls-aws-lc-rs` and `aws-msk` compile more.
 
 ## Prerequisites
 
-- Rust 1.95 or later (MSRV 1.95)
-- **Apache Kafka 3.9 or later** (older brokers are not supported)
-- A running Kafka cluster (or use Docker)
-
-### Running Kafka with Docker
+- Rust 1.95 or later
+- Apache Kafka 3.9 or later, or Redpanda
+- A broker to connect to; for local work, a single KRaft node in Docker:
 
 ```bash
-# Start Kafka in KRaft mode (no ZooKeeper required)
-docker run -d --name kafka \
-  -p 9092:9092 \
-  apache/kafka-native:4.0.0
+docker run -d --name kafka -p 9092:9092 apache/kafka-native:4.0.0
 ```
 
-Or use a `docker-compose.yml`:
-
-```yaml
-services:
-  kafka:
-    image: apache/kafka-native:4.0.0
-    ports:
-      - "9092:9092"
-```
+To test without a broker, see [Testing](@/docs/testing.md).
 
 ## The prelude
 
-Every example below spells out its imports so you can see where each type comes
-from. In your own code, one glob import covers the common ones:
+The examples spell out their imports. In your own code, one glob import covers
+the common ones:
 
 ```rust,compile
 use krafka::prelude::*;
@@ -102,9 +90,9 @@ would shadow `std::result::Result`. Write `krafka::Result<T>`.
 
 ## Connect
 
-Connection settings (bootstrap servers, client id, TLS and SASL, timeouts,
-transport) are set once on a `Kafka` handle. Every client is built from it and
-shares its connection pool:
+Connection settings (bootstrap servers, client id, TLS and SASL, timeouts) are
+set once on a `Kafka` handle; every client built from it shares its
+connection pool:
 
 ```rust,compile
 use krafka::Kafka;
@@ -181,9 +169,8 @@ async fn main() -> krafka::Result<()> {
 }
 ```
 
-A new group starts at the end of each partition unless you choose
-`Earliest`, and auto-commit commits what `recv` returned whether or not it was
-processed. Both defaults are spelled out above. See
+Auto-commit commits what `recv` returned whether or not it was processed,
+which is why the example turns it off. See
 [Offset Commit](@/docs/consumer.md#offset-commit) for the trade-offs and
 [Concurrent processing](@/docs/consumer.md#concurrent-processing) to process
 records in parallel.
@@ -262,8 +249,9 @@ let consumer = kafka
 
 ## Next Steps
 
-- [Producer Guide](@/docs/producer.md) - Batching, delivery and transactions
-- [Consumer Guide](@/docs/consumer.md) - Consumer groups and offset management
-- [Configuration Reference](@/docs/configuration.md) - All configuration options
-- [Production Checklist](@/docs/production.md) - What to decide before going live
-- [Architecture Overview](@/docs/architecture.md) - How krafka works internally
+- [Cookbook](@/docs/cookbook.md): exactly-once pipelines, backpressure, dead-letter topics
+- [Producer](@/docs/producer.md): batching, delivery and transactions
+- [Consumer](@/docs/consumer.md): consumer groups and offsets
+- [Configuration](@/docs/configuration.md): every option and its default
+- [Production checklist](@/docs/production.md): what to decide before going live
+- [Python](@/docs/python.md): the same client from asyncio

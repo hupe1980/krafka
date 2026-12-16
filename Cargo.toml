@@ -4,14 +4,17 @@ version = "0.35.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
-description = "Async Apache Kafka client for Rust and Tokio with producers, transactions, consumer groups, share groups and admin APIs"
+description = "Pure-Rust Apache Kafka client for Tokio: idempotent and transactional producer, KIP-848 consumer groups, share groups and admin. No librdkafka."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/krafka"
 homepage = "https://hupe1980.github.io/krafka/"
 documentation = "https://docs.rs/krafka"
 readme = "README.md"
-keywords = ["kafka", "async", "tokio", "streaming", "messaging"]
+keywords = ["kafka", "apache-kafka", "tokio", "async", "streaming"]
 categories = ["network-programming", "asynchronous"]
+# The library, its examples and the files crates.io shows. Tests, benches,
+# fuzz targets, the site and tooling stay in the repository.
+include = ["src/**/*", "examples/*.rs", "examples/concurrent/*.rs", "examples/producer_page/*.rs", "README.md", "CHANGELOG.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md"]
 
 [dependencies]
 # Async runtime

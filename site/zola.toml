@@ -2,7 +2,7 @@
 
 base_url = "https://hupe1980.github.io/krafka"
 title = "krafka"
-description = "krafka is an async Apache Kafka client for Rust and Tokio. Produce and consume records, run transactions and test without a cluster or librdkafka."
+description = "krafka is a pure-Rust Apache Kafka client for Tokio, without librdkafka: transactions, KIP-848 consumer groups, share groups, admin and Python bindings."
 author = "krafka contributors"
 
 default_language = "en"

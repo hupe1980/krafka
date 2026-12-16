@@ -1,19 +1,24 @@
 +++
 title = "Share Consumer"
-description = "Queue-like consumption with KIP-932 share groups: per-record acknowledgement without partition ownership."
+description = "Kafka share groups (KIP-932, queues for Kafka) in Rust: per-record ack, release and reject, lock renewal and more consumers than partitions."
 weight = 50
 
 [extra]
 slug_id = "share-consumer"
+seo_title = "Kafka Share Groups (KIP-932) Client for Rust"
 +++
 
-Share groups ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka)) give Kafka queue-like semantics: records are acknowledged individually and a partition is not owned by one member.
+krafka's `ShareConsumer` is a Rust client for Kafka share groups
+([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka),
+"queues for Kafka"). Build it with `kafka.share_consumer("group").build()`,
+`subscribe`, and read with `recv()` or `poll()`. Members of a share group
+receive disjoint records from the same partitions and settle each record
+individually: accept, release for redelivery, or reject. Share groups need
+**Kafka 4.2+** and are in every krafka build; an older broker fails with an
+error for which `is_unsupported_version()` is true. See
+[broker support](@/docs/protocol.md#tested-broker-operations).
 
-Share groups require **Kafka 4.2+** and are available in every krafka build.
-Check [broker support](@/docs/protocol.md#tested-broker-operations) before
-subscribing. Use `is_unsupported_version()` to detect an incompatible API.
-
-## Overview
+## Share groups and consumer groups
 
 | Feature | Consumer Group | Share Group |
 |---|---|---|
@@ -23,16 +28,12 @@ subscribing. Use `is_unsupported_version()` to detect an incompatible API.
 | Record sharing | One consumer per partition | Multiple consumers per partition |
 | Redelivery | Seek / reset offsets | Automatic (release/reject) |
 
-Members of a share group receive **non-overlapping subsets of records** from the same partition; the broker tracks assignment and delivery.
-
 ## Basic Usage
 
 ```rust,compile
 use krafka::share_consumer::ShareConsumer;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .share_consumer("my-share-group")
     .build()
     .await?;
@@ -67,9 +68,7 @@ fails with `IllegalState`.
 ```rust,compile
 use krafka::share_consumer::{AcknowledgementMode, ShareConsumer};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .share_consumer("my-share-group")
     .acknowledgement_mode(AcknowledgementMode::Explicit)
     .build()
@@ -120,9 +119,7 @@ acknowledgement request — implicit, explicit, piggybacked on a fetch, sent by
 ```rust,compile
 use krafka::share_consumer::ShareConsumer;
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .share_consumer("my-share-group")
     .acknowledgement_commit_callback(|commit| {
         if let Err(error) = &commit.result {
@@ -148,9 +145,7 @@ broker last reported.
 ```rust,compile
 use krafka::share_consumer::{AcknowledgementMode, ShareConsumer};
 
-let consumer = krafka::Kafka::builder("localhost:9092")
-    .connect()
-    .await?
+let consumer = kafka
     .share_consumer("my-share-group")
     .acknowledgement_mode(AcknowledgementMode::Explicit)
     .build()
@@ -257,13 +252,14 @@ A background task heartbeats at the interval the coordinator returns.
 
 ## Cancellation and wakeup
 
-`poll()`, `recv()`, the stream and `commit()` are cancel safe. A dropped
-`poll()`/`recv()` accepts nothing; its records come with a later call.
-`ack`, `release`, `reject` and `renew` record the acknowledgement at once and
-a background task sends it, so a dropped `poll()` or `commit()` neither loses
-nor duplicates one; a dropped `commit()` only stops waiting for the outcome. `close()` is not cancel safe: dropped, the
-consumer is closed but the final acknowledgements and the group leave may not
-have happened. `poll()`/`recv()` calls on clones are serialized.
+| Call | Cancel safe | When dropped |
+|---|---|---|
+| `poll()`, `recv()`, the stream | yes | Nothing is accepted; the records come with a later call |
+| `commit()` | yes | Acknowledgements are still sent; only the wait for the outcome stops |
+| `ack`, `release`, `reject`, `renew` | (synchronous) | Recorded at once, sent by a background task |
+| `close()` | no | The consumer is closed; the final acknowledgements and group leave may not have happened |
+
+`poll()`/`recv()` calls on clones are serialized.
 
 `wakeup()` interrupts a waiting `poll()`/`recv()` (or the next one) with
 `KrafkaError::Wakeup`; the consumer stays usable.
@@ -321,8 +317,10 @@ Builder-only hooks: `key_deserializer` / `value_deserializer` (the same
 client. Its `consumer` section counts `polls`, `empty_polls`,
 `records_received`, `bytes_received`, `commits` (a `commit()` whose partitions
 all succeeded) and `errors`; its `connections` section is the shared pool.
-`poll`/`recv` and `commit()` emit the same `poll` and `commit` spans as the
-consumer, and the share consumer pushes KIP-714 telemetry by default — see
+`health()` returns a snapshot for liveness and readiness probes; its group is
+`Stable` once the coordinator gave the member an epoch. `poll`/`recv` and
+`commit()` emit the same `poll` and `commit` spans as the consumer, and the
+share consumer pushes KIP-714 telemetry by default. See
 [Metrics](@/docs/metrics.md).
 
 ## Operating a Share Group
@@ -382,11 +380,10 @@ See the [Protocol Reference](@/docs/protocol.md) for wire format details.
 
 ## Testing a Share Consumer
 
-The `test-broker` feature's in-process broker serves the share-group APIs, so
-a share consumer can be tested without a cluster. It tracks acquired records,
-their holders and delivery counts, and validates share sessions. The broker
-checks its 30-second acquisition deadline on the next fetch or acknowledgement.
-Renewal starts a fresh interval for the specified offsets. An expired holder
-receives `INVALID_RECORD_STATE` and another member can acquire the record.
-For a deterministic test use the in-memory transport with Tokio time paused.
-Delivery-count limits and exact wakeup timing require a real broker.
+The [fake broker](@/docs/testing.md) (`test-broker` feature) serves the
+share-group APIs: it tracks acquired records, their holders and delivery
+counts, and validates share sessions. Its acquisition lock is 30 s, checked on
+the next fetch or acknowledgement; an expired holder gets
+`INVALID_RECORD_STATE` and another member can acquire the record. For
+deterministic tests use the in-memory transport with Tokio time paused.
+Delivery-count limits and exact wakeup timing need a real broker.

@@ -1359,14 +1359,13 @@ impl FakeBroker {
 
     /// Advertise a different `ApiVersions` range for one API.
     ///
-    /// The broker normally advertises exactly the one version each handler
-    /// speaks. This overrides that, so a test can *be* an older broker and
-    /// exercise the client's degradation path rather than asserting a
-    /// re-implementation of the condition.
+    /// The broker normally advertises the versions its handlers serve. This
+    /// overrides that, so a test can *be* an older broker and exercise the
+    /// client's degradation path.
     ///
-    /// The handlers still serve their own version, so the range given here
-    /// must include it unless the test expects the request to be refused
-    /// before it is sent — which is the usual reason to reach for this.
+    /// The handlers still serve only their own versions, so the range given
+    /// here must overlap them unless the test expects the request to be
+    /// refused before it is sent, which is the usual reason to use this.
     ///
     /// ```ignore
     /// // A broker predating KIP-584's `validate_only` field.
