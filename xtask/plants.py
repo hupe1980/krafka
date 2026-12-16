@@ -25,7 +25,9 @@ every member on a handle.
 Producer-overhead plants: the per-record `send` span back at `INFO`; a
 batch's memory, flush/close count and gauge released before its callers
 are answered, never on a failure path, twice after a split, or without its
-memory; and the drop warning for a producer with nothing buffered.
+memory; and the drop warning for a producer with nothing buffered. Encoded-batch
+plant: a batch restamped after an epoch bump sent with the bytes encoded
+under its old stamp.
 
 Group-protocol plants: `GroupProtocol::Auto` deciding from the bootstrap
 broker instead of the coordinator, ignoring `group.version`, and a member
@@ -109,6 +111,7 @@ PLANTS = {
     "settle-twice": Plant("producer_overhead", "settle_after_split", "split: released twice"),
     "settle-memory": Plant("producer_overhead", "settle_parked_sender_is_woken", "max_block elapsed"),
     "drop-warning": Plant("producer_overhead", "drop_warns_only_with_records_at_risk", "a producer that never sent"),
+    "restamp-bytes": Plant("producer_pipeline", "a_restamped_batch_is_encoded_again", "reused bytes encoded under the old stamp"),
     "auto-bootstrap": Plant("consumer_core", "auto_chooses_the_consumer_protocol_where_the_coordinator_serves_it", "right: Consumer"),
     "auto-group-version": Plant("consumer_core", "auto_chooses_classic_without_a_finalized_group_version", "right: Classic"),
     "bucket-index": Plant("lib", "metrics::tests::samples_land_in_their_buckets", "samples in the wrong bucket"),

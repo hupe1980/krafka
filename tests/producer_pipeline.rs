@@ -126,6 +126,87 @@ async fn a_partition_error_in_a_coalesced_request_retries_only_that_partition() 
     producer.close().await.unwrap();
 }
 
+/// A retried batch is resent from the bytes encoded for its first attempt.
+/// Every encode of a compressed batch adds its size to `uncompressed_bytes`,
+/// so a retry that encoded again would count the record twice.
+#[tokio::test]
+async fn a_retry_resends_the_encoded_batch() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("t", 1);
+    let producer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .compression(krafka::Compression::Lz4)
+        .build()
+        .await
+        .unwrap();
+    let encoded = || producer.metrics().producer.uncompressed_bytes;
+    let _ = producer.send(rec("t", 0, "warm")).await.unwrap();
+
+    let before = encoded();
+    let _ = producer.send(rec("t", 0, "first")).await.unwrap();
+    let once = encoded() - before;
+    assert!(once > 0);
+
+    let fault = broker.on_once(ApiKey::Produce, |_| {
+        Control::Error(ErrorCode::NotEnoughReplicas)
+    });
+    let retries = producer.metrics().producer.retries;
+    let before = encoded();
+    let _ = producer.send(rec("t", 0, "again")).await.unwrap();
+    assert_eq!(fault.hits(), 1);
+    assert_eq!(producer.metrics().producer.retries, retries + 1);
+    assert_eq!(
+        encoded() - before,
+        once,
+        "the retry encoded the batch again"
+    );
+    broker.clear_faults();
+    producer.close().await.unwrap();
+}
+
+/// A batch restamped after an epoch bump is encoded again: bytes cached
+/// under the old stamp carry the old epoch and sequence.
+#[tokio::test]
+async fn a_restamped_batch_is_encoded_again() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("t", 1);
+    let producer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .compression(krafka::Compression::Lz4)
+        .build()
+        .await
+        .unwrap();
+    let encoded = || producer.metrics().producer.uncompressed_bytes;
+    let _ = producer.send(rec("t", 0, "warm")).await.unwrap();
+
+    let before = encoded();
+    let _ = producer.send(rec("t", 0, "first")).await.unwrap();
+    let once = encoded() - before;
+
+    let fault = broker.on_once(ApiKey::Produce, |_| {
+        Control::Error(ErrorCode::InvalidProducerEpoch)
+    });
+    let before = encoded();
+    let _ = producer
+        .send(rec("t", 0, "again"))
+        .await
+        .expect("sent under the new epoch");
+    assert_eq!(fault.hits(), 1);
+    assert_eq!(
+        encoded() - before,
+        2 * once,
+        "the restamped batch reused bytes encoded under the old stamp"
+    );
+    broker.clear_faults();
+    producer.close().await.unwrap();
+}
+
 /// X2: a flush waiting on a slow broker does not stall sends to a healthy
 /// one. The control without a flush shows the test discriminates.
 #[tokio::test]
