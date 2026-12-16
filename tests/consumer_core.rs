@@ -16,6 +16,7 @@ use krafka::consumer::{
     OffsetAndMetadata, OffsetTracker, TopicPartition,
 };
 use krafka::error::{ErrorCode, KrafkaError};
+use krafka::metrics::GroupHealth;
 use krafka::producer::TypedProducer;
 use krafka::serdes::{Json, Raw, Utf8};
 use krafka::testing::ApiKey;
@@ -541,8 +542,27 @@ async fn stall_on(
         .unwrap();
     consumer.subscribe(&["events"]).await.unwrap();
     wait_assigned(&consumer).await;
+    assert!(
+        consumer.metrics().consumer.last_poll_age < Duration::from_secs(1),
+        "{protocol:?}: poll age right after polling"
+    );
 
+    // The handler stalls: poll age grows past max_poll_interval.
     tokio::time::sleep(Duration::from_secs(4)).await;
+    let metrics = consumer.metrics().consumer;
+    assert!(
+        metrics.last_poll_age >= Duration::from_secs(4),
+        "{protocol:?}: poll age grows under a stalled handler: {:?}",
+        metrics.last_poll_age
+    );
+    assert_eq!(metrics.max_poll_interval, Duration::from_secs(2));
+    let health = consumer.health();
+    assert_eq!(
+        health.group,
+        Some(GroupHealth::Lost),
+        "{protocol:?}: health after the stall"
+    );
+    assert!(!health.is_live(), "{protocol:?}: a lost member is not live");
     let heartbeats = broker.request_count(heartbeat);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
@@ -567,7 +587,201 @@ async fn stall_on(
     assert_eq!(events.count("lost"), 1, "{protocol:?}");
     wait_assigned(&consumer).await;
     assert_eq!(events.count("lost"), 1, "{protocol:?}: reported once");
+    wait_stable(&consumer).await;
+    assert!(
+        consumer.health().is_live(),
+        "{protocol:?}: live after rejoining"
+    );
     let _ = consumer.close().await;
+    let health = consumer.health();
+    assert_eq!(health.group, Some(GroupHealth::Closed), "{protocol:?}");
+    assert!(health.closed && !health.is_live(), "{protocol:?}: closed");
+}
+
+/// Poll until the member reads Stable and ready.
+async fn wait_stable(consumer: &Consumer) {
+    for _ in 0..50 {
+        let health = consumer.health();
+        if health.group == Some(GroupHealth::Stable) && health.is_ready() {
+            return;
+        }
+        let _ = consumer.poll(Duration::from_millis(200)).await;
+    }
+    panic!("never stable: {:?}", consumer.health());
+}
+
+/// A fenced member reads Fenced, live and not ready, until its next poll
+/// rejoins it.
+async fn fenced_then_rejoined(protocol: GroupProtocol, heartbeat: ApiKey, error: ErrorCode) {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 2);
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer(format!("g-fence-{protocol:?}"))
+        .group_protocol(protocol)
+        .heartbeat_interval(Duration::from_millis(200))
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["events"]).await.unwrap();
+    wait_assigned(&consumer).await;
+    wait_stable(&consumer).await;
+
+    let fenced = broker.request_count(heartbeat) + 1;
+    broker.on_once(heartbeat, move |_| Control::Error(error));
+    let mut health = consumer.health();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        health = consumer.health();
+        if broker.request_count(heartbeat) > fenced && health.group != Some(GroupHealth::Stable) {
+            break;
+        }
+    }
+    assert_eq!(health.group, Some(GroupHealth::Fenced), "{protocol:?}");
+    assert!(health.is_live(), "{protocol:?}: a fenced member is live");
+    assert!(!health.is_ready(), "{protocol:?}: and not ready");
+
+    wait_stable(&consumer).await;
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fenced_classic_member_reads_fenced_until_it_rejoins() {
+    fenced_then_rejoined(
+        GroupProtocol::Classic,
+        ApiKey::Heartbeat,
+        ErrorCode::UnknownMemberId,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_fenced_kip848_member_reads_fenced_until_it_rejoins() {
+    fenced_then_rejoined(
+        GroupProtocol::Consumer,
+        ApiKey::ConsumerGroupHeartbeat,
+        ErrorCode::FencedMemberEpoch,
+    )
+    .await;
+}
+
+/// The member is ready again once it follows its coordinator to another
+/// broker, and a commit through the new coordinator is reported.
+async fn ready_after_a_coordinator_move(protocol: GroupProtocol) {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    let group = format!("g-move-{protocol:?}");
+    broker.create_topic("events", 2);
+    broker.set_group_coordinator(&group, 1);
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer(&group)
+        .group_protocol(protocol)
+        .heartbeat_interval(Duration::from_millis(200))
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["events"]).await.unwrap();
+    wait_assigned(&consumer).await;
+    wait_stable(&consumer).await;
+    assert_eq!(consumer.health().last_commit_age, None);
+
+    broker.set_group_coordinator(&group, 2);
+    for _ in 0..10 {
+        let _ = consumer.poll(Duration::from_millis(200)).await;
+    }
+    wait_stable(&consumer).await;
+    let mut committed = false;
+    for _ in 0..5 {
+        if consumer.commit().await.is_ok() {
+            committed = true;
+            break;
+        }
+        let _ = consumer.poll(Duration::from_millis(200)).await;
+    }
+    assert!(
+        committed,
+        "{protocol:?}: a commit reaches the new coordinator"
+    );
+    let health = consumer.health();
+    assert!(
+        health
+            .last_commit_age
+            .is_some_and(|age| age < Duration::from_secs(5)),
+        "{protocol:?}: {health:?}"
+    );
+    assert!(consumer.metrics().consumer.commit_latency.count >= 1);
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_classic_member_is_ready_after_its_coordinator_moves() {
+    ready_after_a_coordinator_move(GroupProtocol::Classic).await;
+}
+
+#[tokio::test]
+async fn a_kip848_member_is_ready_after_its_coordinator_moves() {
+    ready_after_a_coordinator_move(GroupProtocol::Consumer).await;
+}
+
+/// One stalled partition of 500 is named under a cap of 10; the rest are
+/// counted, and a revoked partition leaves the series.
+#[tokio::test]
+async fn the_stalled_partition_of_500_is_named() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("wide", 500);
+    produce_to(&broker, "wide", 377, 50).await;
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .max_poll_records(1)
+        .partition_lag_series(10)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(["wide"]).await.unwrap();
+    let mut named = None;
+    for _ in 0..50 {
+        let _ = consumer.poll(Duration::from_millis(200)).await.unwrap();
+        let metrics = consumer.metrics().consumer;
+        assert!(metrics.lagging_partitions.len() <= 10, "the cap holds");
+        if let Some(top) = metrics.lagging_partitions.first()
+            && top.lag > 0
+        {
+            named = Some((top.topic.clone(), top.partition, metrics.lag_series_omitted));
+            break;
+        }
+    }
+    let (topic, partition, omitted) = named.expect("the stalled partition was named");
+    assert_eq!((topic.as_str(), partition), ("wide", 377));
+    assert_eq!(omitted, 490);
+    assert!(
+        consumer
+            .metrics()
+            .prometheus_text()
+            .contains("topic=\"wide\",partition=\"377\"")
+    );
+
+    consumer.unsubscribe().await.unwrap();
+    let metrics = consumer.metrics().consumer;
+    assert!(
+        metrics.lagging_partitions.is_empty(),
+        "revoked partitions leave"
+    );
+    assert_eq!(metrics.lag_series_omitted, 0);
+    consumer.close().await.unwrap();
 }
 
 #[tokio::test]

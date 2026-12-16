@@ -64,8 +64,13 @@ start from [Troubleshooting](@/docs/troubleshooting.md).
 
 ## Monitoring
 
-- [ ] **Metrics.** Export `metrics().prometheus_text()`. Alert on consumer lag
-  and on producer errors ([Metrics](@/docs/metrics.md)).
+- [ ] **Metrics.** Export `metrics().prometheus_text()`. Alert on p99 latency
+  with `histogram_quantile`, on producer errors, on consumer lag with
+  `partition_lag_series` to name a stuck partition, and on poll age against
+  `max_poll_interval` ([Metrics](@/docs/metrics.md#alerting-on-a-consumer)).
+- [ ] **Probes.** Answer the liveness probe with `kafka.health().is_live()`
+  and the readiness probe with `is_ready()`
+  ([Health probes](@/docs/metrics.md#health-probes)).
 - [ ] **Traces.** Bridge the `tracing` spans to your collector. Keys and
   values are never recorded.
 - [ ] **Tests.** Run your failure paths against the in-process

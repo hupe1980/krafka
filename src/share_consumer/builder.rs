@@ -247,7 +247,7 @@ impl ShareConsumerBuilder {
             crate::telemetry::ClientType::Consumer,
             Arc::clone(&metrics_source),
         );
-        Ok(ShareConsumer(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             config,
             metadata: Arc::clone(kafka.metadata()),
             pool: Arc::clone(kafka.pool()),
@@ -269,6 +269,10 @@ impl ShareConsumerBuilder {
             acquisition_lock_timeout_ms: AtomicI32::new(-1),
             nodes: Mutex::new(HashMap::new()),
             heartbeat_task: Mutex::new(None),
-        })))
+        });
+        inner
+            .metrics_source
+            .set_probe(super::ShareProbe(Arc::downgrade(&inner)));
+        Ok(ShareConsumer(inner))
     }
 }

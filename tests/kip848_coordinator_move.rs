@@ -79,6 +79,13 @@ async fn assert_member_rides_out_the_move(broker: &FakeBroker, consumer: &Consum
         Some(PARTITIONS),
         "the member keeps its partitions"
     );
+    let health = consumer.health();
+    assert_eq!(
+        health.group,
+        Some(krafka::metrics::GroupHealth::Stable),
+        "the member reads stable after the move"
+    );
+    assert!(health.is_ready(), "{health:?}");
 }
 
 /// The heartbeat task is the first to notice the move.

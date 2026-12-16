@@ -243,6 +243,34 @@ impl Kafka {
         total
     }
 
+    /// The health of every live client built from this handle, folded into
+    /// one snapshot for a single liveness or readiness handler: the worst
+    /// group state, the consumer closest to its `max_poll_interval`, and any
+    /// closed client or fatal error. Read without I/O.
+    ///
+    /// ```rust,no_run
+    /// # fn example(kafka: &krafka::Kafka) {
+    /// let health = kafka.health();
+    /// let status = if health.is_ready() { 200 } else { 503 };
+    /// # let _ = status;
+    /// # }
+    /// ```
+    pub fn health(&self) -> crate::metrics::Health {
+        let mut total =
+            crate::metrics::Health::connectivity(&self.inner.pool, &self.inner.metadata);
+        self.inner
+            .clients
+            .lock()
+            .retain(|client| match client.upgrade() {
+                Some(source) => {
+                    total.fold(&source.health());
+                    true
+                }
+                None => false,
+            });
+        total
+    }
+
     /// Count `source` in [`Kafka::metrics`] while it lives.
     pub(crate) fn register_metrics(&self, source: &Arc<MetricsSource>) {
         let mut clients = self.inner.clients.lock();

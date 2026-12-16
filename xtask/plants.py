@@ -31,6 +31,12 @@ Group-protocol plants: `GroupProtocol::Auto` deciding from the bootstrap
 broker instead of the coordinator, ignoring `group.version`, and a member
 whose coordinator lost the consumer protocol retrying instead of failing.
 
+Operator-metrics plants: a sample counted one bucket too high, a recent
+maximum that never rotates, lag series without their cap or ranked in
+insertion order, an OpenTelemetry name in the default rendering, a lost
+member reported as stable, and a producer fatal error cleared from health.
+The `lib` suite runs the crate's unit tests.
+
 Cancel-safety plants: the send path's drop guard not reporting a cancelled
 send, an `enqueue` that appends before its last await, a consumer `poll` that
 moves the position before returning, a share `poll` that takes records before
@@ -98,13 +104,21 @@ PLANTS = {
     "drop-warning": Plant("producer_overhead", "drop_warns_only_with_records_at_risk", "a producer that never sent"),
     "auto-bootstrap": Plant("consumer_core", "auto_chooses_the_consumer_protocol_where_the_coordinator_serves_it", "right: Consumer"),
     "auto-group-version": Plant("consumer_core", "auto_chooses_classic_without_a_finalized_group_version", "right: Classic"),
+    "bucket-index": Plant("lib", "metrics::tests::samples_land_in_their_buckets", "samples in the wrong bucket"),
+    "frozen-window": Plant("lib", "metrics::tests::the_recent_max_decays_within_two_windows", "the spike did not decay"),
+    "lag-uncapped": Plant("lib", "metrics::tests::the_stalled_partition_is_named_under_the_cap", "more series than the cap"),
+    "lag-insertion-order": Plant("lib", "metrics::tests::the_stalled_partition_is_named_under_the_cap", "the stalled partition is not named"),
+    "otel-default": Plant("lib", "metrics::tests::the_default_rendering_has_no_opentelemetry_name", "an OpenTelemetry name in the default rendering"),
+    "stable-after-loss": Plant("consumer_core", "a_stalled_classic_member_leaves_and_rejoins", "health after the stall"),
+    "fatal-cleared": Plant("operator_metrics", "a_producer_fatal_error_is_not_live", "the fatal error stays set"),
     "auto-fallback": Plant("kip848_coordinator_move", "an_auto_member_fails_rather_than_switch_protocol_when_its_coordinator_loses_kip848", "never failed after its coordinator lost KIP-848"),
 }
 
 
 def cargo_test(copy: Path, env: dict[str, str], plant: Plant) -> subprocess.CompletedProcess[str]:
+    target = ["--lib"] if plant.suite == "lib" else ["--test", plant.suite]
     return subprocess.run(
-        ["cargo", "test", "--quiet", "--features", "test-broker", "--test", plant.suite,
+        ["cargo", "test", "--quiet", "--features", "test-broker", *target,
          "--", "--exact", plant.test, "--nocapture"],
         cwd=copy,
         env=env,

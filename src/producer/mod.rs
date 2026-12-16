@@ -601,6 +601,10 @@ impl Producer {
             Arc::clone(&barrier),
         );
 
+        metrics_source.set_probe(ProducerProbe {
+            barrier: Arc::clone(&barrier),
+            shared: Arc::clone(accumulator.shared()),
+        });
         info!(client_id = kafka.client_id(), "producer started");
         let telemetry = Telemetry::start(
             config.metrics_push,
@@ -818,6 +822,14 @@ impl Producer {
         self.metrics_source.snapshot()
     }
 
+    /// This producer's [`Health`](crate::metrics::Health) for liveness and
+    /// readiness probes: an owned snapshot, read without I/O.
+    /// [`fatal`](crate::metrics::Health::fatal) is set once every later send
+    /// fails.
+    pub fn health(&self) -> crate::metrics::Health {
+        self.metrics_source.health()
+    }
+
     /// The id the cluster assigned this producer for KIP-714 telemetry,
     /// waiting at most `timeout` for it (Java `clientInstanceId`). `None`
     /// when the cluster does not support client telemetry.
@@ -829,6 +841,19 @@ impl Producer {
     /// [`KrafkaError::Timeout`] when no broker answered in time.
     pub async fn client_instance_id(&self, timeout: Duration) -> Result<Option<ClientInstanceId>> {
         self.telemetry.client_instance_id(timeout).await
+    }
+}
+
+/// What a producer's health reads from its engine.
+struct ProducerProbe {
+    barrier: Arc<InFlightBarrier>,
+    shared: Arc<engine::Shared>,
+}
+
+impl crate::metrics::Probe for ProducerProbe {
+    fn health(&self, health: &mut crate::metrics::Health) {
+        health.closed = self.barrier.is_closing();
+        health.fatal = self.shared.fatal().is_some();
     }
 }
 

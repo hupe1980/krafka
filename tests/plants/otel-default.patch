@@ -1,0 +1,15 @@
+diff -ruN a/src/metrics.rs b/src/metrics.rs
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -545,7 +545,10 @@
+     pub fn prometheus_text_with(&self, naming: Naming) -> String {
+         let mut out = String::with_capacity(16 * 1024);
+         match naming {
+-            Naming::Krafka => self.render_krafka(&mut out),
++            Naming::Krafka => {
++                self.render_krafka(&mut out);
++                self.render_otel(&mut out);
++            }
+             Naming::OpenTelemetry => self.render_otel(&mut out),
+         }
+         out

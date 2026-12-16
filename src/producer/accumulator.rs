@@ -219,6 +219,11 @@ impl Accumulator {
         &self.topics
     }
 
+    /// The state the engine shares with the producer handle.
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
     /// The error every send fails with once the producer cannot continue.
     pub(crate) fn fatal(&self) -> Option<KrafkaError> {
         self.shared.fatal()

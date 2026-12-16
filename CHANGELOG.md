@@ -15,6 +15,11 @@ not a complete record.
 
 ### Breaking
 
+- Prometheus latencies (`krafka_*_seconds`) are histograms over a fixed bucket
+  table instead of summaries; `_sum` and `_count` keep their names.
+  `_max_seconds` and the KIP-714 `.max` are the largest sample of the last 30
+  to 60 seconds; `Latency::max` stays the lifetime maximum.
+
 - A missing AWS region now reads "no AWS region: set AWS_REGION or a region
   in the AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects
   `assertion`, and assertion file errors say "assertion file".
@@ -106,6 +111,24 @@ not a complete record.
 - Classic `JoinGroup` and `LeaveGroup` tell the broker why (KIP-800).
 
 - `FakeBroker::set_node_api_versions` and `set_finalized_feature`.
+
+- `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
+  `ShareConsumer`: a `Health` snapshot with `is_live()` and `is_ready()` for
+  Kubernetes probes.
+
+- `ConsumerBuilder::partition_lag_series(cap)` names the highest-lag
+  partitions as `krafka_consumer_partition_lag{topic,partition}`, capped, with
+  `krafka_consumer_lag_series_omitted`.
+
+- Poll drift: `krafka_consumer_last_poll_age_seconds`,
+  `krafka_consumer_max_poll_interval_seconds` and the KIP-714
+  `last.poll.seconds.ago`.
+
+- `krafka_request_latency_seconds{api}`, the round trip per API, and
+  `krafka_consumer_commit_latency_seconds`.
+
+- `Metrics::prometheus_text_with(Naming::OpenTelemetry)` renders the
+  OpenTelemetry messaging client metrics.
 
 ### Fixed
 

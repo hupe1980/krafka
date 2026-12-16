@@ -312,6 +312,9 @@ pub(crate) struct ConsumerConfig {
     ///
     /// Default: 60 s. Set to `Duration::MAX` to disable staleness reporting.
     pub(crate) lag_staleness_threshold: Duration,
+    /// The cap on per-partition lag series in the metrics snapshot; `None`
+    /// keeps them off.
+    pub(crate) partition_lag_series: Option<usize>,
     /// How long `poll()` waits when no partition can be fetched (all paused
     /// or backing off).
     ///
@@ -357,6 +360,7 @@ impl Default for ConsumerConfig {
             max_decompressed_size: crate::protocol::RecordBatch::MAX_DECOMPRESSED_SIZE,
             initial_offsets: HashMap::new(),
             lag_staleness_threshold: Duration::from_secs(60),
+            partition_lag_series: None,
             idle_poll_backoff: Duration::from_millis(10),
             metrics_push: true,
         }
@@ -384,6 +388,10 @@ pub(crate) fn wire_size(setting: &str, bytes: usize, nonzero: bool) -> crate::Re
 pub(crate) fn wire_i32(bytes: usize) -> i32 {
     i32::try_from(bytes).unwrap_or(i32::MAX)
 }
+
+/// The largest cap [`partition_lag_series`](crate::consumer::ConsumerBuilder::partition_lag_series)
+/// accepts.
+pub const MAX_PARTITION_LAG_SERIES: usize = 10_000;
 
 /// Validate a [`ConsumerConfig`]; `request_timeout` is the handle's.
 ///
@@ -431,6 +439,13 @@ pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> cr
             "request_timeout does not exceed session_timeout; long-parked coordinator \
              requests may be aborted client-side"
         );
+    }
+    if let Some(cap) = config.partition_lag_series
+        && !(1..=MAX_PARTITION_LAG_SERIES).contains(&cap)
+    {
+        return Err(crate::error::KrafkaError::config(format!(
+            "partition_lag_series ({cap}) must be between 1 and {MAX_PARTITION_LAG_SERIES}"
+        )));
     }
     if config.max_buffered_records == Some(0) {
         return Err(crate::error::KrafkaError::config(

@@ -1,6 +1,6 @@
 +++
 title = "Upgrading to 0.36"
-description = "Upgrade a Rust Kafka application from krafka 0.35 to 0.36: the automatic group protocol, unsigned consumer sizes, the typed record builder and configuration by Kafka property name."
+description = "Upgrade from krafka 0.35 to 0.36: automatic group protocol, unsigned consumer sizes, typed record builder, latency histograms, Kafka property names."
 weight = 22
 
 [extra]
@@ -89,6 +89,16 @@ code that names the type without it still compiles.
 `create_topics` returns a `Result<CreatedTopic>` per topic, with the topic ID,
 partition count, replication factor and effective configs. Match `Ok(_)`
 where code matched `Ok(())`.
+
+### Latency metrics
+
+Every `krafka_*_seconds` latency renders as a Prometheus histogram
+(`_bucket{le}`, `_sum`, `_count`) instead of a summary. The `_sum` and
+`_count` series keep their names, so mean-latency queries are unchanged; a
+scraper or recording rule that expects `# TYPE … summary` needs the new type.
+`_max_seconds` is the largest sample of the last 30 to 60 seconds, not of the
+client's life; the lifetime maximum stays in `Latency::max`. KIP-714 pushes
+the same recent maximum as `.max`.
 
 ### Testing
 

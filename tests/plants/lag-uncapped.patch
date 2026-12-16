@@ -1,0 +1,11 @@
+diff -ruN a/src/metrics.rs b/src/metrics.rs
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -385,7 +385,6 @@
+         if cap > 0 {
+             ranked.select_nth_unstable_by(cap - 1, lag_rank);
+         }
+-        ranked.truncate(cap);
+     }
+     ranked.sort_unstable_by(lag_rank);
+     let kept: Vec<LaggingPartition> = ranked

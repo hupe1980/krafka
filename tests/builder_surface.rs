@@ -169,6 +169,8 @@ fn the_consumer_builder_carries_consumer_settings() {
         let _ = |n: usize| make().max_partition_fetch_bytes(n);
         let _ = |t: &str, n: usize| make().topic_fetch_max_bytes(t, n);
         let _ = |n: usize| make().max_poll_records(n);
+        let _ = |n: usize| make().partition_lag_series(n);
+        let _: usize = krafka::consumer::MAX_PARTITION_LAG_SERIES;
         let _ = |n: Option<usize>| make().max_buffered_records(n);
         let _ = |d: Duration| make().max_poll_interval(d);
         let _ = |d: Duration| make().session_timeout(d);
@@ -343,6 +345,34 @@ fn metrics_are_one_snapshot_type_readable_without_an_async_context() {
     }
     fn _render(m: &Metrics) -> String {
         m.prometheus_text()
+    }
+    fn _render_otel(m: &Metrics) -> String {
+        m.prometheus_text_with(krafka::metrics::Naming::OpenTelemetry)
+    }
+}
+
+/// One probe snapshot on the handle and on every data client, read without
+/// an async context.
+#[test]
+fn health_is_one_snapshot_type_on_the_handle_and_every_client() {
+    use krafka::metrics::{GroupHealth, Health};
+    fn _kafka(k: &krafka::Kafka) -> Health {
+        k.health()
+    }
+    fn _producer(p: &Producer) -> Health {
+        p.health()
+    }
+    fn _transactional(p: &TransactionalProducer) -> Health {
+        p.health()
+    }
+    fn _consumer(c: &Consumer) -> Health {
+        c.health()
+    }
+    fn _share(c: &ShareConsumer) -> Health {
+        c.health()
+    }
+    fn _probe(h: &Health) -> (bool, bool, Option<GroupHealth>) {
+        (h.is_live(), h.is_ready(), h.group)
     }
 }
 

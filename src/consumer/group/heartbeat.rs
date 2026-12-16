@@ -130,6 +130,10 @@ impl HeartbeatController {
         self.changed.notify_waiters();
     }
 
+    pub(super) fn member_invalidated(&self) -> bool {
+        self.member_invalidated.load(Ordering::Acquire)
+    }
+
     pub(crate) fn take_member_invalidated(&self) -> bool {
         self.member_invalidated.swap(false, Ordering::AcqRel)
     }
