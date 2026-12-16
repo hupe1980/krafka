@@ -8,14 +8,16 @@ name: Release
 #   package  `cargo package` once, in a job with no write, OIDC or attestation
 #            permission; the CycloneDX SBOM is checked against `cargo tree`
 #   attest   build provenance for exactly that `.crate` and the SBOM
-#   publish  in the `release` environment:
+#   publish  in the `release` environment, once every wheel and the sdist
+#            are built, so a broken wheel publishes nothing:
 #            repackages from the same commit without building and stops if the
 #            digest differs, then publishes through crates.io Trusted
 #            Publishing with a token minted for this run
 #   verify   downloads what crates.io serves; its sha256, the attested digest
 #            and the sparse-index `cksum` must agree, and `gh attestation
 #            verify` must accept the downloaded file
-#   release  the GitHub Release, carrying the `.crate` and the attested SBOM
+#   release  the GitHub Release, carrying the `.crate` and the attested SBOM,
+#            once both registries serve the version
 #   python   every wheel and the sdist of the Python package, built and tested
 #            by python.yml
 #   pypi     in the `pypi` environment, after the crate is published: checks
@@ -137,7 +139,7 @@ jobs:
   publish:
     name: Publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [package, attest]
+    needs: [package, attest, python]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -196,7 +198,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [package, verify]
+    needs: [package, verify, pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write

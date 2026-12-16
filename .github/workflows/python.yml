@@ -77,7 +77,7 @@ jobs:
         if: matrix.test
         run: |
           python -m pip install --only-binary :all: python/dist/*.whl pytest
-          cp -r python/tests python/examples "$RUNNER_TEMP/"
+          cp -R python/tests python/examples "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP" && python -m pytest -q -p no:cacheprovider tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
