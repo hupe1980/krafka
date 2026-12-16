@@ -1434,11 +1434,15 @@ pub(crate) struct CreateTopicsReqTopic {
     pub name: String,
     /// Requested partition count, or `-1` for the broker default.
     pub num_partitions: i32,
+    /// Requested replication factor, or `-1` for the broker default.
+    pub replication_factor: i16,
+    /// Requested config overrides.
+    pub configs: Vec<(String, Option<String>)>,
 }
 
-/// CreateTopics request, v4 wire format.
+/// CreateTopics request, v5–v7 wire format (flexible).
 ///
-/// Mirrors `CreateTopicsRequest::encode_v2` (which covers v2–v4).
+/// Mirrors `CreateTopicsRequest::encode_v5`.
 #[derive(Debug, Clone)]
 pub(crate) struct CreateTopicsReq {
     /// Topics to create.
@@ -1449,37 +1453,91 @@ pub(crate) struct CreateTopicsReq {
 
 impl CreateTopicsReq {
     pub(crate) fn read(buf: &mut impl Buf) -> Result<Self> {
-        let topic_count = read_array_len(buf)?;
+        let topic_count = read_compact_array_len(buf)?;
         let mut topics = Vec::with_capacity(topic_count);
         for _ in 0..topic_count {
-            let name = read_string(buf)?;
+            let name = read_compact_string(buf)?;
             let num_partitions = i32::decode(buf)?;
-            let _replication_factor = i16::decode(buf)?;
-            let assignment_count = read_array_len(buf)?;
-            for _ in 0..assignment_count {
+            let replication_factor = i16::decode(buf)?;
+            for _ in 0..read_compact_array_len(buf)? {
                 let _ = i32::decode(buf)?;
-                let broker_count = read_array_len(buf)?;
-                for _ in 0..broker_count {
+                for _ in 0..read_compact_array_len(buf)? {
                     let _ = i32::decode(buf)?;
                 }
+                skip_tagged_fields(buf)?;
             }
-            let config_count = read_array_len(buf)?;
+            let config_count = read_compact_array_len(buf)?;
+            let mut configs = Vec::with_capacity(config_count);
             for _ in 0..config_count {
-                let _ = read_string(buf)?;
-                let _ = read_nullable_string(buf)?;
+                let key = read_compact_string(buf)?;
+                let value = read_compact_nullable_string(buf)?;
+                skip_tagged_fields(buf)?;
+                configs.push((key, value));
             }
+            skip_tagged_fields(buf)?;
             topics.push(CreateTopicsReqTopic {
                 name,
                 num_partitions,
+                replication_factor,
+                configs,
             });
         }
         let _timeout_ms = i32::decode(buf)?;
         let validate_only = bool::decode(buf)?;
+        skip_tagged_fields(buf)?;
         Ok(Self {
             topics,
             validate_only,
         })
     }
+}
+
+/// One topic of a CreateTopics v5+ response.
+pub(crate) struct CreatedTopicEntry<'a> {
+    pub name: &'a str,
+    pub topic_id: [u8; 16],
+    pub error: ErrorCode,
+    pub message: Option<&'a str>,
+    pub num_partitions: i32,
+    pub replication_factor: i16,
+    /// `None` writes a null configs array.
+    pub configs: Option<&'a [(String, Option<String>)]>,
+}
+
+/// Write a CreateTopics v5–v7 response; v7 carries the topic ID.
+pub(crate) fn write_create_topics_response(
+    out: &mut impl BufMut,
+    api_version: i16,
+    topics: &[CreatedTopicEntry<'_>],
+) -> Result<()> {
+    out.put_i32(0); // throttle_time_ms
+    write_compact_array_len(out, topics.len())?;
+    for topic in topics {
+        write_compact_string(out, topic.name)?;
+        if api_version >= 7 {
+            out.put_slice(&topic.topic_id);
+        }
+        write_error(out, topic.error);
+        write_compact_nullable_string(out, topic.message)?;
+        out.put_i32(topic.num_partitions);
+        out.put_i16(topic.replication_factor);
+        match topic.configs {
+            None => out.put_u8(0),
+            Some(configs) => {
+                write_compact_array_len(out, configs.len())?;
+                for (key, value) in configs {
+                    write_compact_string(out, key)?;
+                    write_compact_nullable_string(out, value.as_deref())?;
+                    out.put_u8(0); // read_only
+                    out.put_i8(1); // DYNAMIC_TOPIC_CONFIG
+                    out.put_u8(0); // is_sensitive
+                    write_empty_tagged_fields(out)?;
+                }
+            }
+        }
+        write_empty_tagged_fields(out)?;
+    }
+    write_empty_tagged_fields(out)
 }
 
 /// DeleteTopics request, v3 wire format.
@@ -2019,4 +2077,61 @@ impl GroupDescribeReq {
 /// Write a non-tagged nullable struct's presence byte.
 pub(crate) fn write_presence(buf: &mut impl BufMut, present: bool) {
     buf.put_i8(if present { 1 } else { -1 });
+}
+
+/// `AddRaftVoter` (v0–v1) or `RemoveRaftVoter` (v0) request.
+#[derive(Debug, Clone)]
+pub(crate) struct RaftVoterReq {
+    /// Cluster ID the controller must have, if any.
+    pub cluster_id: Option<String>,
+    /// Replica ID.
+    pub voter_id: i32,
+    /// Directory ID.
+    pub directory_id: [u8; 16],
+}
+
+impl RaftVoterReq {
+    pub(crate) fn read(
+        api_key: crate::protocol::ApiKey,
+        api_version: i16,
+        buf: &mut impl Buf,
+    ) -> Result<Self> {
+        let add = api_key == crate::protocol::ApiKey::AddRaftVoter;
+        let cluster_id = read_compact_nullable_string(buf)?;
+        if add {
+            let _timeout_ms = i32::decode(buf)?;
+        }
+        let voter_id = i32::decode(buf)?;
+        if buf.remaining() < 16 {
+            return Err(KrafkaError::protocol_kind(
+                ProtocolErrorKind::TruncatedFrame,
+                "voter directory ID",
+            ));
+        }
+        let mut directory_id = [0u8; 16];
+        buf.copy_to_slice(&mut directory_id);
+        if add {
+            for _ in 0..read_compact_array_len(buf)? {
+                let _name = read_compact_string(buf)?;
+                let _host = read_compact_string(buf)?;
+                if buf.remaining() < 2 {
+                    return Err(KrafkaError::protocol_kind(
+                        ProtocolErrorKind::TruncatedFrame,
+                        "listener port",
+                    ));
+                }
+                let _port = buf.get_u16();
+                skip_tagged_fields(buf)?;
+            }
+            if api_version >= 1 {
+                let _ack_when_committed = bool::decode(buf)?;
+            }
+        }
+        skip_tagged_fields(buf)?;
+        Ok(Self {
+            cluster_id,
+            voter_id,
+            directory_id,
+        })
+    }
 }

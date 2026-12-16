@@ -53,17 +53,6 @@ consumer.close().await?;
 producer.close().await?;
 ```
 
-Already have a Java `client.properties`, or `KAFKA_*` variables? Every builder
-takes Kafka property names, and one file serves every client:
-
-```rust,compile
-use krafka::{Kafka, Properties};
-
-let props = Properties::from_file("client.properties")?;
-let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
-let producer = kafka.producer().properties(&props)?.build().await?;
-```
-
 `Kafka` holds every connection setting — bootstrap servers, client id, TLS and
 SASL, transport, proxy, metadata — and one connection pool. Every client is
 built from it and shares the pool: `kafka.producer()`, `kafka.consumer(group)`,
@@ -342,7 +331,7 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 63 implemented · 6 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 65 implemented · 4 partial (KIP-368, KIP-794, KIP-800, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -355,10 +344,8 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
-- **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
-- **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
@@ -384,7 +371,7 @@ Broker examples use `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`).
 | [`admin`](examples/admin.rs) | describe the cluster; create, describe and delete a topic | `cargo run --example admin` |
 | [`metrics`](examples/metrics.rs) | read `Metrics` fields and print Prometheus text | `cargo run --example metrics` |
 | [`tracing`](examples/tracing.rs) | print the clients' spans with `tracing-subscriber` | `cargo run --example tracing` |
-| [`authentication`](examples/authentication.rs) | TLS and SASL from `KAFKA_*` variables or a `client.properties` file | `cargo run --example authentication` |
+| [`authentication`](examples/authentication.rs) | TLS and SASL from environment variables (`AuthConfig::from_env`) | `cargo run --example authentication` |
 | [`recovery`](examples/recovery.rs) | retry a decode, skip malformed input, reconcile a timeout and abort a transaction | `cargo run --example recovery --features test-broker` |
 | [`fake_broker`](examples/fake_broker.rs) | test your own code against `FakeBroker` under injected faults | `cargo run --example fake_broker --features test-broker` |
 | [`oauth_oidc`](examples/oauth_oidc.rs) | the OIDC token provider with a client secret or an assertion file | `cargo run --example oauth_oidc --features oauth-oidc` |

@@ -486,9 +486,9 @@ api_versions! {
         "v3 client software, v4 SupportedFeatures fix, v5 cluster and node validation (KIP-1242)",
         { "Start at v5. Fall back only on UNSUPPORTED_VERSION." };
 
-    "CreateTopics" [19] => CREATE_TOPICS_MIN = 2 ..= CREATE_TOPICS_MAX = 7,
-        "v5 flexible, v7 topic_id in response (KIP-464, KIP-525)",
-        { "Kafka 4.0 removed v0–v1." };
+    "CreateTopics" [19] => CREATE_TOPICS_MIN = 5 ..= CREATE_TOPICS_MAX = 7,
+        "v5 flexible with counts and configs in the response (KIP-525), v7 topic_id (KIP-516)",
+        { "Every supported broker serves v7; v2–v4 drop the KIP-525 fields." };
 
     "DeleteTopics" [20] => DELETE_TOPICS_MIN = 1 ..= DELETE_TOPICS_MAX = 6,
         "v4 flexible, v5 error_message, v6 topic-ID-based deletion",
@@ -672,6 +672,14 @@ api_versions! {
 
     "ShareAcknowledge" [79] => SHARE_ACKNOWLEDGE_MIN = 1 ..= SHARE_ACKNOWLEDGE_MAX = 2,
         "v1 KIP-932, v2 KIP-1222";
+
+    "AddRaftVoter" [80] => ADD_RAFT_VOTER_MIN = 0 ..= ADD_RAFT_VOTER_MAX = 1,
+        "v0 KIP-853, v1 AckWhenCommitted (always true)",
+        { "Destructive: sent only on an explicit call and never re-sent after a lost reply." };
+
+    "RemoveRaftVoter" [81] => REMOVE_RAFT_VOTER_MIN = 0 ..= REMOVE_RAFT_VOTER_MAX = 0,
+        "v0 KIP-853",
+        { "Destructive: sent only on an explicit call and never re-sent after a lost reply." };
 
     // KIP-1071, describe half only. `StreamsGroupHeartbeat` (key 88) is a
     // Streams-*runtime* API whose request carries the application topology; a

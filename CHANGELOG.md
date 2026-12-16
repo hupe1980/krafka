@@ -31,6 +31,11 @@ not a complete record.
   variables as properties. `KAFKA_SASL_OAUTHBEARER_TOKEN` and
   `KAFKA_SSL_SNI_HOSTNAME` are no longer read.
 
+- `create_topics` returns `Result<CreatedTopic>` per topic, with the topic ID,
+  partition count, replication factor and effective configs (KIP-525).
+  Replace `Ok(())` with `Ok(_)` or read the fields. CreateTopics needs v5,
+  which every supported broker serves.
+
 ### Added
 
 - `sasl.oauthbearer.assertion.file` configures a client assertion, or with
@@ -60,6 +65,10 @@ not a complete record.
   and `AdminClient`. Unknown keys name the closest supported key; no error
   repeats a value.
 
+- Add and remove KRaft controller voters with `AdminClient::add_raft_voter`
+  and `AdminClient::remove_raft_voter` (KIP-853). A change is never re-sent
+  after a lost reply. `QuorumListener::new` builds an endpoint.
+
 ### Fixed
 
 - A failed token or AWS credential refresh no longer fails a connection while
@@ -77,6 +86,9 @@ not a complete record.
   dials to seed names after discovery are no longer rejected by Kafka 4.4
   with `INVALID_REQUEST`. Strategy `None` sends neither.
 - Connections to brokers that left the cluster metadata close once idle.
+
+- `ConfigEntry::is_default` is true for broker defaults on
+  DescribeConfigs v1 and later.
 
 ## [0.35.0] — 2026-12-16
 

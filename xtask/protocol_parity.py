@@ -107,8 +107,6 @@ DELIBERATE_GAPS: dict[str, str] = {
     "AllocateProducerIds": "broker-internal",
     "ControllerRegistration": "controller-internal",
     "AssignReplicasToDirs": "broker-internal",
-    "AddRaftVoter": "KRaft admin; not yet implemented",
-    "RemoveRaftVoter": "KRaft admin; not yet implemented",
     "UpdateRaftVoter": "controller-internal",
     "InitializeShareGroupState": "share-group state persister; broker-internal",
     "ReadShareGroupState": "share-group state persister; broker-internal",

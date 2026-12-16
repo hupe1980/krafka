@@ -23,7 +23,7 @@
 //!     .await?;
 //! for (topic, result) in &results {
 //!     match result {
-//!         Ok(()) => println!("created {topic}"),
+//!         Ok(created) => println!("created {topic}: {:?}", created.topic_id),
 //!         Err(e) => eprintln!("{topic}: {e}"),
 //!     }
 //! }
@@ -161,7 +161,8 @@ pub use configs::{
     IncrementalAlterConfigsOptions, ListConfigResourcesOptions,
 };
 pub use features::{
-    DescribeFeaturesOptions, FeatureMetadata, UnregisterControllerOptions, UpdateFeaturesOptions,
+    AddRaftVoterOptions, DescribeFeaturesOptions, FeatureMetadata, RemoveRaftVoterOptions,
+    UnregisterControllerOptions, UpdateFeaturesOptions,
 };
 pub use group_offsets::{
     AlterConsumerGroupOffsetsOptions, ConsumerGroupLag, ConsumerGroupLagOptions,
@@ -199,8 +200,8 @@ pub use tokens::{
     DescribeDelegationTokenOptions, ExpireDelegationTokenOptions, RenewDelegationTokenOptions,
 };
 pub use topics::{
-    CreatePartitionsOptions, CreateTopicsOptions, DeleteTopicsOptions, DescribeTopicsOptions,
-    ListTopicsOptions, NewTopic, PartitionDescription, TopicDescription,
+    CreatePartitionsOptions, CreateTopicsOptions, CreatedTopic, DeleteTopicsOptions,
+    DescribeTopicsOptions, ListTopicsOptions, NewTopic, PartitionDescription, TopicDescription,
 };
 pub use transactions::{
     AbortTransactionOptions, DescribeMetadataQuorumOptions, DescribeProducersOptions,

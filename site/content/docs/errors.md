@@ -345,7 +345,7 @@ async fn ensure_topic_exists(
         .await?;
     for (name, result) in results {
         match result {
-            Ok(()) => println!("Created topic: {name}"),
+            Ok(_) => println!("Created topic: {name}"),
             Err(KrafkaError::Broker { code: ErrorCode::TopicAlreadyExists, .. }) => {
                 println!("Topic {name} already exists");
             }

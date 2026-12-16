@@ -948,6 +948,10 @@ pub struct ClusterState {
     /// name. Written by `UpdateFeatures`, so a test can assert what the
     /// controller actually applied — or, under `validate_only`, did not.
     pub finalized_features: HashMap<String, i16>,
+    /// KRaft voters (KIP-853), replica ID → directory ID. Written by
+    /// `AddRaftVoter` and `RemoveRaftVoter`, so a test can assert what the
+    /// controller applied even when the reply was lost.
+    pub raft_voters: std::collections::BTreeMap<i32, [u8; 16]>,
     /// Epoch of [`Self::finalized_features`], advanced on every change.
     pub finalized_features_epoch: i64,
     /// Advertised `ApiVersions` ranges that override the built-in table.
@@ -1068,6 +1072,7 @@ impl ClusterState {
             share_groups: HashMap::new(),
             streams_groups: HashMap::new(),
             finalized_features: HashMap::new(),
+            raft_voters: std::collections::BTreeMap::new(),
             finalized_features_epoch: 0,
             api_version_overrides: HashMap::new(),
             emulated: None,

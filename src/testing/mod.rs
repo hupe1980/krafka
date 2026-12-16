@@ -1348,6 +1348,18 @@ impl FakeBroker {
         self.shared.mutate(|state| state.emulated = Some(version));
     }
 
+    /// The KRaft voter set (KIP-853) as `AddRaftVoter` and `RemoveRaftVoter`
+    /// left it: replica ID and directory ID, by replica ID.
+    pub fn raft_voters(&self) -> Vec<(i32, [u8; 16])> {
+        self.shared
+            .cluster
+            .lock()
+            .raft_voters
+            .iter()
+            .map(|(id, dir)| (*id, *dir))
+            .collect()
+    }
+
     /// Act as a cluster with a client-telemetry plugin holding `subscription`
     /// (KIP-714): `GetTelemetrySubscriptions` and `PushTelemetry` are
     /// advertised and answered. `None`, the default, is a cluster without a

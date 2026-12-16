@@ -1,13 +1,12 @@
+#[cfg(test)]
+use bytes::Bytes;
 use bytes::{Buf, BufMut};
 
 use super::{VersionedDecode, VersionedEncode, non_nullable_string};
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::api::ApiKey;
 use crate::protocol::primitives::{Decode, Encode, KafkaString, TaggedFields, TryEncode};
-use crate::protocol::{
-    array_len_i32, check_compact_array_len, check_decode_array_len, decode_capacity,
-    encode_compact_array_len,
-};
+use crate::protocol::{check_compact_array_len, decode_capacity, encode_compact_array_len};
 
 // ============================================================================
 // CreateTopics request/response
@@ -63,37 +62,6 @@ impl CreateTopicsRequest {
         ApiKey::CreateTopics
     }
 
-    /// Encode for version 2–4 (non-flexible).
-    pub fn encode_v2(&self, buf: &mut impl BufMut) -> Result<()> {
-        buf.put_i32(array_len_i32(self.topics.len())?);
-        for topic in &self.topics {
-            KafkaString::new(&topic.name).try_encode(buf)?;
-            topic.num_partitions.encode(buf);
-            topic.replication_factor.encode(buf);
-
-            buf.put_i32(array_len_i32(topic.assignments.len())?);
-            for assignment in &topic.assignments {
-                assignment.partition_index.encode(buf);
-                buf.put_i32(array_len_i32(assignment.broker_ids.len())?);
-                for broker in &assignment.broker_ids {
-                    broker.encode(buf);
-                }
-            }
-
-            buf.put_i32(array_len_i32(topic.configs.len())?);
-            for config in &topic.configs {
-                KafkaString::new(&config.name).try_encode(buf)?;
-                match &config.value {
-                    Some(v) => KafkaString::new(v).try_encode(buf)?,
-                    None => KafkaString::null().try_encode(buf)?,
-                }
-            }
-        }
-        self.timeout_ms.encode(buf);
-        buf.put_u8(if self.validate_only { 1 } else { 0 });
-        Ok(())
-    }
-
     /// Encode for version 5–7 (flexible encoding).
     pub fn encode_v5(&self, buf: &mut impl BufMut) -> Result<()> {
         encode_compact_array_len(self.topics.len(), buf)?;
@@ -130,6 +98,21 @@ impl CreateTopicsRequest {
     }
 }
 
+/// One effective config of a created topic (KIP-525).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatableTopicConfigs {
+    /// Config name.
+    pub name: String,
+    /// Config value; `None` for a sensitive config.
+    pub value: Option<String>,
+    /// Whether the config is read-only.
+    pub read_only: bool,
+    /// Where the value comes from; `-1` when unknown.
+    pub config_source: i8,
+    /// Whether the config is sensitive.
+    pub is_sensitive: bool,
+}
+
 /// Result for a created topic.
 #[derive(Debug, Clone)]
 pub struct CreatableTopicResult {
@@ -139,12 +122,16 @@ pub struct CreatableTopicResult {
     pub topic_id: Option<[u8; 16]>,
     /// Error code.
     pub error_code: ErrorCode,
-    /// Error message (v1+).
+    /// Error message.
     pub error_message: Option<String>,
-    /// Number of partitions (v5+).
+    /// Number of partitions; `-1` when withheld.
     pub num_partitions: i32,
-    /// Replication factor (v5+).
+    /// Replication factor; `-1` when withheld.
     pub replication_factor: i16,
+    /// Effective configs; `None` when withheld.
+    pub configs: Option<Vec<CreatableTopicConfigs>>,
+    /// Why the configs were withheld (tag 0); `None` when they were not.
+    pub topic_config_error_code: ErrorCode,
 }
 
 /// CreateTopics response.
@@ -157,15 +144,6 @@ pub struct CreateTopicsResponse {
 }
 
 impl CreateTopicsResponse {
-    /// Decode from version 2–4 (non-flexible).
-    pub fn decode_v2(buf: &mut impl Buf) -> Result<Self> {
-        let throttle_time_ms = i32::decode(buf)?;
-        Ok(Self {
-            throttle_time_ms,
-            topics: Self::decode_topics_v1(buf)?,
-        })
-    }
-
     /// Decode from version 5–6 (flexible, with num_partitions/replication_factor/configs).
     pub fn decode_v5(buf: &mut impl Buf) -> Result<Self> {
         let throttle_time_ms = i32::decode(buf)?;
@@ -186,29 +164,6 @@ impl CreateTopicsResponse {
             throttle_time_ms,
             topics,
         })
-    }
-
-    /// Shared topics array decoder for v1–v4 (non-flexible, includes error_message).
-    fn decode_topics_v1(buf: &mut impl Buf) -> Result<Vec<CreatableTopicResult>> {
-        let topic_count = check_decode_array_len(i32::decode(buf)?)?;
-        let mut topics = Vec::with_capacity(decode_capacity(topic_count, buf.remaining()));
-
-        for _ in 0..topic_count {
-            let name = non_nullable_string("topic name", KafkaString::decode(buf)?.0)?;
-            let error_code = ErrorCode::from_i16(i16::decode(buf)?);
-            let error_message = KafkaString::decode(buf)?.0;
-
-            topics.push(CreatableTopicResult {
-                name,
-                topic_id: None,
-                error_code,
-                error_message,
-                num_partitions: -1,
-                replication_factor: -1,
-            });
-        }
-
-        Ok(topics)
     }
 
     /// Shared topics array decoder for v5+ (flexible, compact encoding).
@@ -244,21 +199,49 @@ impl CreateTopicsResponse {
             let num_partitions = i32::decode(buf)?;
             let replication_factor = i16::decode(buf)?;
 
-            // v5+ configs (nullable compact array) — skip for now
-            let configs_raw = crate::util::varint::decode_unsigned_varint(buf)?;
-            if configs_raw > 0 {
-                let configs_len = check_compact_array_len(configs_raw)?;
-                for _ in 0..configs_len {
-                    let _name = KafkaString::decode_compact(buf)?; // config name
-                    let _value = KafkaString::decode_compact(buf)?; // config value (nullable)
-                    let _read_only = bool::decode(buf)?; // ReadOnly
-                    let _config_source = i8::decode(buf)?; // ConfigSource
-                    let _is_sensitive = bool::decode(buf)?; // IsSensitive
-                    TaggedFields::decode(buf)?; // per-config tagged fields
+            // Configs: a nullable compact array, null when withheld.
+            let configs = match crate::util::varint::decode_unsigned_varint(buf)? {
+                0 => None,
+                raw => {
+                    let count = check_compact_array_len(raw)?;
+                    let mut configs = Vec::with_capacity(decode_capacity(count, buf.remaining()));
+                    for _ in 0..count {
+                        let name = non_nullable_string(
+                            "config name",
+                            KafkaString::decode_compact(buf)?.0,
+                        )?;
+                        let value = KafkaString::decode_compact(buf)?.0;
+                        let read_only = bool::decode(buf)?;
+                        let config_source = i8::decode(buf)?;
+                        let is_sensitive = bool::decode(buf)?;
+                        TaggedFields::decode(buf)?;
+                        configs.push(CreatableTopicConfigs {
+                            name,
+                            value,
+                            read_only,
+                            config_source,
+                            is_sensitive,
+                        });
+                    }
+                    Some(configs)
                 }
-            }
+            };
 
-            TaggedFields::decode(buf)?; // per-topic tagged fields (TopicConfigErrorCode as tag 0)
+            let tagged = TaggedFields::decode(buf)?;
+            let topic_config_error_code = match tagged.0.iter().find(|f| f.tag == 0) {
+                Some(field) => {
+                    let mut data = &field.data[..];
+                    let code = i16::decode(&mut data)?;
+                    if data.has_remaining() {
+                        return Err(KrafkaError::protocol_kind(
+                            ProtocolErrorKind::InvalidLength,
+                            "CreateTopics TopicConfigErrorCode (tag 0) is longer than an INT16",
+                        ));
+                    }
+                    ErrorCode::from_i16(code)
+                }
+                None => ErrorCode::None,
+            };
 
             topics.push(CreatableTopicResult {
                 name,
@@ -267,6 +250,8 @@ impl CreateTopicsResponse {
                 error_message,
                 num_partitions,
                 replication_factor,
+                configs,
+                topic_config_error_code,
             });
         }
 
@@ -277,7 +262,6 @@ impl CreateTopicsResponse {
 impl VersionedEncode for CreateTopicsRequest {
     fn encode_versioned(&self, version: i16, buf: &mut impl BufMut) -> Result<()> {
         match version {
-            2..=4 => self.encode_v2(buf)?,
             5..=7 => self.encode_v5(buf)?,
             _ => return unsupported_encode!("CreateTopicsRequest", version),
         }
@@ -288,7 +272,6 @@ impl VersionedEncode for CreateTopicsRequest {
 impl VersionedDecode for CreateTopicsResponse {
     fn decode_versioned(version: i16, buf: &mut impl Buf) -> Result<Self> {
         match version {
-            2..=4 => Self::decode_v2(buf),
             5 | 6 => Self::decode_v5(buf),
             7 => Self::decode_v7(buf),
             _ => unsupported_decode!("CreateTopicsResponse", version),
@@ -304,11 +287,11 @@ mod tests {
     use bytes::BytesMut;
     use rstest::rstest;
 
-    // ── Epic 12: Topic Management flexible versions ──────────────────
+    /// name, value, read-only, source, sensitive.
+    type WireConfig<'a> = (&'a str, Option<&'a str>, bool, i8, bool);
 
-    #[test]
-    fn test_create_topics_v3_v4_same_wire_as_v2() {
-        let request = CreateTopicsRequest {
+    fn request() -> CreateTopicsRequest {
+        CreateTopicsRequest {
             topics: vec![CreatableTopic {
                 name: "test".to_string(),
                 num_partitions: 3,
@@ -318,99 +301,174 @@ mod tests {
             }],
             timeout_ms: 30_000,
             validate_only: false,
-        };
-        let mut v2 = BytesMut::new();
-        request.encode_versioned(2, &mut v2).unwrap();
-        let mut v3 = BytesMut::new();
-        request.encode_versioned(3, &mut v3).unwrap();
-        let mut v4 = BytesMut::new();
-        request.encode_versioned(4, &mut v4).unwrap();
-        assert_eq!(v2, v3);
-        assert_eq!(v2, v4);
+        }
     }
 
     #[test]
-    fn test_create_topics_v5_flexible() {
-        let request = CreateTopicsRequest {
-            topics: vec![CreatableTopic {
-                name: "test".to_string(),
-                num_partitions: 3,
-                replication_factor: 1,
-                assignments: vec![],
-                configs: vec![],
-            }],
-            timeout_ms: 30_000,
-            validate_only: false,
-        };
-        let mut v2 = BytesMut::new();
-        request.encode_v2(&mut v2).unwrap();
+    fn v5_to_v7_requests_share_one_wire_format() {
         let mut v5 = BytesMut::new();
-        request.encode_v5(&mut v5).unwrap();
-        assert_ne!(v2.len(), v5.len());
-        // v5, v6, v7 use same request wire
+        request().encode_versioned(5, &mut v5).unwrap();
         let mut v7 = BytesMut::new();
-        request.encode_versioned(7, &mut v7).unwrap();
+        request().encode_versioned(7, &mut v7).unwrap();
         assert_eq!(v5, v7);
     }
 
-    #[test]
-    fn test_create_topics_response_v5_roundtrip() {
-        let mut buf = BytesMut::new();
-        buf.put_i32(0); // throttle_time_ms
-        buf.put_u8(2); // topics: compact array count=1+1=2
+    /// One v5+ topic entry with `configs` and an optional tag 0 code.
+    fn topic_entry(
+        buf: &mut BytesMut,
+        topic_id: Option<[u8; 16]>,
+        configs: Option<&[WireConfig<'_>]>,
+        config_error: Option<i16>,
+    ) {
         buf.put_u8(5); // name: compact string "test"
         buf.put_slice(b"test");
+        if let Some(id) = topic_id {
+            buf.put_slice(&id);
+        }
         buf.put_i16(0); // error_code
-        buf.put_u8(0); // error_message: compact null
+        buf.put_u8(0); // error_message: null
         buf.put_i32(3); // num_partitions
-        buf.put_i16(1); // replication_factor
-        buf.put_u8(1); // configs: compact nullable array count=0+1=1 (empty)
-        buf.put_u8(0); // per-topic tagged fields
-        buf.put_u8(0); // top-level tagged fields
+        buf.put_i16(2); // replication_factor
+        match configs {
+            None => buf.put_u8(0),
+            Some(configs) => {
+                buf.put_u8(u8::try_from(configs.len() + 1).unwrap());
+                for &(name, value, read_only, source, sensitive) in configs {
+                    buf.put_u8(u8::try_from(name.len() + 1).unwrap());
+                    buf.put_slice(name.as_bytes());
+                    match value {
+                        Some(v) => {
+                            buf.put_u8(u8::try_from(v.len() + 1).unwrap());
+                            buf.put_slice(v.as_bytes());
+                        }
+                        None => buf.put_u8(0),
+                    }
+                    buf.put_u8(u8::from(read_only));
+                    buf.put_i8(source);
+                    buf.put_u8(u8::from(sensitive));
+                    buf.put_u8(0); // per-config tagged fields
+                }
+            }
+        }
+        match config_error {
+            None => buf.put_u8(0),
+            Some(code) => {
+                buf.put_u8(1); // one tagged field
+                buf.put_u8(0); // tag 0
+                buf.put_u8(2); // two bytes
+                buf.put_i16(code);
+            }
+        }
+    }
 
-        let mut frozen = buf.freeze();
-        let resp = CreateTopicsResponse::decode_v5(&mut frozen).unwrap();
-        assert_eq!(resp.topics.len(), 1);
-        assert_eq!(resp.topics[0].name, "test");
-        assert_eq!(resp.topics[0].num_partitions, 3);
-        assert_eq!(resp.topics[0].replication_factor, 1);
-        assert!(resp.topics[0].topic_id.is_none());
+    fn response(
+        topic_id: Option<[u8; 16]>,
+        configs: Option<&[WireConfig<'_>]>,
+        config_error: Option<i16>,
+    ) -> Bytes {
+        let mut buf = BytesMut::new();
+        buf.put_i32(0); // throttle_time_ms
+        buf.put_u8(2); // one topic
+        topic_entry(&mut buf, topic_id, configs, config_error);
+        buf.put_u8(0); // top-level tagged fields
+        buf.freeze()
     }
 
     #[test]
-    fn test_create_topics_response_v7_with_topic_id() {
-        let topic_uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mut buf = BytesMut::new();
-        buf.put_i32(0); // throttle_time_ms
-        buf.put_u8(2); // topics: compact array count=1+1=2
-        buf.put_u8(5); // name: compact string "test"
-        buf.put_slice(b"test");
-        buf.put_slice(&topic_uuid); // topic_id (16 bytes UUID)
-        buf.put_i16(0); // error_code
-        buf.put_u8(0); // error_message: compact null
-        buf.put_i32(3); // num_partitions
-        buf.put_i16(1); // replication_factor
-        buf.put_u8(1); // configs: compact nullable array empty
-        buf.put_u8(0); // per-topic tagged fields
-        buf.put_u8(0); // top-level tagged fields
+    fn v5_response_carries_counts_and_configs() {
+        let configs = [
+            ("cleanup.policy", Some("compact"), false, 1, false),
+            ("sasl.jaas.config", None, false, 5, true),
+        ];
+        let resp =
+            CreateTopicsResponse::decode_versioned(5, &mut response(None, Some(&configs), None))
+                .unwrap();
+        let topic = &resp.topics[0];
+        assert_eq!(topic.name, "test");
+        assert_eq!(topic.num_partitions, 3);
+        assert_eq!(topic.replication_factor, 2);
+        assert!(topic.topic_id.is_none());
+        assert_eq!(topic.topic_config_error_code, ErrorCode::None);
+        let configs = topic.configs.as_ref().unwrap();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].name, "cleanup.policy");
+        assert_eq!(configs[0].value.as_deref(), Some("compact"));
+        assert_eq!(configs[0].config_source, 1);
+        assert!(configs[1].is_sensitive);
+        assert!(configs[1].value.is_none());
+    }
 
-        let mut frozen = buf.freeze();
-        let resp = CreateTopicsResponse::decode_v7(&mut frozen).unwrap();
-        assert_eq!(resp.topics[0].topic_id, Some(topic_uuid));
-        assert_eq!(resp.topics[0].num_partitions, 3);
+    #[test]
+    fn v7_response_carries_the_topic_id() {
+        let id = [7u8; 16];
+        let resp =
+            CreateTopicsResponse::decode_versioned(7, &mut response(Some(id), Some(&[]), None))
+                .unwrap();
+        assert_eq!(resp.topics[0].topic_id, Some(id));
+        assert_eq!(resp.topics[0].configs.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn withheld_configs_are_null_with_the_tag_0_code() {
+        let resp =
+            CreateTopicsResponse::decode_versioned(7, &mut response(Some([7; 16]), None, Some(29)))
+                .unwrap();
+        let topic = &resp.topics[0];
+        assert!(topic.configs.is_none());
+        assert_eq!(
+            topic.topic_config_error_code,
+            ErrorCode::TopicAuthorizationFailed
+        );
+    }
+
+    #[test]
+    fn a_configs_count_past_the_remaining_bytes_fails() {
+        let mut buf = BytesMut::new();
+        buf.put_i32(0);
+        buf.put_u8(2);
+        buf.put_u8(5);
+        buf.put_slice(b"test");
+        buf.put_i16(0);
+        buf.put_u8(0);
+        buf.put_i32(3);
+        buf.put_i16(2);
+        // 0x7fff_fffe entries announced, none present.
+        crate::util::varint::encode_unsigned_varint(0x7fff_ffff, &mut buf);
+        assert!(CreateTopicsResponse::decode_versioned(5, &mut buf.freeze()).is_err());
+    }
+
+    #[test]
+    fn an_overlong_tag_0_fails() {
+        let mut buf = BytesMut::new();
+        buf.put_i32(0);
+        buf.put_u8(2);
+        buf.put_u8(5);
+        buf.put_slice(b"test");
+        buf.put_i16(0);
+        buf.put_u8(0);
+        buf.put_i32(3);
+        buf.put_i16(2);
+        buf.put_u8(0); // null configs
+        buf.put_u8(1);
+        buf.put_u8(0);
+        buf.put_u8(4);
+        buf.put_i32(29);
+        buf.put_u8(0);
+        assert!(CreateTopicsResponse::decode_versioned(5, &mut buf.freeze()).is_err());
     }
 
     #[rstest]
-    // CreateTopics MIN=2
-    #[case::ct_v0(0)]
-    #[case::ct_v1(1)]
-    fn test_create_topics_encode_below_min(#[case] version: i16) {
-        let request = CreateTopicsRequest {
-            topics: vec![],
-            timeout_ms: 30_000,
-            validate_only: false,
-        };
+    #[case::v0(0)]
+    #[case::v1(1)]
+    #[case::v2(2)]
+    #[case::v4(4)]
+    #[case::v8(8)]
+    fn versions_outside_v5_to_v7_are_refused(#[case] version: i16) {
         let mut buf = BytesMut::new();
-        assert!(request.encode_versioned(version, &mut buf).is_err());
+        assert!(request().encode_versioned(version, &mut buf).is_err());
+        assert!(
+            CreateTopicsResponse::decode_versioned(version, &mut response(None, None, None))
+                .is_err()
+        );
     }
 }

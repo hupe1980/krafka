@@ -118,7 +118,8 @@ pub struct QuorumNode {
     pub listeners: Vec<QuorumListener>,
 }
 
-/// A listener endpoint of a [`QuorumNode`].
+/// A listener endpoint of a [`QuorumNode`], and of a voter passed to
+/// [`AdminClient::add_raft_voter`](super::AdminClient::add_raft_voter).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuorumListener {
@@ -128,6 +129,17 @@ pub struct QuorumListener {
     pub host: String,
     /// Port.
     pub port: u16,
+}
+
+impl QuorumListener {
+    /// An endpoint named `name` at `host:port`.
+    pub fn new(name: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            name: name.into(),
+            host: host.into(),
+            port,
+        }
+    }
 }
 
 admin_options! {

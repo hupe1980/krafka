@@ -135,7 +135,7 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | Heartbeat | 3 | 4 | v3 group_instance_id (KIP-345), v4 flexible |
 | SyncGroup | 3 | 5 | v3 group_instance_id, v4 flexible, v5 protocol_type/name (KIP-559) |
 | LeaveGroup | 3 | 5 | v3 batch leave (KIP-345), v4 flexible, v5 reason (KIP-800) |
-| CreateTopics | 2 | 7 | v2 topic validation, v5 flexible, v7 topic_id (KIP-464, KIP-525) |
+| CreateTopics | 5 | 7 | v5 partition count, replication factor and configs in the result (KIP-525), v7 topic_id |
 | DeleteTopics | 1 | 6 | v1 baseline, v4 flexible, v6 topic-ID-based deletion |
 | CreatePartitions | 0 | 3 | v0 baseline, v2 flexible, v3 KIP-599 |
 | DescribeConfigs | 1 | 4 | v1 synonyms, v3 config_type + documentation, v4 flexible (Kafka 4.0 removed v0) |
@@ -185,6 +185,8 @@ request all offsets. Admin group-offset calls use name-based versions through v9
 | ShareGroupDescribe | 1 | 1 | KIP-932 share group description |
 | ShareFetch | 1 | 2 | KIP-932 share fetch, v2 acquire mode (KIP-1206) + renew ack (KIP-1222) |
 | ShareAcknowledge | 1 | 2 | KIP-932 share acknowledge, v2 renew ack (KIP-1222) |
+| AddRaftVoter | 0 | 1 | KIP-853 add a controller voter; sent once, never re-sent after a lost reply |
+| RemoveRaftVoter | 0 | 0 | KIP-853 remove a controller voter; sent once, never re-sent after a lost reply |
 | DescribeShareGroupOffsets | 0 | 1 | KIP-932 share-partition start offsets, v1 Lag (KIP-1226) |
 | AlterShareGroupOffsets | 0 | 0 | KIP-932 share-group offset reset (group must be empty) |
 | StreamsGroupDescribe | 0 | 1 | v1 optional graph and assignor, KIP-1071 Streams group describe — topology, members, task assignments and changelog offsets |
@@ -279,7 +281,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-512 | Make record headers available in onAcknowledgement | implemented | `interceptor::ProducerInterceptor` |  |
 | KIP-516 | Topic identifiers | implemented | `Metadata` v10+, `Fetch` v13+, `Produce` v13+, `DeleteTopics` v6+ |  |
 | KIP-518 | Allow listing consumer groups per state | implemented | `ListGroups` v4+, `ListConsumerGroupsOptions::states` |  |
-| KIP-525 | Return topic metadata and configs in CreateTopics response | partial | `CreateTopics` v5+ | CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced. |
+| KIP-525 | Return topic metadata and configs in CreateTopics response | implemented | `CreateTopics` v5+, `admin::CreatedTopic` |  |
 | KIP-554 | Add broker-side SCRAM config API | implemented | `DescribeUserScramCredentials` v0+, `AlterUserScramCredentials` v0+, `admin::ScramCredentialInfo`, `admin::ScramCredentialUpsertion` |  |
 | KIP-559 | Make the Kafka protocol friendlier with L7 proxies | implemented | `JoinGroup` v7+, `SyncGroup` v5+ |  |
 | KIP-584 | Versioning scheme for features | implemented | `ApiVersions` v3+, `UpdateFeatures` v1+, `admin::FeatureMetadata`, `admin::UpdateFeaturesOptions` |  |
@@ -295,7 +297,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-800 | Add reason to JoinGroupRequest and LeaveGroupRequest | partial | `JoinGroup` v8+, `LeaveGroup` v5+ | JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null. |
 | KIP-836 | Expose replication information of the cluster metadata | implemented | `DescribeQuorum` v1+, `admin::QuorumReplica` |  |
 | KIP-848 | The next generation of the consumer rebalance protocol | implemented | `ConsumerGroupHeartbeat` v0+, `ConsumerGroupDescribe` v0+, `OffsetCommit` v9+, `GroupProtocol::Consumer`, `admin::ConsumerGroupDescription` |  |
-| KIP-853 | KRaft controller membership changes | partial | `DescribeQuorum` v2+, `Fetch` v17+, `admin::QuorumNode` | Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented. |
+| KIP-853 | KRaft controller membership changes | implemented | `DescribeQuorum` v2+, `Fetch` v17+, `AddRaftVoter` v1+, `RemoveRaftVoter` v0+, `admin::QuorumNode`, `admin::AddRaftVoterOptions`, `admin::RemoveRaftVoterOptions` |  |
 | KIP-890 | Transactions server-side defense | implemented | `Produce` v12+, `EndTxn` v5+, `InitProducerId` v5+, `AddOffsetsToTxn` v4+, `TxnOffsetCommit` v5+, `producer::TransactionVersion` |  |
 | KIP-899 | Allow producer and consumer clients to rebootstrap | implemented | `krafka::MetadataRecoveryStrategy`, `Kafka::rebootstrap`, `KafkaBuilder::metadata_recovery_strategy` |  |
 | KIP-903 | Replicas with stale broker epoch should not be allowed to join the ISR | implemented | `Fetch` v15+ | Broker-side change; the client only negotiates Fetch v15, which moves ReplicaId into ReplicaState. |
@@ -340,10 +342,8 @@ not resolve, or if this table is edited by hand. Tracked against
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
-- **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
-- **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
