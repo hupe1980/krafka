@@ -13,6 +13,28 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.35.0] — 2026-12-16
+
+### Added
+
+- Share bearer tokens across Kafka and HTTP with `OidcTokenProvider::into_cache`,
+  `OAuthTokenCache::token`, `OAuthBearerToken::expose_token` and
+  `AuthConfig::sasl_oauthbearer_cache`.
+- Discover the MSK signing region with `AuthConfig::aws_msk_iam_auto()`.
+
+### Fixed
+
+- Concurrent broker connections share AWS credential refreshes, reducing
+  repeated STS and metadata requests.
+
+### Breaking
+
+- `ClientCredentials` gains `SecretPost` for form authentication. The OIDC
+  builder rejects reserved fields in `form_parameter`.
+- With `aws-msk`, environment configuration resolves the region on first
+  connection. Credentials without expiry are cached for five minutes.
+- OAuth caches reject malformed and expired provider results before storage.
+
 ## [0.34.1] — 2026-12-15
 
 ### Changed
@@ -1924,7 +1946,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.34.1...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.35.0...HEAD
+[0.35.0]: https://github.com/hupe1980/krafka/compare/v0.34.1...v0.35.0
 [0.34.1]: https://github.com/hupe1980/krafka/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/hupe1980/krafka/compare/v0.33.1...v0.34.0
 [0.33.1]: https://github.com/hupe1980/krafka/compare/v0.33.0...v0.33.1

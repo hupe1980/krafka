@@ -10,11 +10,12 @@
 //! `expires_in` arithmetic, so an application does not write its own OAuth
 //! client.
 //!
-//! # Two ways to authenticate to the token endpoint
+//! # Token endpoint authentication
 //!
 //! | Method | Config | What is sent |
 //! |---|---|---|
 //! | Client secret (KIP-768) | [`ClientCredentials::secret`] | HTTP Basic `client_id:client_secret` |
+//! | Form secret | [`ClientCredentials::secret_post`] | Request body with optional client ID |
 //! | Client assertion (KIP-1258, RFC 7523) | [`ClientCredentials::assertion`] | `client_assertion_type` + a signed JWT |
 //!
 //! With a client assertion the credential on the wire is a short-lived
@@ -54,7 +55,7 @@
 //!     .request_timeout(Duration::from_secs(10))
 //!     .build()?;
 //!
-//! let auth = AuthConfig::sasl_oauthbearer_provider(provider);
+//! let auth = AuthConfig::sasl_oauthbearer_provider(provider).with_tls(krafka::auth::TlsConfig::new());
 //! # let _ = auth;
 //! # Ok(())
 //! # }
@@ -184,7 +185,7 @@ impl AssertionSource {
 
 /// How the client authenticates to the OIDC **token endpoint**.
 ///
-/// This is distinct from how it authenticates to Kafka: the result of either
+/// This is distinct from how it authenticates to Kafka: the result of each
 /// method is an access token, and that token is what SASL/OAUTHBEARER carries.
 ///
 /// `Debug` redacts the secret. `Zeroizing` scrubs memory on drop but its own
@@ -198,6 +199,11 @@ pub enum ClientCredentials {
     Secret {
         /// OAuth client ID.
         client_id: String,
+        /// OAuth client secret.
+        client_secret: Zeroizing<String>,
+    },
+    /// Send the secret in the form body instead of an HTTP Basic header.
+    SecretPost {
         /// OAuth client secret.
         client_secret: Zeroizing<String>,
     },
@@ -217,6 +223,7 @@ impl std::fmt::Debug for ClientCredentials {
                 .field("client_id", client_id)
                 .field("client_secret", &"[REDACTED]")
                 .finish(),
+            Self::SecretPost { .. } => f.write_str("SecretPost([REDACTED])"),
             Self::Assertion { source } => {
                 f.debug_struct("Assertion").field("source", source).finish()
             }
@@ -233,6 +240,16 @@ impl ClientCredentials {
         }
     }
 
+    /// Send a secret in the request body for endpoints that require it.
+    /// Set [`OidcTokenProviderBuilder::client_id`] for `client_secret_post`.
+    /// Omit the ID only for services that explicitly accept a bare secret.
+    /// Prefer [`Self::secret`] when the endpoint supports Basic.
+    pub fn secret_post(client_secret: impl Into<String>) -> Self {
+        Self::SecretPost {
+            client_secret: Zeroizing::new(client_secret.into()),
+        }
+    }
+
     /// Authenticate with a signed client assertion (RFC 7523, KIP-1258).
     pub fn assertion(source: AssertionSource) -> Self {
         Self::Assertion { source }
@@ -242,10 +259,10 @@ impl ClientCredentials {
 /// A [`CredentialProvider`] of OAUTHBEARER tokens, fetched from an OIDC
 /// token endpoint using the `client_credentials` grant.
 ///
-/// Build with [`OidcTokenProvider::builder`]. Caching and proactive refresh are
-/// handled by the layer above — `AuthConfig::sasl_oauthbearer_provider` wraps
-/// this in a store that serves a cached token until it approaches expiry — so
-/// this type performs one HTTP round trip per call and no more.
+/// Each direct [`CredentialProvider::credentials`] call performs one exchange.
+/// Use [`Self::into_cache`] for shared access or
+/// [`AuthConfig::sasl_oauthbearer_provider`](super::AuthConfig::sasl_oauthbearer_provider)
+/// for Kafka alone.
 pub struct OidcTokenProvider {
     token_endpoint: String,
     credentials: ClientCredentials,
@@ -282,6 +299,12 @@ impl OidcTokenProvider {
         }
     }
 
+    /// Share a renewable token with application code and Kafka.
+    /// Calling [`CredentialProvider::credentials`] directly bypasses caching.
+    pub fn into_cache(self) -> super::OAuthTokenCache {
+        super::OAuthTokenCache::new(self)
+    }
+
     /// Build the `application/x-www-form-urlencoded` request body and the
     /// optional `Authorization` header for one token request.
     ///
@@ -313,6 +336,10 @@ impl OidcTokenProvider {
                 header.push_str(&encoded);
                 Some(header)
             }
+            ClientCredentials::SecretPost { client_secret } => {
+                pairs.push(("client_secret", client_secret));
+                None
+            }
             ClientCredentials::Assertion { source } => {
                 jwt = source.resolve().await?;
                 pairs.push(("client_assertion_type", JWT_BEARER_ASSERTION_TYPE));
@@ -340,6 +367,9 @@ impl OidcTokenProvider {
     async fn fetch_token(&self) -> Result<OAuthBearerToken> {
         let (form, auth_header) = self.build_request().await?;
 
+        // Include transport latency in the lease so a slow response cannot
+        // extend the token beyond its advertised lifetime.
+        let requested_at = std::time::SystemTime::now();
         let response = self
             .http
             .post_form(
@@ -381,7 +411,7 @@ impl OidcTokenProvider {
 
         match parsed.expires_in {
             Some(seconds) if seconds > 0 => {
-                let now_ms = std::time::SystemTime::now()
+                let now_ms = requested_at
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|_| KrafkaError::auth("system clock predates Unix epoch"))?
                     .as_millis();
@@ -484,6 +514,7 @@ impl OidcTokenProviderBuilder {
     /// Add an extra form parameter to the token request.
     ///
     /// For provider-specific extensions such as `audience` or `resource`.
+    /// The builder rejects grant, authentication and scope fields here.
     pub fn form_parameter(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.form_parameters.push((key.into(), value.into()));
         self
@@ -578,7 +609,8 @@ impl OidcTokenProviderBuilder {
     /// # Errors
     ///
     /// Returns [`KrafkaError::Config`] if the endpoint is empty, is not an
-    /// absolute `http`/`https` URL, if no credentials were supplied, or if the
+    /// absolute HTTPS URL, if credentials are missing, if a form parameter
+    /// overrides a reserved field, or if the
     /// trust store cannot be loaded (an unreadable [`ca_cert`](Self::ca_cert)
     /// bundle, or no usable native roots).
     ///
@@ -599,10 +631,25 @@ impl OidcTokenProviderBuilder {
                 "OIDC token endpoint is not an absolute https URL",
             ));
         }
+        for (key, _) in &self.form_parameters {
+            if matches!(
+                key.as_str(),
+                "grant_type"
+                    | "client_id"
+                    | "client_secret"
+                    | "client_assertion"
+                    | "client_assertion_type"
+                    | "scope"
+            ) {
+                return Err(KrafkaError::config(format!(
+                    "Reserved OAuth form parameter {key}. Use the dedicated credentials, client_id or scope setting"
+                )));
+            }
+        }
         let credentials = self.credentials.ok_or_else(|| {
             KrafkaError::config(
-                "OIDC token provider needs credentials: ClientCredentials::secret(..) \
-                 for KIP-768, or ClientCredentials::assertion(..) for KIP-1258",
+                "OIDC token provider needs credentials: use ClientCredentials::secret(..), \
+                 ClientCredentials::secret_post(..) or ClientCredentials::assertion(..)",
             )
         })?;
 
@@ -769,6 +816,51 @@ mod tests {
             .credentials(credentials)
             .build()
             .expect("valid provider")
+    }
+
+    #[tokio::test]
+    async fn secret_post_redacts_and_encodes_without_basic() {
+        let credentials = ClientCredentials::secret_post("private&+");
+        assert!(!format!("{credentials:?}").contains("private"));
+        for id in [None, Some("client id")] {
+            let mut builder = OidcTokenProvider::builder("https://idp.example/token")
+                .credentials(credentials.clone());
+            if let Some(id) = id {
+                builder = builder.client_id(id);
+            }
+            let p = builder.build().unwrap();
+            let (body, header) = p.build_request().await.unwrap();
+            assert!(header.is_none());
+            let suffix = if id.is_some() {
+                "&client_id=client+id"
+            } else {
+                ""
+            };
+            assert_eq!(
+                body.as_str(),
+                format!("grant_type=client_credentials&client_secret=private%26%2B{suffix}")
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_form_parameters_are_rejected() {
+        for key in [
+            "grant_type",
+            "client_id",
+            "client_secret",
+            "client_assertion",
+            "client_assertion_type",
+            "scope",
+        ] {
+            let err = OidcTokenProvider::builder("https://idp.example/token")
+                .credentials(ClientCredentials::secret("id", "secret"))
+                .form_parameter(key, "private-value")
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains(key));
+            assert!(!err.to_string().contains("private-value"));
+        }
     }
 
     #[tokio::test]
@@ -1103,14 +1195,17 @@ mod tests {
     async fn an_endpoint_behind_a_private_ca_is_reachable_with_that_ca() {
         let endpoint =
             token_endpoint(ok_response(r#"{"access_token":"tok-1","expires_in":60}"#)).await;
-        let token = OidcTokenProvider::builder(&endpoint)
+        let cache = OidcTokenProvider::builder(&endpoint)
             .credentials(ClientCredentials::secret("id", "secret"))
             .ca_cert(testdata("ca.pem"))
             .build()
             .unwrap()
-            .fetch_token()
-            .await
-            .expect("the pinned CA must verify the endpoint");
+            .into_cache();
+        // This HTTPS fixture serves exactly one exchange.
+        assert_eq!(cache.token().await.unwrap().expose_token(), "tok-1");
+        let auth = crate::auth::AuthConfig::sasl_oauthbearer_cache(cache.clone());
+        let resolved = auth.resolve_provider_to_token().await.unwrap().unwrap();
+        let token = resolved.oauthbearer_token().unwrap();
         let initial = token.to_gs2_initial_response();
         assert!(
             initial.windows(17).any(|w| w == b"auth=Bearer tok-1"),

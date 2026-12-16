@@ -329,7 +329,7 @@ impl MskIamAuthenticator {
 }
 
 /// Format a timestamp for AWS Signature v4.
-fn format_timestamp(time: SystemTime) -> (String, String) {
+pub(crate) fn format_timestamp(time: SystemTime) -> (String, String) {
     let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = duration.as_secs();
 

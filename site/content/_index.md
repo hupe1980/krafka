@@ -1,11 +1,11 @@
 +++
 title = "krafka — Apache Kafka client for Rust and Tokio"
-description = "Use Apache Kafka from Rust with Tokio. Produce records, manage consumer groups and run transactions without librdkafka. Includes an in-process test broker."
+description = "krafka is an async Apache Kafka client for Rust and Tokio. Produce and consume records, run transactions and test without a cluster or librdkafka."
 template = "index.html"
 
 [extra]
-tagline = "Apache Kafka for Rust and Tokio"
-lede = "krafka is an async Rust client for Apache Kafka 3.9+. Produce and consume records, run transactions and test locally without librdkafka."
+tagline = "Apache Kafka client for Rust and Tokio"
+lede = "Use krafka to produce and consume records asynchronously on Kafka 3.9+. Run transactions and test locally without librdkafka."
 
 [[extra.pillars]]
 title = "Build requirements"
@@ -34,6 +34,14 @@ a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share g
 [[extra.faq]]
 q = "Does krafka support exactly-once processing?"
 a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
+
+[[extra.faq]]
+q = "How do I connect to Amazon MSK with IAM from Rust?"
+a = "Enable `aws-msk` and use `AuthConfig::aws_msk_iam_auto()`. The AWS SDK discovers the region and credentials. Connections share credentials and refresh them near expiry."
+
+[[extra.faq]]
+q = "Can Kafka and an HTTP client share an OAuth token?"
+a = "Yes, when the token is valid for both services. Call `OidcTokenProvider::into_cache()`, pass a clone to Kafka and use `cache.token().await?` for HTTP requests."
 
 [[extra.faq]]
 q = "Do I need the zstd feature to read compressed Kafka records?"
@@ -71,7 +79,7 @@ cargo add krafka
 cargo add tokio --features full
 ```
 
-## Produce
+## Produce a Kafka record in Rust
 
 Create the `orders` topic on a local Kafka broker at `localhost:9092` first.
 
@@ -88,7 +96,7 @@ async fn main() -> krafka::Result<()> {
 }
 ```
 
-## Consume
+## Consume records with a Kafka group
 
 ```rust,compile
 use krafka::Kafka;
@@ -115,7 +123,7 @@ async fn main() -> krafka::Result<()> {
 
 - [Broker compatibility](@/docs/protocol.md#tested-broker-operations) lists tested Kafka and Redpanda operations by version and listener.
 - [Test without Kafka](@/docs/testing.md#run-the-round-trip) shows how to verify delivery and committed offsets in process.
-- [Authentication](@/docs/authentication.md) covers TLS, SASL and credential refresh. For managed clusters, see [Cloud platforms](@/docs/cloud.md).
+- [Authentication](@/docs/authentication.md) covers TLS, SASL, [OAuth token sharing](@/docs/authentication.md#sharing-a-bearer-token) and [Amazon MSK IAM](@/docs/authentication.md#aws-msk-iam-authentication).
 - [Metrics](@/docs/metrics.md) covers Prometheus output, tracing spans and broker telemetry.
 - [Compression](@/docs/configuration.md#compression-values) explains which codecs need a Cargo feature.
 - [Migrating from rdkafka](@/docs/migrating-from-rdkafka.md) maps configuration and client calls.

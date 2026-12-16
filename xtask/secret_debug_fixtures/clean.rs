@@ -5,6 +5,7 @@ pub struct Config {
     pub access_key_id: String,
     pub key: Vec<u8>,
     pub credentials: ClientCredentials,
+    pub token: OAuthTokenCache,
 }
 
 #[derive(Debug)]

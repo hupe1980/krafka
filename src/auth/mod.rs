@@ -13,6 +13,10 @@
 //! All credential types in this module use memory zeroization on drop to prevent
 //! sensitive data from remaining in memory after use.
 
+#[cfg(feature = "aws-msk")]
+mod default_msk;
+#[cfg(feature = "aws-msk")]
+use default_msk::DefaultMskProvider;
 pub(crate) mod msk_iam;
 pub mod oauthbearer;
 /// Built-in OIDC token provider for SASL/OAUTHBEARER: the OAuth 2.0
@@ -27,8 +31,7 @@ mod provider;
 pub(crate) mod scram;
 pub(crate) mod tls;
 
-pub use oauthbearer::OAuthBearerToken;
-pub(crate) use oauthbearer::OAuthBearerTokenProviderHandle;
+pub use oauthbearer::{OAuthBearerToken, OAuthTokenCache};
 #[cfg(feature = "oauth-oidc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "oauth-oidc")))]
 pub use oidc::{AssertionSource, ClientCredentials, OidcTokenProvider, OidcTokenProviderBuilder};
@@ -350,9 +353,7 @@ impl AwsMskIamCredentials {
     ///
     /// # No feature flag required
     ///
-    /// This method works **without** the `aws-msk` feature. The `aws-msk`
-    /// feature is only needed for `AwsMskIamCredentials::from_default_chain`,
-    /// which pulls in the full AWS SDK credential provider chain (~100 crates).
+    /// This method works **without** the `aws-msk` feature and its SDK dependencies.
     /// Use this method when you have static credentials available in the
     /// environment to keep your dependency footprint small.
     ///
@@ -435,56 +436,9 @@ impl AwsMskIamCredentials {
     /// Returns error if credentials cannot be loaded from any source.
     #[cfg(feature = "aws-msk")]
     pub async fn from_default_chain(region: impl Into<String>) -> crate::error::Result<Self> {
-        DefaultMskProvider::new(region.into()).credentials().await
-    }
-}
-
-// Build the SDK chain once across concurrent dials. Only the provider is
-// shared. The container provider reads the projected token on each request.
-#[cfg(feature = "aws-msk")]
-struct DefaultMskProvider {
-    region: String,
-    chain:
-        tokio::sync::OnceCell<aws_config::default_provider::credentials::DefaultCredentialsChain>,
-}
-
-#[cfg(feature = "aws-msk")]
-impl DefaultMskProvider {
-    fn new(region: String) -> Self {
-        Self {
-            region,
-            chain: tokio::sync::OnceCell::new(),
-        }
-    }
-}
-
-#[cfg(feature = "aws-msk")]
-impl CredentialProvider<AwsMskIamCredentials> for DefaultMskProvider {
-    async fn credentials(&self) -> crate::Result<AwsMskIamCredentials> {
-        use aws_config::default_provider::credentials::DefaultCredentialsChain;
-        use aws_credential_types::provider::ProvideCredentials;
-        let credentials_provider = self
-            .chain
-            .get_or_init(|| async {
-                DefaultCredentialsChain::builder()
-                    .region(aws_config::Region::new(self.region.clone()))
-                    .build()
-                    .await
-            })
-            .await;
-        let credentials = credentials_provider
-            .provide_credentials()
+        DefaultMskProvider::new(Some(region.into()))
+            .credentials()
             .await
-            .map_err(|e| {
-                crate::error::KrafkaError::config(format!("Failed to load AWS credentials: {e}"))
-            })?;
-
-        Ok(AwsMskIamCredentials {
-            access_key_id: credentials.access_key_id().to_string(),
-            secret_access_key: credentials.secret_access_key().to_string(),
-            session_token: credentials.session_token().map(|s| s.to_string()),
-            region: self.region.clone(),
-        })
     }
 }
 
@@ -996,7 +950,7 @@ pub struct AuthConfig {
     /// OAUTHBEARER token.
     pub(crate) oauthbearer_token: Option<OAuthBearerToken>,
     /// OAUTHBEARER token provider for automatic token refresh.
-    pub(crate) oauthbearer_provider: Option<OAuthBearerTokenProviderHandle>,
+    pub(crate) oauthbearer_provider: Option<OAuthTokenCache>,
     /// TLS configuration.
     pub(crate) tls_config: Option<TlsConfig>,
 }
@@ -1119,25 +1073,34 @@ impl AuthConfig {
         }
     }
 
-    /// Sign each new TLS connection with the AWS SDK default credential chain.
+    /// Use the AWS SDK default region and credential chains with TLS.
+    ///
+    /// The first dial resolves the region from the environment, profile or
+    /// instance metadata. For a cluster in a different region use
+    /// [`Self::aws_msk_iam_default_chain`]. Both constructors share credentials
+    /// across clones, refreshing on demand within one minute of expiry or
+    /// after five minutes when no expiry is available.
+    #[cfg(feature = "aws-msk")]
+    pub fn aws_msk_iam_auto() -> Self {
+        Self::aws_msk_iam_provider(DefaultMskProvider::new(None))
+    }
+
+    /// Sign each new TLS connection with the cached AWS SDK default credential chain.
+    /// See [`Self::aws_msk_iam_auto`] for renewal and region discovery.
     /// On EKS this includes Pod Identity when no earlier provider supplies credentials.
     /// Pass the MSK cluster region.
     #[cfg(feature = "aws-msk")]
     pub fn aws_msk_iam_default_chain(region: impl Into<String>) -> Self {
-        Self::aws_msk_iam_provider(DefaultMskProvider::new(region.into()))
+        Self::aws_msk_iam_provider(DefaultMskProvider::new(Some(region.into())))
     }
 
     /// Create an AWS MSK IAM configuration with a credential provider.
     ///
-    /// The provider is called on every new broker connection (including
-    /// reconnections), ensuring credentials are always fresh. This is the
-    /// recommended approach for temporary credentials (STS, IRSA, ECS task
-    /// role, EC2 instance profile).
+    /// Each connection calls this provider, including reconnects. Cache
+    /// expensive lookups in the provider. For the cached SDK chain, enable
+    /// `aws-msk` and use `AuthConfig::aws_msk_iam_auto()`.
     ///
     /// # Example
-    ///
-    /// With the `aws-msk` feature, `AwsMskIamCredentials::from_default_chain`
-    /// resolves credentials through the AWS SDK default chain.
     ///
     /// ```rust,no_run
     /// use krafka::auth::{AuthConfig, AwsMskIamCredentials};
@@ -1218,10 +1181,16 @@ impl AuthConfig {
     pub fn sasl_oauthbearer_provider(
         provider: impl CredentialProvider<OAuthBearerToken> + 'static,
     ) -> Self {
+        Self::sasl_oauthbearer_cache(OAuthTokenCache::new(provider))
+    }
+
+    /// Use the same token store as another caller. Clone the cache to retain
+    /// access to [`OAuthTokenCache::token`]. Use [`Self::with_tls`] for SASL_SSL.
+    pub fn sasl_oauthbearer_cache(cache: OAuthTokenCache) -> Self {
         Self {
             security_protocol: SecurityProtocol::SaslPlaintext,
             sasl_mechanism: Some(SaslMechanism::OAuthBearer),
-            oauthbearer_provider: Some(OAuthBearerTokenProviderHandle::new(provider)),
+            oauthbearer_provider: Some(cache),
             ..Default::default()
         }
     }
@@ -1244,7 +1213,7 @@ impl AuthConfig {
         if self.sasl_mechanism == Some(SaslMechanism::OAuthBearer)
             && let Some(ref provider) = self.oauthbearer_provider
         {
-            let token = provider.provide_token().await?;
+            let token = provider.token().await?;
             Ok(Some(AuthConfig {
                 oauthbearer_token: Some(token),
                 oauthbearer_provider: None,
@@ -1367,7 +1336,7 @@ impl AuthConfig {
     }
 
     /// Returns the OAUTHBEARER token provider handle, if set.
-    pub(crate) fn oauthbearer_provider(&self) -> Option<&OAuthBearerTokenProviderHandle> {
+    pub(crate) fn oauthbearer_provider(&self) -> Option<&OAuthTokenCache> {
         self.oauthbearer_provider.as_ref()
     }
 
@@ -1386,9 +1355,9 @@ impl AuthConfig {
     /// | `KAFKA_SASL_PASSWORD` | any string — required for `PLAIN` and both SCRAM mechanisms |
     /// | `KAFKA_SASL_OAUTHBEARER_TOKEN` | a JWT — required for `OAUTHBEARER` |
     ///
-    /// `AWS_MSK_IAM` uses `AWS_REGION` or `AWS_DEFAULT_REGION`. With
-    /// `aws-msk` it resolves the SDK chain on each dial, including EKS Pod
-    /// Identity. Otherwise it reads keys via [`AwsMskIamCredentials::from_env`].
+    /// With `aws-msk`, `AWS_MSK_IAM` resolves the SDK region and credential
+    /// chains on first use, including EKS Pod Identity. Otherwise it reads
+    /// keys and region via [`AwsMskIamCredentials::from_env`].
     ///
     /// TLS material is read for every protocol that encrypts (`SSL`,
     /// `SASL_SSL`, and `AWS_MSK_IAM`, which is always TLS):
@@ -1491,9 +1460,7 @@ impl AuthConfig {
                 Ok(Self::sasl_oauthbearer(token))
             }
             #[cfg(feature = "aws-msk")]
-            "AWS_MSK_IAM" => Ok(Self::aws_msk_iam_default_chain(
-                AwsMskIamCredentials::region_from_env()?,
-            )),
+            "AWS_MSK_IAM" => Ok(Self::aws_msk_iam_auto()),
             #[cfg(not(feature = "aws-msk"))]
             "AWS_MSK_IAM" => Ok(Self::aws_msk_iam_with_credentials(
                 AwsMskIamCredentials::from_env()?,

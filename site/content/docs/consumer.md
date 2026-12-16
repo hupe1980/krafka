@@ -184,7 +184,7 @@ let consumer = krafka::Kafka::builder("localhost:9092")
 **The default is `Classic`**, because KIP-848 needs Kafka 4.0 (or 3.7–3.9
 with `group.coordinator.new.enable=true`) and krafka supports 3.9 brokers.
 Prefer `Consumer` where the brokers support it.
-[KIP-1274](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1274%3A+Deprecate+and+remove+support+for+the+classic+rebalance+protocol+in+KafkaConsumer)
+[KIP-1274](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/406619710/KIP-1274%2BDeprecate%2Band%2Bremove%2Bsupport%2Bfor%2BClassic%2Brebalance%2Bprotocol%2Bin%2BKafkaConsumer)
 deprecates the classic protocol in the Java consumer. krafka logs a
 deprecation warning once per process when a group starts on `Classic`.
 See [KIP-848 Consumer Group Protocol](#kip-848-consumer-group-protocol).

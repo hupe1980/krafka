@@ -77,7 +77,7 @@ SELF_REDACTING_TYPES = (
     "ClientCredentials",
     "DelegationToken",
     "OAuthBearerToken",
-    "OAuthBearerTokenProviderHandle",
+    "OAuthTokenCache",
     "PlainCredentials",
     "ScramCredentialInfo",
     "ScramCredentials",

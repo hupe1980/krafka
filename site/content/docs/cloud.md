@@ -1,6 +1,6 @@
 +++
 title = "Cloud Platforms"
-description = "Connection recipes for Azure Event Hubs, Google Managed Kafka, Amazon MSK and Confluent Cloud, compiled against the current API."
+description = "Connect a Rust Kafka client to Amazon MSK, Azure Event Hubs, Google Managed Kafka or Confluent Cloud with TLS, IAM, OAuth or SCRAM."
 weight = 75
 
 [extra]
@@ -9,7 +9,7 @@ slug_id = "cloud"
 
 Use the bootstrap address and credentials from your service console.
 All recipes use TLS. Check the linked provider limits for your tier before
-deploying. The examples are compile-tested locally. For credential refresh
+deploying. For credential refresh
 and certificate settings, see [Authentication](@/docs/authentication.md).
 
 | Service | Mechanism | Port | krafka feature |
@@ -122,8 +122,8 @@ Google's Java handler does not send the raw access token. It sends three
 base64url (unpadded) segments joined by `.`: the header
 `{"typ":"JWT","alg":"GOOG_OAUTH2_TOKEN"}`, the claims `exp`, `iat`,
 `scope: "kafka"` and `sub` (the principal's email), and the access token
-itself. The provider below builds the same string, so it is called again for
-every new connection. The input must still be valid.
+itself. The provider below builds the same string. Connections reuse it
+until the refresh window. Supply a fresh access token at renewal.
 
 ```rust,compile
 use base64::Engine as _;
@@ -196,7 +196,7 @@ The username is the principal's email and the password is the access token.
 Google notes that access tokens are short-lived and each new connection must
 present a valid one. krafka's PLAIN credentials are fixed when the
 `AuthConfig` is built, so a long-running process should prefer OAUTHBEARER,
-whose provider is called per connection.
+which can fetch a fresh token before expiry.
 
 ```rust,compile
 use krafka::Kafka;
@@ -227,14 +227,11 @@ Inside AWS, use port 9098 for IAM or 9096 for SCRAM. For public access or IPv6, 
 
 ### Provisioned, IAM
 
-Enable `aws-msk` to use the SDK default chain with TLS. Krafka resolves
-temporary credentials on each new connection. On EKS, follow the
+Enable `aws-msk` to use the SDK default chain with TLS. Krafka shares
+temporary credentials across connections and renews them near expiry.
+Use `AuthConfig::aws_msk_iam_auto()` for SDK region discovery or specify
+the cluster region as shown below. On EKS, follow the
 [Pod Identity setup and session rotation guide](@/docs/authentication.md#eks-pod-identity).
-The SDK and signing checks use a local agent and TLS broker fixture. No live
-EKS or MSK deployment is required to run them. Run
-`cargo test --all-features --lib eks_pod_identity_rotates_msk_session_credentials`.
-Cloud networking, role associations and MSK authorization remain unverified
-by this test.
 
 ```rust,compile
 use krafka::Kafka;

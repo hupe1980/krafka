@@ -78,13 +78,13 @@ fn current_epoch_ms() -> Result<i64> {
     i64::try_from(d.as_millis()).map_err(|_| KrafkaError::auth("current epoch_ms overflows i64"))
 }
 
-/// Internal state shared across all clones of [`OAuthBearerTokenProviderHandle`].
+/// Internal state shared across all clones of [`OAuthTokenCache`].
 ///
 /// Wrapped in `Arc` so cloning the handle shares the cache and the coalescing
 /// mutex rather than creating independent instances.
 struct OAuthTokenStoreInner {
     provider: Arc<dyn ErasedCredentialProvider<OAuthBearerToken>>,
-    /// Most recently fetched token. `None` until the first call to `provide_token`.
+    /// Most recently fetched token. `None` until the first call to `token`.
     cached: RwLock<Option<CachedToken>>,
     /// At most one refresh in flight at a time. Concurrent callers that find
     /// the cached token stale queue behind this lock; the first winner fetches
@@ -92,7 +92,7 @@ struct OAuthTokenStoreInner {
     refreshing: Mutex<()>,
     changed: Notify,
     /// Connection metrics to report token fetches into, once a pool has bound
-    /// itself. See [`OAuthBearerTokenProviderHandle::bind_metrics`].
+    /// itself. See [`OAuthTokenCache::bind_metrics`].
     metrics: OnceLock<Arc<ConnectionRecorder>>,
 }
 
@@ -107,7 +107,16 @@ impl OAuthTokenStoreInner {
     /// connection failures alone would not.
     async fn fetch(&self) -> Result<OAuthBearerToken> {
         let started = Instant::now();
-        match self.provider.credentials_erased().await {
+        let result = self.provider.credentials_erased().await.and_then(|token| {
+            token.validate()?;
+            if token.is_expired() {
+                return Err(KrafkaError::auth(
+                    "OAuth provider returned an expired token",
+                ));
+            }
+            Ok(token)
+        });
+        match result {
             Ok(token) => {
                 if let Some(metrics) = self.metrics.get() {
                     metrics.record_oauth_token_fetch(started.elapsed(), token.lifetime_ms());
@@ -174,29 +183,20 @@ impl CachedToken {
     }
 }
 
-/// Handle wrapping a cached, coalescing
-/// [`CredentialProvider`](super::CredentialProvider) of tokens.
+/// A renewable bearer token shared by application code and Kafka.
 ///
-/// All clones of a handle share the same internal [`Arc`], so they all read
-/// from and write to the same token cache. A background proactive-refresh
-/// task (started by [`Self::start_refresh_task`]) wakes before the token
-/// expires to reduce the chance of waiting for a provider on reconnect.
+/// Cloning shares the same cache. Calls refresh on demand. A connected
+/// Kafka pool also refreshes in the background. Use a separate cache for
+/// each identity, audience and scope. Only share a token with a service
+/// it was issued for.
 ///
-/// # Token lifecycle
-///
-/// 1. First call to [`provide_token`](Self::provide_token) fetches and caches a token.
-/// 2. Subsequent calls return the cached token until it enters the 30-second
-///    expiry window (controlled by `OAUTHBEARER_EXPIRY_SKEW_MARGIN_MS`).
-/// 3. The first caller that finds the token stale acquires the coalescing lock
-///    and refreshes. Concurrent callers wait and receive the same new token.
-/// 4. The proactive refresh task wakes at step (2) so that (3) rarely happens
-///    on a connection path.
+/// Pass a clone to [`AuthConfig::sasl_oauthbearer_cache`](super::AuthConfig::sasl_oauthbearer_cache).
 #[derive(Clone)]
-pub(crate) struct OAuthBearerTokenProviderHandle(Arc<OAuthTokenStoreInner>);
+pub struct OAuthTokenCache(Arc<OAuthTokenStoreInner>);
 
-impl OAuthBearerTokenProviderHandle {
-    /// Create a new handle wrapping the given provider.
-    pub(crate) fn new(provider: impl CredentialProvider<OAuthBearerToken> + 'static) -> Self {
+impl OAuthTokenCache {
+    /// Wrap a provider without starting any tasks or fetching a token.
+    pub fn new(provider: impl CredentialProvider<OAuthBearerToken> + 'static) -> Self {
         Self(Arc::new(OAuthTokenStoreInner {
             provider: Arc::new(provider),
             cached: RwLock::new(None),
@@ -227,16 +227,13 @@ impl OAuthBearerTokenProviderHandle {
 
     /// Return a fresh token, using the cache when available.
     ///
-    /// Returns the cached token if it is neither inside the expiry skew margin
-    /// nor — for a token with no declared expiry — older than
-    /// a fixed maximum age. Otherwise acquires the
-    /// coalescing refresh lock, re-checks (another task may have just
-    /// refreshed), and calls the provider exactly once while concurrent
-    /// callers wait.
+    /// Concurrent callers share a successful refresh. The cache refreshes
+    /// 30 seconds before expiry or after five minutes if expiry is unknown.
+    /// Each token is an owned snapshot. Call again for the next request.
     ///
-    /// A token with no `lifetime_ms` is **never** cached indefinitely; see
-    /// the cache staleness check.
-    pub(crate) async fn provide_token(&self) -> Result<OAuthBearerToken> {
+    /// # Errors
+    /// Returns provider errors and rejects malformed or expired tokens.
+    pub async fn token(&self) -> Result<OAuthBearerToken> {
         // Fast path: cached token is still fresh.
         {
             let guard = self.0.cached.read().await;
@@ -342,7 +339,7 @@ impl OAuthBearerTokenProviderHandle {
     }
 }
 
-impl fmt::Debug for OAuthBearerTokenProviderHandle {
+impl fmt::Debug for OAuthTokenCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[OAuthBearerTokenProvider]")
     }
@@ -436,6 +433,14 @@ impl OAuthBearerToken {
     pub fn with_lifetime_ms(mut self, lifetime_ms: i64) -> Self {
         self.lifetime_ms = Some(lifetime_ms);
         self
+    }
+
+    /// Borrow the raw bearer value without copying it or including SASL extensions.
+    ///
+    /// Never log this value. This token is zeroized on drop. Copies made by
+    /// the caller, including HTTP headers, have their own lifetime.
+    pub fn expose_token(&self) -> &str {
+        &self.token_value
     }
 
     /// Returns the token expiry time in milliseconds since the Unix epoch, if set.
@@ -574,6 +579,27 @@ impl fmt::Debug for OAuthBearerToken {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_rejects_bad_tokens_and_redacts_values() {
+        for token in [
+            OAuthBearerToken::new("bad\r\nvalue"),
+            OAuthBearerToken::new("expired").with_lifetime_ms(0),
+        ] {
+            let cache = OAuthTokenCache::new(move || {
+                let token = token.clone();
+                async move { Ok(token) }
+            });
+            assert!(cache.token().await.is_err());
+            assert!(cache.0.cached.read().await.is_none());
+        }
+        let cache = OAuthTokenCache::new(|| async {
+            Ok(OAuthBearerToken::new("private-value").with_extension("name", "value"))
+        });
+        let token = cache.token().await.unwrap();
+        assert_eq!(token.expose_token(), "private-value");
+        assert!(!format!("{cache:?} {token:?}").contains("private-value"));
+    }
 
     #[test]
     fn test_oauthbearer_token_basic() {
@@ -749,10 +775,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_token_provider_handle() {
-        let handle = OAuthBearerTokenProviderHandle::new(|| async {
-            Ok(OAuthBearerToken::new("handle-token"))
-        });
-        let token = handle.provide_token().await.unwrap();
+        let handle = OAuthTokenCache::new(|| async { Ok(OAuthBearerToken::new("handle-token")) });
+        let token = handle.token().await.unwrap();
         assert_eq!(
             token.to_gs2_initial_response(),
             OAuthBearerToken::new("handle-token").to_gs2_initial_response()
@@ -761,8 +785,7 @@ mod tests {
 
     #[test]
     fn test_token_provider_handle_clone() {
-        let handle =
-            OAuthBearerTokenProviderHandle::new(|| async { Ok(OAuthBearerToken::new("tok")) });
+        let handle = OAuthTokenCache::new(|| async { Ok(OAuthBearerToken::new("tok")) });
         let cloned = handle.clone();
         // Both point to the same Arc
         assert!(Arc::ptr_eq(&handle.0, &cloned.0));
@@ -770,9 +793,7 @@ mod tests {
 
     #[test]
     fn test_token_provider_handle_debug_no_secrets() {
-        let handle = OAuthBearerTokenProviderHandle::new(|| async {
-            Ok(OAuthBearerToken::new("super-secret"))
-        });
+        let handle = OAuthTokenCache::new(|| async { Ok(OAuthBearerToken::new("super-secret")) });
         let debug = format!("{handle:?}");
         assert_eq!(debug, "[OAuthBearerTokenProvider]");
         assert!(!debug.contains("super-secret"));
@@ -780,10 +801,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_token_provider_error_propagation() {
-        let handle = OAuthBearerTokenProviderHandle::new(|| async {
-            Err(KrafkaError::auth("token expired"))
-        });
-        let result = handle.provide_token().await;
+        let handle = OAuthTokenCache::new(|| async { Err(KrafkaError::auth("token expired")) });
+        let result = handle.token().await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("token expired"));
     }
@@ -802,8 +821,8 @@ mod tests {
         let provider = StaticProvider {
             token: "struct-token".to_string(),
         };
-        let handle = OAuthBearerTokenProviderHandle::new(provider);
-        let token = handle.provide_token().await.unwrap();
+        let handle = OAuthTokenCache::new(provider);
+        let token = handle.token().await.unwrap();
         assert_eq!(
             token.to_gs2_initial_response(),
             OAuthBearerToken::new("struct-token").to_gs2_initial_response()
@@ -915,12 +934,12 @@ mod tests {
     async fn a_successful_fetch_is_counted_with_its_expiry() {
         let metrics = Arc::new(ConnectionRecorder::default());
         let expiry = current_epoch_ms().unwrap() + 3_600_000;
-        let handle = OAuthBearerTokenProviderHandle::new(move || async move {
+        let handle = OAuthTokenCache::new(move || async move {
             Ok(OAuthBearerToken::new("jwt").with_lifetime_ms(expiry))
         });
         handle.bind_metrics(metrics.clone());
 
-        handle.provide_token().await.expect("provider succeeds");
+        handle.token().await.expect("provider succeeds");
 
         assert_eq!(metrics.oauth_token_fetches.get(), 1);
         assert_eq!(metrics.oauth_token_fetch_failures.get(), 0);
@@ -931,7 +950,7 @@ mod tests {
         );
 
         // A cache hit is not a fetch.
-        handle.provide_token().await.expect("cached");
+        handle.token().await.expect("cached");
         assert_eq!(
             metrics.oauth_token_fetches.get(),
             1,
@@ -942,15 +961,12 @@ mod tests {
     #[tokio::test]
     async fn a_failed_fetch_is_counted_separately() {
         let metrics = Arc::new(ConnectionRecorder::default());
-        let handle = OAuthBearerTokenProviderHandle::new(|| async {
+        let handle = OAuthTokenCache::new(|| async {
             Err(KrafkaError::auth("token endpoint returned HTTP 401"))
         });
         handle.bind_metrics(metrics.clone());
 
-        let err = handle
-            .provide_token()
-            .await
-            .expect_err("the provider fails");
+        let err = handle.token().await.expect_err("the provider fails");
         assert!(err.to_string().contains("401"), "the error must survive");
 
         assert_eq!(metrics.oauth_token_fetches.get(), 1);
@@ -971,7 +987,7 @@ mod tests {
         let expiry = current_epoch_ms().unwrap() + 3_600_000;
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let handle = OAuthBearerTokenProviderHandle::new(move || {
+        let handle = OAuthTokenCache::new(move || {
             let c = c.clone();
             async move {
                 if c.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -983,7 +999,7 @@ mod tests {
         });
         handle.bind_metrics(metrics.clone());
 
-        handle.provide_token().await.expect("first fetch succeeds");
+        handle.token().await.expect("first fetch succeeds");
         // Force the next call past the cache.
         handle
             .test_seed_cache(
@@ -991,10 +1007,7 @@ mod tests {
                 OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE + Duration::from_secs(1),
             )
             .await;
-        handle
-            .provide_token()
-            .await
-            .expect_err("second fetch fails");
+        handle.token().await.expect_err("second fetch fails");
 
         assert_eq!(metrics.oauth_token_fetches.get(), 2);
         assert_eq!(metrics.oauth_token_fetch_failures.get(), 1);
@@ -1008,9 +1021,8 @@ mod tests {
     /// Metrics are optional: an unbound handle must fetch exactly as before.
     #[tokio::test]
     async fn an_unbound_handle_still_fetches() {
-        let handle =
-            OAuthBearerTokenProviderHandle::new(|| async { Ok(OAuthBearerToken::new("jwt")) });
-        assert!(handle.provide_token().await.is_ok());
+        let handle = OAuthTokenCache::new(|| async { Ok(OAuthBearerToken::new("jwt")) });
+        assert!(handle.token().await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1018,7 +1030,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let handle = OAuthBearerTokenProviderHandle::new(move || {
+        let handle = OAuthTokenCache::new(move || {
             let n = c.fetch_add(1, Ordering::SeqCst);
             async move {
                 if n == 1 {
@@ -1031,12 +1043,12 @@ mod tests {
         handle.bind_metrics(metrics.clone());
         let task = handle.start_refresh_task(Duration::from_millis(100));
         tokio::task::yield_now().await;
-        handle.provide_token().await.unwrap();
+        handle.token().await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(metrics.oauth_token_fetch_failures.get(), 1);
-        tokio::time::timeout(Duration::from_secs(1), handle.provide_token())
+        tokio::time::timeout(Duration::from_secs(1), handle.token())
             .await
             .unwrap()
             .unwrap();
@@ -1045,11 +1057,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_provide_token_refetches_after_max_age() {
+    async fn test_token_refetches_after_max_age() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let handle = OAuthBearerTokenProviderHandle::new(move || {
+        let handle = OAuthTokenCache::new(move || {
             let c = c.clone();
             async move {
                 let n = c.fetch_add(1, Ordering::SeqCst);
@@ -1058,11 +1070,11 @@ mod tests {
         });
 
         // First call populates the cache.
-        let first = handle.provide_token().await.unwrap();
+        let first = handle.token().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Second call is served from cache (no provider call).
-        let _ = handle.provide_token().await.unwrap();
+        let _ = handle.token().await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1076,7 +1088,7 @@ mod tests {
                 OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE + Duration::from_secs(1),
             )
             .await;
-        let refreshed = handle.provide_token().await.unwrap();
+        let refreshed = handle.token().await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,

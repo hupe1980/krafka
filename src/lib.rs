@@ -87,8 +87,8 @@
 //! | `ring` | **yes** | rustls crypto backend using `ring`. |
 //! | `rustls-aws-lc-rs` | no | rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C and needs CMake. |
 //! | `zstd` | no | Zstd *encoding* via `zstd` (compiles C). Zstd decoding is always available. |
-//! | `aws-msk` | no | AWS MSK IAM authentication with the SDK credential chain (compiles C and needs CMake, via `aws-lc-sys`). |
-//! | `oauth-oidc` | no | Built-in OIDC token provider for SASL/OAUTHBEARER: the `client_credentials` grant (KIP-768) and RFC 7523 client assertions (KIP-1258). Adds no cryptography dependency — assertions are supplied pre-signed. |
+//! | `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake via `aws-lc-sys`. |
+//! | `oauth-oidc` | no | OIDC client credentials via HTTP Basic, form secrets or pre-signed RFC 7523 assertions. |
 //! | `native-tls-roots` | no | Load platform-native root certificates via `rustls-native-certs`. |
 //! | `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate. |
 //! | `unstable-protocol` | no | Enables protocol versions Kafka marks `latestVersionUnstable` — a released broker does not advertise them without `unstable.api.versions.enable=true`. Covers `InitProducerId` v6 (KIP-939). APIs under this feature may change without semver notice. |

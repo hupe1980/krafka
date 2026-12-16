@@ -3172,7 +3172,7 @@ mod tests {
                 // Only accept one SASL exchange per TLS socket. Renewing in place would
                 // expose a changed STS session principal to Kafka's KIP-368 check.
                 let mut previous = None;
-                for i in 1..=2 {
+                for (dial_number, i) in [1, 2, 2].into_iter().enumerate() {
                     let (dial, accepted) = tokio::join!(pool.get_connection(&addr), async {
                         let stream = acceptor
                             .accept(listener.accept().await.unwrap().0)
@@ -3197,7 +3197,7 @@ mod tests {
                     assert_eq!(payload["x-amz-signature"].as_str().unwrap().len(), 64);
                     let wire = String::from_utf8_lossy(&bytes);
                     assert!(!wire.contains("projected-") && !wire.contains("secret-key"));
-                    if i == 1 {
+                    if dial_number < 2 {
                         tokio::time::sleep(std::time::Duration::from_millis(210)).await;
                     }
                 }
@@ -3211,6 +3211,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let dir = std::env::temp_dir().join(format!("krafka-pod-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
+        let profile = dir.join("config");
+        std::fs::write(&profile, "[default]\nregion = us-east-1\n").unwrap();
         let file = dir.join("token");
         std::fs::write(&file, "projected-1").unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -3222,7 +3224,7 @@ mod tests {
             ])
             .env_clear()
             .env(CHILD, "1")
-            .env("AWS_REGION", "us-east-1")
+            .env("AWS_CONFIG_FILE", profile)
             .env("KAFKA_SECURITY_PROTOCOL", "SASL_SSL")
             .env("KAFKA_SASL_MECHANISM", "AWS_MSK_IAM")
             .env(
@@ -3256,7 +3258,25 @@ mod tests {
                 assert!(authorized);
                 std::fs::write(dir.join("next"), "projected-2").unwrap();
                 std::fs::rename(dir.join("next"), &file).unwrap();
-                let body = serde_json::json!({"RoleArn": format!("arn:aws:sts::123456789012:assumed-role/reader/eks-cluster-pod-{i}"), "AccessKeyId":format!("ASIAPOD{i}"),"SecretAccessKey":"secret-key","Token":format!("session-{i}+/="),"Expiration":"2099-01-01T00:00:00Z"}).to_string();
+                // The first session is inside the renewal window. The next
+                // two sockets must share a single long-lived session.
+                let expiry = if i == 1 {
+                    let (_, ts) = crate::auth::msk_iam::format_timestamp(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(45),
+                    );
+                    format!(
+                        "{}-{}-{}T{}:{}:{}Z",
+                        &ts[..4],
+                        &ts[4..6],
+                        &ts[6..8],
+                        &ts[9..11],
+                        &ts[11..13],
+                        &ts[13..15]
+                    )
+                } else {
+                    "2099-01-01T00:00:00Z".to_owned()
+                };
+                let body = serde_json::json!({"RoleArn": format!("arn:aws:sts::123456789012:assumed-role/reader/eks-cluster-pod-{i}"), "AccessKeyId":format!("ASIAPOD{i}"),"SecretAccessKey":"secret-key","Token":format!("session-{i}+/="),"Expiration":expiry}).to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

@@ -38,8 +38,8 @@ table.
 | Feature | Default | Gates API versions | Description |
 |---------|---------|--------------------|-------------|
 | `zstd` | no | — | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
-| `aws-msk` | no | — | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
-| `oauth-oidc` | no | — | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `aws-msk` | no | — | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | — | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions. |
 | `native-tls-roots` | no | — | Platform root certificates for rustls. |
 | `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys. |
 | `unstable-protocol` | no | `InitProducerId` v6 | Unstable Kafka API versions. Outside semver. |

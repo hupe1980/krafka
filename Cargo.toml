@@ -1,12 +1,13 @@
 [package]
 name = "krafka"
-version = "0.34.1"
+version = "0.35.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
 description = "Async Apache Kafka client for Rust and Tokio with producers, transactions, consumer groups, share groups and admin APIs"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/krafka"
+homepage = "https://hupe1980.github.io/krafka/"
 documentation = "https://docs.rs/krafka"
 readme = "README.md"
 keywords = ["kafka", "async", "tokio", "streaming", "messaging"]
@@ -75,8 +76,7 @@ rustls-native-certs = { version = "0.8.1", optional = true }
 # Decrypts passphrase-protected PKCS#8 client keys (optional).
 pkcs8 = { version = "0.10", optional = true, default-features = false, features = ["std", "encryption", "pem"] }
 
-# AWS SDK credential chain for MSK IAM (optional, `aws-msk`). Only the
-# credentials-process and SSO providers plus the HTTPS client are enabled.
+# AWS SDK region and credential chains for MSK IAM.
 aws-config = { version = "1.6", optional = true, default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = { version = "1.2.2", optional = true }
 arc-swap = "1.9.0"
@@ -93,14 +93,10 @@ default = ["ring"]
 # Enable Zstd *compression* on the producer (requires a C toolchain via
 # zstd-sys). Zstd decompression is pure Rust and always available.
 zstd = ["dep:zstd"]
-# AWS SDK credential chain for MSK IAM (EC2, ECS, EKS, SSO); adds about 2-3 MB
-# to a release binary. `AwsMskIamCredentials::from_env()` works without it.
+# SDK discovery and cached renewal. Static environment credentials work without it.
 aws-msk = ["dep:aws-config", "dep:aws-credential-types"]
-# Built-in OIDC token provider for SASL/OAUTHBEARER: the OAuth 2.0
-# `client_credentials` grant (KIP-768) and the RFC 7523 client-assertion
-# variant (KIP-1258). Without it, supply tokens through
-# `AuthConfig::sasl_oauthbearer_provider`. Adds no cryptography dependency:
-# assertions are pre-signed JWTs from a file or a callback.
+# OIDC client credentials via Basic, form secrets or pre-signed assertions.
+# OAuthTokenCache also works with custom providers without this feature.
 oauth-oidc = ["tokio/fs"]
 # Platform-native root certificates: `TlsConfig::with_native_roots()`.
 native-tls-roots = ["dep:rustls-native-certs"]

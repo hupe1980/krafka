@@ -471,10 +471,10 @@ description = "rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` fir
 description = "Producer-side Zstd compression."
 
 [feature.aws-msk]
-description = "AWS MSK IAM with the AWS SDK credential chain."
+description = "Amazon MSK IAM with AWS region discovery and cached credentials."
 
 [feature.oauth-oidc]
-description = "OIDC client credentials and RFC 7523 assertions for OAUTHBEARER."
+description = "OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions."
 
 [feature.native-tls-roots]
 description = "Platform root certificates for rustls."

@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "krafka"
-version = "0.34.1"
+version = "0.35.0"
 dependencies = [
  "ahash",
  "arc-swap",

@@ -115,8 +115,8 @@ framing, async decoding after polling and replay through the typed hook.
 | Feature | Default | What it adds |
 |---|---|---|
 | `zstd` | no | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
-| `aws-msk` | no | AWS MSK IAM with the AWS SDK credential chain. Requires a C compiler and CMake (via `aws-lc-sys`). |
-| `oauth-oidc` | no | OIDC client credentials and RFC 7523 assertions for OAUTHBEARER. |
+| `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `oauth-oidc` | no | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions. |
 | `native-tls-roots` | no | Platform root certificates for rustls. |
 | `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys. |
 | `unstable-protocol` | no | Unstable Kafka API versions. Outside semver. |
@@ -240,7 +240,7 @@ operations return one `Result` per item.
 
 ## 🔐 Authentication
 
-Security is a connection setting, set once on the handle:
+Configure authentication once on the Kafka handle.
 
 ```rust,compile
 use krafka::Kafka;
@@ -251,18 +251,13 @@ let kafka = Kafka::builder("broker:9093")
     .security(AuthConfig::sasl_scram_sha512("username", "password").with_tls(TlsConfig::new()))
     .connect()
     .await?;
-
-// Any mechanism composes with TLS through `with_tls`.
-let _ = AuthConfig::sasl_plain("username", "password")
-    .with_tls(TlsConfig::new().with_ca_cert("/etc/kafka/ca.pem"));
-let _ = AuthConfig::sasl_oauthbearer("your-jwt-token");
-let _ = AuthConfig::aws_msk_iam("access_key", "secret_key", "us-east-1");
 ```
 
-For **MSK on EKS**, enable `aws-msk` and use
-`AuthConfig::aws_msk_iam_default_chain("us-east-1")` with the cluster region.
-Each replacement TLS connection resolves credentials again. See
-[EKS Pod Identity and session rotation](https://hupe1980.github.io/krafka/docs/authentication/#eks-pod-identity).
+- **Amazon MSK IAM** — Enable `aws-msk` and use `AuthConfig::aws_msk_iam_auto()`
+  for SDK region discovery and [credential renewal](https://hupe1980.github.io/krafka/docs/authentication/#from-the-aws-sdk-default-chain).
+- **OAuth and OIDC** — Enable `oauth-oidc` for client credentials. Use
+  [a shared token cache](https://hupe1980.github.io/krafka/docs/authentication/#sharing-a-bearer-token)
+  when Kafka and an HTTP service accept the same token.
 
 Certificates rotate with `kafka.refresh_tls().await?` or on a timer with
 `tls_reload_interval`; a reload that fails keeps the previous material.
@@ -396,7 +391,7 @@ Release history: **[CHANGELOG.md](CHANGELOG.md)**
 | [Getting Started](https://hupe1980.github.io/krafka/docs/getting-started/) | [Producer](https://hupe1980.github.io/krafka/docs/producer/) | [Authentication](https://hupe1980.github.io/krafka/docs/authentication/) | [Metrics](https://hupe1980.github.io/krafka/docs/metrics/) | [Protocol Support](https://hupe1980.github.io/krafka/docs/protocol/) |
 | [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/) | [Consumer](https://hupe1980.github.io/krafka/docs/consumer/) | [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/) | [Performance](https://hupe1980.github.io/krafka/docs/performance/) | [Architecture](https://hupe1980.github.io/krafka/docs/architecture/) |
 | [Configuration](https://hupe1980.github.io/krafka/docs/configuration/) | [Share Consumer](https://hupe1980.github.io/krafka/docs/share-consumer/) | [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/) | [Testing](https://hupe1980.github.io/krafka/docs/testing/) | [Project and Support](https://hupe1980.github.io/krafka/docs/governance/) |
-| [Upgrading to 0.34](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
+| [Upgrading to 0.35](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
 | [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | | | | |
 
 krafka is pre-1.0: a **minor** release may carry breaking changes, and each

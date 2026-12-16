@@ -1200,7 +1200,7 @@ mod tests {
             .and_then(|a| a.oauthbearer_provider())
             .expect("the config carries a provider")
             .clone();
-        provider.provide_token().await.expect("provider succeeds");
+        provider.token().await.expect("provider succeeds");
 
         assert_eq!(
             pool.metrics().oauth_token_fetches,
@@ -1229,7 +1229,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime")
-            .block_on(async { provider.provide_token().await })
+            .block_on(async { provider.token().await })
             .expect("provider succeeds");
 
         assert_eq!(metrics.oauth_token_fetches.get(), 1);

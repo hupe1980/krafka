@@ -1,69 +1,35 @@
 +++
-title = "Upgrading to 0.34"
-description = "Migrate a Rust Kafka service to krafka 0.34. Update decoder errors, MSK credentials, bootstrap deadlines and OpenTelemetry dashboards."
+title = "Upgrading to 0.35"
+description = "Upgrade a Rust Kafka application from krafka 0.34 to 0.35. Configure OIDC client authentication, AWS region discovery and credential renewal."
 weight = 22
 
 [extra]
 slug_id = "upgrading"
 +++
 
-## From 0.33
+## From 0.34
 
-Use Rust 1.95 or later and Kafka 3.9 or later. Run `cargo add krafka@0.34`
-and keep the features your service uses.
+Run `cargo add krafka@0.35` and keep the features your service uses.
 
-### Preserve decoder errors
+### OIDC client credentials
 
-Pass the original error to `record_deserialization`. Match
-`RecordDeserialization { source, .. }` in place of the old `message` field.
-A retriable schema lookup can now be distinguished from malformed data.
+Handle `ClientCredentials::SecretPost` in exhaustive matches. Use
+`.credentials(ClientCredentials::secret_post(secret)).client_id(id)` for
+form authentication. Keep `ClientCredentials::secret(id, secret)` for HTTP Basic.
 
-```rust,compile
-use krafka::KrafkaError;
+Remove `grant_type`, `client_id`, `client_secret`, `client_assertion`,
+`client_assertion_type` and `scope` from `.form_parameter()` calls. Use
+`.credentials()`, `.client_id()` and `.scope()` instead. The provider sets
+the grant and assertion types. Custom providers must return valid, unexpired tokens.
 
-let source = KrafkaError::timeout("schema lookup");
-let error = KrafkaError::record_deserialization("orders", 0, 42, "value", source);
-assert!(error.is_retriable());
-```
+### Amazon MSK IAM
 
-### Store broker error codes
+With `aws-msk`, environment configuration resolves the region on first
+connection. Set `AWS_REGION` or configure a profile. For a cross-region
+cluster, keep `AuthConfig::aws_msk_iam_default_chain(region)`.
 
-Use the wire code when persisting a Kafka error. Codes 134–136 now have
-named variants, so matching only `Unknown(_)` misses them. The Rust
-discriminant of `Unknown` changed.
+Connections reuse credentials until one minute before expiry, or for five
+minutes without an expiry. If credentials must be fetched on every dial,
+use [a custom provider](@/docs/authentication.md#aws-msk-iam-authentication).
 
-```rust,compile
-use krafka::error::ErrorCode;
-
-let error = ErrorCode::from_i16(134);
-assert_eq!(error, ErrorCode::GroupDeletionFailed);
-assert_eq!(error.to_i16(), 134);
-```
-
-### Check authentication and timeouts
-
-With `aws-msk`, environment configuration resolves credentials at connection
-time. For rotating roles, use `AuthConfig::aws_msk_iam_default_chain(region)`.
-For a fixed environment snapshot, construct credentials explicitly.
-
-```rust,compile
-use krafka::auth::{AuthConfig, AwsMskIamCredentials};
-
-let credentials = AwsMskIamCredentials::from_env()?;
-let auth = AuthConfig::aws_msk_iam_with_credentials(credentials);
-```
-
-The initial metadata request and connection attempts share one
-`request_timeout` across bootstrap servers. Size it for discovery and
-keep `connect_timeout` within it.
-
-### Update tracing queries
-
-| Previous span attribute | Replacement |
-|---|---|
-| `messaging.system` | `messaging.system.name` |
-| `messaging.kafka.offset` | `kafka.offset` |
-| `messaging.kafka.message.tombstone` | `kafka.message.tombstone` |
-
-For older releases, use the [versioned migration notes](https://github.com/hupe1980/krafka/blob/v0.33.1/site/content/docs/upgrading.md)
-and [changelog](https://github.com/hupe1980/krafka/blob/main/CHANGELOG.md).
+For earlier versions, start with the [0.34 migration guide](https://github.com/hupe1980/krafka/blob/v0.34.1/site/content/docs/upgrading.md).
