@@ -311,10 +311,25 @@ Seed addresses are resolved at dial time, so brokers that moved to new IPs
 behind the same names are found. `update_seed_brokers()` replaces the seed list
 at runtime.
 
-A failed bootstrap names every address it tried and keeps the last failure as
-the error's source.
+**Misrouted connections (KIP-1242).** A new connection to a broker the client
+learned from metadata sends the cluster ID and that broker's node ID in its
+`ApiVersions` request; a dial to a seed name sends neither. A broker whose
+cluster or node ID differs answers `REBOOTSTRAP_REQUIRED`: the connection is
+closed before it carries any other request, the dial fails with a retriable
+network error so the operation retries, and the client rebootstraps — at most
+once per metadata retry backoff maximum (1 s). A rebootstrap forgets the node
+IDs; the first cluster ID the client learned stays its identity, and metadata
+from another cluster is refused with `INCONSISTENT_CLUSTER_ID`. With
+`MetadataRecoveryStrategy::None` no IDs are sent.
 
-Rebootstrap follows KIP-899 and KIP-1102.
+When a metadata response no longer lists a broker, its data connection leaves
+the pool and closes once idle.
+
+A failed bootstrap names every address it tried and keeps the last failure as
+the error's source. With `bootstrap_resolve_timeout` set, `connect` first waits
+up to that long for any seed name to resolve (KIP-909).
+
+Rebootstrap follows KIP-899, KIP-1102 and KIP-1242.
 
 ## Producer Architecture
 

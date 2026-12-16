@@ -331,7 +331,7 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 60 implemented · 7 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071, KIP-1242). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 62 implemented · 6 partial (KIP-368, KIP-525, KIP-794, KIP-800, KIP-853, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -349,7 +349,6 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
-- **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
 - `SaslAuthenticate` is implemented below Kafka's ceiling — pinned at v1: v2 only adds flexible encoding, and the pre-auth reader is deliberately version-pinned so an unauthenticated peer cannot steer it

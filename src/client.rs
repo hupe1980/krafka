@@ -84,6 +84,7 @@ impl Kafka {
             metadata_recovery_rebootstrap_trigger: Duration::from_secs(300),
             metadata_topic_cache_ttl: Some(Duration::from_secs(300)),
             allow_auto_create_topics: false,
+            bootstrap_resolve_timeout: Duration::ZERO,
             transport: TransportConfig::builder(),
             #[cfg(feature = "test-broker")]
             connector: None,
@@ -345,6 +346,7 @@ pub struct KafkaBuilder {
     metadata_recovery_rebootstrap_trigger: Duration,
     metadata_topic_cache_ttl: Option<Duration>,
     allow_auto_create_topics: bool,
+    bootstrap_resolve_timeout: Duration,
     transport: TransportConfigBuilder,
     #[cfg(feature = "test-broker")]
     connector: Option<crate::network::connector::Connector>,
@@ -428,6 +430,16 @@ impl KafkaBuilder {
     /// name otherwise silently becomes a real topic.
     pub fn allow_auto_create_topics(mut self, allow: bool) -> Self {
         self.allow_auto_create_topics = allow;
+        self
+    }
+
+    /// How long [`connect`](Self::connect) keeps retrying while no bootstrap
+    /// server name resolves (Java `bootstrap.resolve.timeout.ms`, KIP-909).
+    /// Default: zero — fail at once. Set it for a service that may start
+    /// before its Kafka DNS records exist. Not used with a [`proxy`](Self::proxy),
+    /// which resolves names itself.
+    pub fn bootstrap_resolve_timeout(mut self, timeout: Duration) -> Self {
+        self.bootstrap_resolve_timeout = timeout;
         self
     }
 
@@ -524,7 +536,9 @@ impl KafkaBuilder {
     /// [`KrafkaError::Config`] naming the setting for an invalid
     /// configuration (an empty bootstrap list, empty SASL credentials, a
     /// request timeout below the connect timeout, …); a network, timeout or
-    /// authentication error if no bootstrap server answers.
+    /// authentication error if no bootstrap server answers; a network error
+    /// naming the seeds if none resolved within
+    /// [`bootstrap_resolve_timeout`](Self::bootstrap_resolve_timeout).
     pub async fn connect(self) -> Result<Kafka> {
         if self.bootstrap_servers.trim().is_empty() {
             return Err(KrafkaError::config("bootstrap_servers is required"));
@@ -557,6 +571,12 @@ impl KafkaBuilder {
             pool_config.connector = self.connector;
         }
         pool_config.init_tls().await?;
+        crate::network::await_bootstrap_resolution(
+            &bootstrap_servers,
+            self.bootstrap_resolve_timeout,
+            &pool_config,
+        )
+        .await?;
         let pool = transport.build_pool(pool_config);
 
         let metadata =

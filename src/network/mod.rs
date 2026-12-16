@@ -17,6 +17,7 @@ mod secure;
 mod transport;
 
 pub use connection::{BrokerConnection, ConnectionConfig, DEFAULT_CONNECT_TIMEOUT, ProxyConfig};
+pub(crate) use happy_eyeballs::await_bootstrap_resolution;
 pub use pool::ConnectionPool;
 pub use transport::{TransportConfig, TransportConfigBuilder};
 // For `__private`, benches and tests.

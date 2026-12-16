@@ -13,6 +13,21 @@ not a complete record.
 
 ## [Unreleased]
 
+### Added
+
+- `KafkaBuilder::bootstrap_resolve_timeout` (KIP-909): `connect` waits for a
+  bootstrap name that does not resolve yet, then fails naming the seeds.
+
+### Fixed
+
+- A broker that answers a new connection's `ApiVersions` with
+  `REBOOTSTRAP_REQUIRED` (KIP-1242) triggers a rate-limited rebootstrap, and
+  the request that dialed it is retried instead of failing.
+- Cluster and node IDs on `ApiVersions` are sent together or not at all, so
+  dials to seed names after discovery are no longer rejected by Kafka 4.4
+  with `INVALID_REQUEST`. Strategy `None` sends neither.
+- Connections to brokers that left the cluster metadata close once idle.
+
 ## [0.35.0] — 2026-12-16
 
 ### Added

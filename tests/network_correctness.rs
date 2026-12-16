@@ -512,3 +512,118 @@ async fn concurrent_callers_share_one_dial() {
     }
     assert_eq!(pool.metrics().connections_created, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Misrouted connections (KIP-1242) and bootstrap resolution (KIP-909).
+// ---------------------------------------------------------------------------
+
+/// A learned address that now answers ApiVersions with
+/// `REBOOTSTRAP_REQUIRED` gets no application request, and the send that hit
+/// it completes on the cluster's new view.
+#[tokio::test]
+async fn a_misrouted_leader_gets_no_request_and_the_send_recovers() {
+    use krafka::error::ErrorCode;
+    use krafka::producer::Record;
+
+    let broker = Arc::new(FakeBroker::start_cluster(2).await.unwrap());
+    broker.create_topic("t", 1);
+    broker.set_leader("t", 0, 1);
+    let producer = broker
+        .kafka()
+        .request_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(2))
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .delivery_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    let _ = producer
+        .send(Record::new("t", b"warm".to_vec()).partition(0))
+        .await
+        .unwrap();
+
+    // Node 1's address now reaches a process that is not node 1 of this
+    // cluster; the cluster moved the partition to node 0.
+    broker.crash(1);
+    broker.restart(1);
+    let cluster = Arc::downgrade(&broker);
+    broker.on(ApiKey::ApiVersions, move |request| {
+        if request.node_id == 1 {
+            cluster.upgrade().unwrap().set_leader("t", 0, 0);
+            Control::Error(ErrorCode::RebootstrapRequired)
+        } else {
+            Control::Pass
+        }
+    });
+    broker.clear_requests();
+
+    let _ = producer
+        .send(Record::new("t", b"after".to_vec()).partition(0))
+        .await
+        .expect("the send recovers on the new view");
+
+    let to_node_1: Vec<ApiKey> = broker
+        .requests()
+        .into_iter()
+        .filter(|r| r.node_id == 1)
+        .map(|r| r.api_key)
+        .collect();
+    assert!(
+        to_node_1.iter().all(|k| *k == ApiKey::ApiVersions),
+        "node 1 got {to_node_1:?}"
+    );
+    assert!(!to_node_1.is_empty(), "the client dialed node 1");
+    assert_eq!(broker.request_nodes(ApiKey::Produce), [0]);
+}
+
+/// The first cluster ID is the client's identity for life: metadata from a
+/// different cluster is refused after a rebootstrap, and nothing is learned.
+#[tokio::test]
+async fn a_rebootstrap_still_refuses_another_cluster() {
+    use krafka::error::ErrorCode;
+
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    let kafka = broker.kafka().connect().await.unwrap();
+    let metadata = krafka::__private::kafka_metadata(&kafka);
+    assert_eq!(metadata.brokers().len(), 2);
+
+    broker.with_state(|cluster| cluster.cluster_id = "another-cluster".to_string());
+    kafka.rebootstrap().await;
+    let err = metadata.force_refresh(None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            KrafkaError::Broker {
+                code: ErrorCode::InconsistentClusterId,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(metadata.brokers().is_empty(), "nothing learned");
+}
+
+/// With a bootstrap resolve timeout, `connect` keeps trying to resolve the
+/// seeds for that long and then names them.
+#[tokio::test]
+async fn an_unresolvable_seed_fails_connect_after_the_resolve_timeout() {
+    let start = Instant::now();
+    let err = expect_err(
+        krafka::Kafka::builder("kafka.invalid:9092")
+            .bootstrap_resolve_timeout(Duration::from_secs(2))
+            .connect()
+            .await,
+    );
+    let elapsed = start.elapsed();
+    assert!(matches!(err, KrafkaError::Network(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("kafka.invalid:9092"), "{message}");
+    assert!(message.contains("resolve"), "{message}");
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2500),
+        "{elapsed:?}"
+    );
+}

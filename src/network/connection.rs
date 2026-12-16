@@ -317,6 +317,9 @@ pub struct ConnectionConfig {
     /// simulated cluster.
     #[cfg(feature = "test-broker")]
     pub(crate) connector: Option<super::connector::Connector>,
+    /// Replaces DNS resolution; set by tests that move a name.
+    #[cfg(feature = "test-broker")]
+    pub(crate) resolver: Option<super::connector::Resolver>,
 }
 
 impl std::fmt::Debug for ConnectionConfig {
@@ -518,6 +521,8 @@ impl Default for ConnectionConfigBuilder {
             proxy: None,
             #[cfg(feature = "test-broker")]
             connector: None,
+            #[cfg(feature = "test-broker")]
+            resolver: None,
         })
     }
 }

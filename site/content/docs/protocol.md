@@ -299,6 +299,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-890 | Transactions server-side defense | implemented | `Produce` v12+, `EndTxn` v5+, `InitProducerId` v5+, `AddOffsetsToTxn` v4+, `TxnOffsetCommit` v5+, `producer::TransactionVersion` |  |
 | KIP-899 | Allow producer and consumer clients to rebootstrap | implemented | `krafka::MetadataRecoveryStrategy`, `Kafka::rebootstrap`, `KafkaBuilder::metadata_recovery_strategy` |  |
 | KIP-903 | Replicas with stale broker epoch should not be allowed to join the ISR | implemented | `Fetch` v15+ | Broker-side change; the client only negotiates Fetch v15, which moves ReplicaId into ReplicaState. |
+| KIP-909 | DNS resolution failures should not fail the clients | implemented | `KafkaBuilder::bootstrap_resolve_timeout`, test `network_correctness::an_unresolvable_seed_fails_connect_after_the_resolve_timeout` |  |
 | KIP-932 | Queues for Kafka | implemented | `ShareGroupHeartbeat` v1+, `ShareGroupDescribe` v1+, `ShareFetch` v1+, `ShareAcknowledge` v1+, `FindCoordinator` v6+, `DescribeShareGroupOffsets` v0+, `AlterShareGroupOffsets` v0+, `DeleteShareGroupOffsets` v0+, `share_consumer::ShareConsumer`, `admin::ShareGroupDescription`, `admin::DescribeShareGroupsOptions`, `admin::SharePartitionOffset` |  |
 | KIP-939 | Support participation in 2PC | implemented | `InitProducerId` v6+, feature `unstable-protocol`, `ProducerBuilder::two_phase_commit`, `TransactionalProducer::prepare`, `TransactionalProducer::complete`, `producer::PreparedTxnState` |  |
 | KIP-951 | Leader discovery optimisations for the client | implemented | `Fetch` v16+, `Produce` v10+ |  |
@@ -323,7 +324,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-1206 | Strict max fetch records in share fetch | implemented | `ShareFetch` v2+, `AcquireMode::RecordLimit`, `ShareConsumerBuilder::acquire_mode` |  |
 | KIP-1222 | Acquisition lock timeout renewal in share consumer explicit mode | implemented | `ShareFetch` v2+, `ShareAcknowledge` v2+, `ShareConsumer::renew`, `ShareConsumer::acquisition_lock_timeout` |  |
 | KIP-1226 | Share partition lag persistence and retrieval | implemented | `DescribeShareGroupOffsets` v1+, `admin::SharePartitionOffset` |  |
-| KIP-1242 | Detection and handling of misrouted connections | partial | `ApiVersions` v5+ | New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap. |
+| KIP-1242 | Detection and handling of misrouted connections | implemented | `ApiVersions` v5+, test `network_correctness::a_misrouted_leader_gets_no_request_and_the_send_recovers` |  |
 | KIP-1258 | Add support for OAuth client assertion to client_credentials grant type | implemented | feature `oauth-oidc`, `auth::AssertionSource`, `ClientCredentials::Assertion` |  |
 | KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process. |
 | KIP-1288 | SSL certificate hot reload | implemented | `Kafka::refresh_tls`, `KafkaBuilder::tls_reload_interval` |  |
@@ -343,7 +344,6 @@ not resolve, or if this table is edited by hand. Tracked against
 - **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
-- **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
 - `SaslAuthenticate` is implemented below Kafka's ceiling — pinned at v1: v2 only adds flexible encoding, and the pre-auth reader is deliberately version-pinned so an unauthenticated peer cannot steer it

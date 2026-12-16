@@ -76,7 +76,7 @@ pub(crate) async fn connect_happy_eyeballs(
     config: &ConnectionConfig,
 ) -> Result<tokio::net::TcpStream> {
     // Phase 1: DNS resolution (bounded by connect_timeout).
-    let addrs = resolve(address, config.connect_timeout).await?;
+    let addrs = resolve(address, config, config.connect_timeout).await?;
 
     if addrs.is_empty() {
         return Err(KrafkaError::unavailable(format!(
@@ -106,14 +106,98 @@ pub(crate) async fn connect_happy_eyeballs(
 // ── DNS Resolution ───────────────────────────────────────────────────────
 
 /// Resolve a hostname to a list of socket addresses, bounded by `timeout_dur`.
-async fn resolve(address: &str, timeout_dur: Duration) -> Result<Vec<SocketAddr>> {
-    let addrs: Vec<SocketAddr> =
-        tokio::time::timeout(timeout_dur, tokio::net::lookup_host(address))
-            .await
-            .map_err(|_| KrafkaError::timeout("DNS resolution"))?
-            .map_err(KrafkaError::network)?
+///
+/// Every call asks the resolver again: nothing is cached, so a name that
+/// moved is followed on the next dial.
+async fn resolve(
+    address: &str,
+    config: &ConnectionConfig,
+    timeout_dur: Duration,
+) -> Result<Vec<SocketAddr>> {
+    tokio::time::timeout(timeout_dur, lookup(address, config))
+        .await
+        .map_err(|_| KrafkaError::timeout("DNS resolution"))?
+        .map_err(KrafkaError::network)
+}
+
+/// One lookup through the system resolver, or the test resolver if set.
+fn lookup(
+    address: &str,
+    config: &ConnectionConfig,
+) -> futures::future::BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+    #[cfg(feature = "test-broker")]
+    if let Some(resolver) = &config.resolver {
+        return resolver(address);
+    }
+    #[cfg(not(feature = "test-broker"))]
+    let _ = config;
+    let address = address.to_owned();
+    Box::pin(async move { Ok(tokio::net::lookup_host(address).await?.collect()) })
+}
+
+/// Pause between bootstrap resolution rounds: the metadata retry backoff
+/// (100 ms doubling to 1 s, 20 % jitter).
+const BOOTSTRAP_RESOLVE_BACKOFF: crate::util::BackoffPolicy = crate::util::BackoffPolicy {
+    initial_backoff: Duration::from_millis(100),
+    max_backoff: Duration::from_secs(1),
+    backoff_multiplier: 2.0,
+    jitter_factor: 0.2,
+};
+
+/// Wait until at least one seed name resolves, for up to `timeout`
+/// (KIP-909 `bootstrap.resolve.timeout.ms`).
+///
+/// Returns at once when `timeout` is zero, or when a proxy resolves names
+/// instead. Each round races every seed, each lookup bounded by the connect
+/// timeout and by what is left of `timeout`.
+///
+/// # Errors
+///
+/// [`KrafkaError::Network`] naming the seeds when none resolved in time.
+pub(crate) async fn await_bootstrap_resolution(
+    seeds: &[String],
+    timeout: Duration,
+    config: &ConnectionConfig,
+) -> Result<()> {
+    use futures::StreamExt as _;
+
+    if timeout.is_zero() || config.proxy.is_some() {
+        return Ok(());
+    }
+    #[cfg(feature = "test-broker")]
+    if config.connector.is_some() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut round = 0u32;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(KrafkaError::network(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "no bootstrap server resolved within {timeout:?}: {}",
+                    seeds.join(", ")
+                ),
+            )));
+        }
+        let limit = remaining.min(config.connect_timeout);
+        let mut lookups: futures::stream::FuturesUnordered<_> = seeds
+            .iter()
+            .map(|seed| resolve(seed, config, limit))
             .collect();
-    Ok(addrs)
+        while let Some(result) = lookups.next().await {
+            if result.is_ok_and(|addrs| !addrs.is_empty()) {
+                return Ok(());
+            }
+        }
+        round = round.saturating_add(1);
+        let pause = BOOTSTRAP_RESOLVE_BACKOFF
+            .calculate_backoff(round)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        debug!(round, ?pause, "no bootstrap server resolved yet; retrying");
+        tokio::time::sleep(pause).await;
+    }
 }
 
 // ── Address Sorting (RFC 8305 §4) ────────────────────────────────────────
@@ -695,5 +779,81 @@ mod tests {
 
         let stream = staggered_connect(&addrs, &config).await;
         assert!(stream.is_ok());
+    }
+
+    /// A config whose name lookups go to `resolve`.
+    #[cfg(feature = "test-broker")]
+    fn with_resolver(
+        resolve: impl Fn(&str) -> futures::future::BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            resolver: Some(std::sync::Arc::new(resolve)),
+            ..ConnectionConfig::default()
+        }
+    }
+
+    /// A resolver that never answers cannot hold `connect` past
+    /// `bootstrap_resolve_timeout`, and the error names only the seeds.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_resolution_is_bounded_when_dns_never_answers() {
+        let config = with_resolver(|_| Box::pin(std::future::pending()));
+        let seeds = [
+            "kafka-0.example:9092".to_string(),
+            "kafka-1.example:9092".to_string(),
+        ];
+        let start = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            await_bootstrap_resolution(&seeds, Duration::from_secs(2), &config),
+        )
+        .await
+        .expect("bounded by the resolve timeout")
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2500),
+            "{elapsed:?}"
+        );
+        assert!(matches!(err, KrafkaError::Network(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "network error: no bootstrap server resolved within 2s: \
+             kafka-0.example:9092, kafka-1.example:9092"
+        );
+    }
+
+    /// Resolution is retried until a seed resolves, asking the resolver
+    /// again every round.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_resolution_waits_for_a_late_dns_record() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let config = with_resolver(move |_| {
+            let call = counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if call < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                } else {
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9092))])
+                }
+            })
+        });
+        let seeds = ["kafka.example:9092".to_string()];
+        await_bootstrap_resolution(&seeds, Duration::from_secs(30), &config)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Zero keeps today's behaviour: no wait, no lookup.
+        await_bootstrap_resolution(&seeds, Duration::ZERO, &config)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

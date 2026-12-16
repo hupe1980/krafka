@@ -52,7 +52,9 @@ use crate::{BrokerId, PartitionId};
 /// cluster and rediscovers it from the bootstrap servers when every known
 /// broker is unreachable, when no metadata request has succeeded within
 /// [`ClusterMetadata::with_rebootstrap_trigger`], or when a broker answers
-/// `REBOOTSTRAP_REQUIRED`.
+/// `REBOOTSTRAP_REQUIRED` — to a Metadata request, or to the `ApiVersions`
+/// of a new connection whose cluster and node ID it does not match
+/// (KIP-1242). New connections carry those IDs only with this strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MetadataRecoveryStrategy {
@@ -719,6 +721,9 @@ struct Inner {
     /// fetch; set to *now* by a rebootstrap so the next one needs another full
     /// trigger period.
     metadata_attempt_start: SyncMutex<Option<Instant>>,
+    /// When the last rebootstrap happened. A broker's request to rebootstrap
+    /// is ignored within the retry backoff maximum of it.
+    last_rebootstrap: SyncMutex<Option<Instant>>,
     /// Idle TTL for topic entries (`metadata.max.idle.ms`). `None` disables
     /// eviction.
     topic_cache_ttl: Option<Duration>,
@@ -772,6 +777,7 @@ impl ClusterMetadata {
                 rebootstrap_trigger: Duration::from_secs(300),
                 rebootstrap_jitter: Duration::from_millis(500),
                 metadata_attempt_start: SyncMutex::new(None),
+                last_rebootstrap: SyncMutex::new(None),
                 topic_cache_ttl: Some(Duration::from_secs(300)),
                 auto_create_topics: false,
                 pending: SyncMutex::new(PendingFetch::default()),
@@ -967,6 +973,18 @@ impl ClusterMetadata {
     /// Spawn the writer on first use and wake it.
     fn wake_writer(&self) {
         if !self.inner.writer_started.swap(true, Ordering::AcqRel) {
+            // Configuration is fixed from here on, so the pool may hold a
+            // reference back (KIP-1242: a broker reporting a misrouted
+            // connection asks for a rebootstrap).
+            if self.inner.recovery_strategy == MetadataRecoveryStrategy::Rebootstrap {
+                let inner = Arc::downgrade(&self.inner);
+                self.inner.pool.on_rebootstrap_required(Arc::new(move || {
+                    if let Some(inner) = inner.upgrade() {
+                        inner.pending.lock().rebootstrap = true;
+                        inner.wake.notify_one();
+                    }
+                }));
+            }
             tokio::spawn(run_writer(Arc::clone(&self.inner)));
         }
         self.inner.wake.notify_one();
@@ -1002,16 +1020,6 @@ impl ClusterMetadata {
     /// time, so brokers that moved to new IPs behind the same name are found.
     pub async fn rebootstrap(&self) {
         self.inner.rebootstrap("requested").await;
-    }
-
-    /// Ask the writer to rebootstrap before its next fetch, without waiting.
-    ///
-    /// For protocol paths that learn the cluster changed outside a Metadata
-    /// response, such as `REBOOTSTRAP_REQUIRED` in `ApiVersions` (KIP-1242).
-    #[allow(dead_code)]
-    pub(crate) fn request_rebootstrap(&self) {
-        self.inner.pending.lock().rebootstrap = true;
-        self.wake_writer();
     }
 
     /// Keep leader and rack lookups on one snapshot for a routing decision.
@@ -1673,7 +1681,8 @@ impl Inner {
         self.reset_to_seeds();
     }
 
-    /// Replace the snapshot with an empty one and restart the failure timer.
+    /// Replace the snapshot with an empty one, forget the pool's node
+    /// hints and restart the failure timer.
     fn reset_to_seeds(&self) {
         self.write(|current| {
             let mut next = MetadataCache::new();
@@ -1681,9 +1690,27 @@ impl Inner {
             next.reset_epoch = current.reset_epoch + 1;
             Some(next)
         });
+        self.pool.forget_node_hints();
+        *self.last_rebootstrap.lock() = Some(Instant::now());
         // Set to now, not cleared: another rebootstrap needs another full
         // trigger period of failure.
         *self.metadata_attempt_start.lock() = Some(Instant::now());
+    }
+
+    /// Whether a broker's request to rebootstrap is honoured now: there is a
+    /// learned view to drop, and the last rebootstrap is older than the retry
+    /// backoff maximum. A broker that keeps answering `REBOOTSTRAP_REQUIRED`
+    /// therefore causes at most one rebootstrap per that interval.
+    fn broker_rebootstrap_allowed(&self) -> bool {
+        let quiet = self
+            .retry_backoff
+            .as_ref()
+            .map_or(DEFAULT_RETRY_BACKOFF_MAX, |policy| policy.max_backoff);
+        !self.cache.load().brokers.is_empty()
+            && self
+                .last_rebootstrap
+                .lock()
+                .is_none_or(|at| at.elapsed() >= quiet)
     }
 
     /// Whether the failure streak has outlasted the rebootstrap trigger.
@@ -1860,8 +1887,10 @@ async fn run_writer(inner: Arc<Inner>) {
         }
 
         let batch = std::mem::take(&mut *inner.pending.lock());
-        if batch.rebootstrap {
-            inner.rebootstrap("requested by the protocol").await;
+        if batch.rebootstrap && inner.broker_rebootstrap_allowed() {
+            inner
+                .rebootstrap("a broker reported a misrouted connection (REBOOTSTRAP_REQUIRED)")
+                .await;
         }
         if batch.waiters.iter().all(oneshot::Sender::is_closed) {
             continue;
@@ -3938,5 +3967,76 @@ mod tests {
             meta.topic_error("t"),
             Some(ErrorCode::UnknownTopicOrPartition)
         );
+    }
+
+    /// A broker that keeps answering `REBOOTSTRAP_REQUIRED` on three nodes
+    /// causes rebootstraps, but at most one per retry backoff maximum (1 s):
+    /// no more than 61 in a minute of callers retrying.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test(start_paused = true)]
+    async fn broker_requested_rebootstraps_are_rate_limited() {
+        use crate::testing::{ApiKey, Control, FakeBroker};
+        let broker = FakeBroker::start_in_memory(4);
+        let kafka = broker.kafka().connect().await.unwrap();
+        let metadata = kafka.metadata();
+        for node in 1..4 {
+            broker.crash(node);
+            broker.restart(node);
+        }
+        broker.on(ApiKey::ApiVersions, |request| {
+            if request.node_id == 0 {
+                Control::Pass
+            } else {
+                Control::Error(ErrorCode::RebootstrapRequired)
+            }
+        });
+        let first = metadata.inner.cache.load().reset_epoch;
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            let _ = metadata.refresh().await;
+            for node in 1..4 {
+                let _ = metadata.get_broker_connection(node).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rebootstraps = metadata.inner.cache.load().reset_epoch - first;
+        assert!(
+            (2..=61).contains(&rebootstraps),
+            "{rebootstraps} rebootstraps"
+        );
+    }
+
+    /// Seed names are resolved on every dial: after the name moves, a
+    /// rebootstrap reaches the new address with the same client.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn a_rebootstrap_follows_a_moved_seed_name() {
+        use crate::testing::{ApiKey, FakeBroker};
+        let broker = FakeBroker::start_cluster(2).await.unwrap();
+        let target = Arc::new(SyncMutex::new(broker.broker_addr(0).unwrap()));
+        let resolved = Arc::clone(&target);
+        let config = crate::network::ConnectionConfig {
+            resolver: Some(Arc::new(move |_| {
+                let addr = *resolved.lock();
+                Box::pin(async move { Ok(vec![addr]) })
+            })),
+            ..Default::default()
+        };
+        let meta = ClusterMetadata::new(
+            vec!["seed.test:9092".to_string()],
+            Arc::new(ConnectionPool::new(config)),
+            Duration::from_secs(300),
+        )
+        .with_rebootstrap_jitter(Duration::ZERO);
+        meta.refresh().await.unwrap();
+        assert_eq!(broker.request_nodes(ApiKey::Metadata), [0]);
+
+        broker.crash(0);
+        *target.lock() = broker.broker_addr(1).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        broker.clear_requests();
+        meta.rebootstrap().await;
+        meta.refresh().await.unwrap();
+        assert_eq!(broker.request_nodes(ApiKey::Metadata), [1]);
     }
 }

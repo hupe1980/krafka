@@ -254,6 +254,12 @@ evidence = ["api:Fetch@15"]
 reason = "Broker-side change; the client only negotiates Fetch v15, which moves ReplicaId into ReplicaState."
 
 [[kip]]
+id = "KIP-909"
+title = "DNS resolution failures should not fail the clients"
+status = "implemented"
+evidence = ["symbol:krafka::KafkaBuilder::bootstrap_resolve_timeout", "test:network_correctness::an_unresolvable_seed_fails_connect_after_the_resolve_timeout"]
+
+[[kip]]
 id = "KIP-932"
 title = "Queues for Kafka"
 status = "implemented"
@@ -403,9 +409,8 @@ evidence = ["api:DescribeShareGroupOffsets@1", "symbol:krafka::admin::ShareParti
 [[kip]]
 id = "KIP-1242"
 title = "Detection and handling of misrouted connections"
-status = "partial"
-evidence = ["api:ApiVersions@5"]
-reason = "New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap."
+status = "implemented"
+evidence = ["api:ApiVersions@5", "test:network_correctness::a_misrouted_leader_gets_no_request_and_the_send_recovers"]
 
 [[kip]]
 id = "KIP-1258"

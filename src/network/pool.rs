@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use super::connection::{BrokerConnection, ConnectionConfig};
 use crate::BrokerId;
-use crate::error::{KrafkaError, Result};
+use crate::error::{ErrorCode, KrafkaError, Result};
 use crate::metrics::ConnectionRecorder;
 use crate::util::BackoffPolicy;
 
@@ -109,6 +109,30 @@ impl Drop for CoordinationSlot {
             conn.close_when_idle();
         }
     }
+}
+
+/// Asks the owning metadata to rebootstrap (KIP-1242).
+pub(crate) type RebootstrapHook = Arc<dyn Fn() + Send + Sync>;
+
+/// The KIP-1242 identity hint for a new connection: the cluster ID and the
+/// node ID together, or neither. Kafka rejects one without the other.
+fn identity_hint(cluster: Option<&String>, node: Option<BrokerId>) -> (Option<String>, i32) {
+    match (cluster, node) {
+        (Some(cluster), Some(node)) if node >= 0 => (Some(cluster.clone()), node),
+        _ => (None, -1),
+    }
+}
+
+/// A dial the broker refused as misrouted. Retriable: the client rebootstraps
+/// and the caller retries on the new view.
+fn misrouted_error(address: &str) -> KrafkaError {
+    KrafkaError::network(std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        format!(
+            "{address} is not the broker the cluster metadata names (REBOOTSTRAP_REQUIRED); \
+             rebootstrapping"
+        ),
+    ))
 }
 
 /// Callers waiting for one dial.
@@ -228,6 +252,9 @@ pub struct ConnectionPool {
     tls_reload_handle: Mutex<Option<JoinHandle<()>>>,
     /// The next [`CoordinationSlot`] id; `0` is the data connections'.
     next_slot: std::sync::atomic::AtomicU64,
+    /// Installed by the owning metadata when its recovery strategy is
+    /// rebootstrap. Its presence also turns on the KIP-1242 identity hints.
+    rebootstrap_hook: std::sync::OnceLock<RebootstrapHook>,
 }
 
 impl ConnectionPool {
@@ -250,7 +277,14 @@ impl ConnectionPool {
             oauth_refresh_handle: Mutex::new(None),
             tls_reload_handle: Mutex::new(None),
             next_slot: std::sync::atomic::AtomicU64::new(1),
+            rebootstrap_hook: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Send identity hints on new connections and call `hook` when a broker
+    /// answers ApiVersions with `REBOOTSTRAP_REQUIRED`. The first hook wins.
+    pub(crate) fn on_rebootstrap_required(&self, hook: RebootstrapHook) {
+        let _ = self.rebootstrap_hook.set(hook);
     }
 
     /// A new member's claim on its own coordination connections.
@@ -502,25 +536,65 @@ impl ConnectionPool {
         Ok(DialStart::Wait(rx))
     }
 
-    /// Remember the first cluster across rebootstrap. Only newly dialed
-    /// connections need these hints, so the data path takes no extra lock.
+    /// Remember the first cluster across rebootstrap and the node behind
+    /// each address, and close the data connections of brokers that left.
+    /// Only newly dialed connections need the hints, so the data path takes
+    /// no extra lock.
     pub(crate) fn learn_brokers(
         &self,
         cluster: Option<&str>,
         brokers: impl Iterator<Item = (String, BrokerId)>,
     ) -> Result<()> {
-        let mut state = self.state.write();
-        if let Some(id) = cluster
-            && self.config.cluster.get_or_init(|| id.to_owned()) != id
-        {
-            return Err(KrafkaError::broker(
-                crate::error::ErrorCode::InconsistentClusterId,
-                "metadata cluster changed",
-            ));
+        let departed = {
+            let mut state = self.state.write();
+            if let Some(id) = cluster
+                && self.config.cluster.get_or_init(|| id.to_owned()) != id
+            {
+                return Err(KrafkaError::broker(
+                    crate::error::ErrorCode::InconsistentClusterId,
+                    "metadata cluster changed",
+                ));
+            }
+            state.nodes.clear();
+            state.nodes.extend(brokers);
+            Self::remove_departed(&mut state)
+        };
+        for conn in departed {
+            debug!(address = %conn.address(), "Closing the connection to a broker that left the cluster");
+            conn.close_when_idle();
         }
-        state.nodes.clear();
-        state.nodes.extend(brokers);
         Ok(())
+    }
+
+    /// Take the data connections of broker IDs no longer in `nodes` out of
+    /// the pool. An empty broker list removes nothing.
+    fn remove_departed(state: &mut PoolState) -> Vec<Arc<BrokerConnection>> {
+        if state.nodes.is_empty() {
+            return Vec::new();
+        }
+        let live: ahash::AHashSet<BrokerId> = state.nodes.values().copied().collect();
+        let gone: Vec<BrokerId> = state
+            .by_id
+            .keys()
+            .filter(|id| !live.contains(id))
+            .copied()
+            .collect();
+        let mut departed = Vec::with_capacity(gone.len());
+        for id in gone {
+            if let Some(conn) = state.by_id.remove(&id) {
+                state.by_key.retain(|(_, purpose, _), c| {
+                    *purpose != ConnectionPurpose::Data || !Arc::ptr_eq(c, &conn)
+                });
+                departed.push(conn);
+            }
+        }
+        departed
+    }
+
+    /// Forget which node each address is, as a rebootstrap does (KIP-1242):
+    /// dials to the seeds then carry no node hint. The cluster ID is kept.
+    pub(crate) fn forget_node_hints(&self) {
+        self.state.write().nodes.clear();
     }
 
     /// Dial in a task of its own, so a caller that stops waiting does not
@@ -528,15 +602,17 @@ impl ConnectionPool {
     fn spawn_dial(&self, key: PoolKey, generation: u64) {
         let state = Arc::clone(&self.state);
         let config = self.config.clone();
+        let hook = self.rebootstrap_hook.get().cloned();
         tokio::spawn(async move {
             let connect_timeout = config.connect_timeout;
             let address = key.0.clone();
-            let (cluster, node) = {
-                let s = state.read();
-                (
-                    config.cluster.get().cloned(),
-                    s.nodes.get(&address).copied().unwrap_or(-1),
+            let (cluster, node) = if hook.is_some() {
+                identity_hint(
+                    config.cluster.get(),
+                    state.read().nodes.get(&address).copied(),
                 )
+            } else {
+                (None, -1)
             };
             let result = match tokio::time::timeout(
                 connect_timeout,
@@ -545,6 +621,19 @@ impl ConnectionPool {
             .await
             {
                 Ok(Ok(conn)) => Ok(Arc::new(conn)),
+                Ok(Err(KrafkaError::Broker {
+                    code: ErrorCode::RebootstrapRequired,
+                    ..
+                })) if hook.is_some() => {
+                    info!(
+                        address = %address,
+                        "Broker reports a misrouted connection (REBOOTSTRAP_REQUIRED); rebootstrapping"
+                    );
+                    if let Some(hook) = &hook {
+                        hook();
+                    }
+                    Err(misrouted_error(&address))
+                }
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(KrafkaError::timeout(format!(
                     "connection to {address} was not established within {connect_timeout:?}"
@@ -1328,6 +1417,105 @@ mod tests {
             &pool.get_coordinator_connection(&addr, &c).await.unwrap()
         ));
         assert!(pool.state.read().fallback_warned);
+    }
+
+    /// KIP-1242 hints travel as a pair or not at all: Kafka 4.4 answers
+    /// `INVALID_REQUEST` to a cluster ID without a node ID.
+    #[test]
+    fn the_identity_hint_is_the_pair_or_nothing() {
+        let cluster = "c".to_string();
+        assert_eq!(
+            identity_hint(Some(&cluster), Some(7)),
+            (Some("c".into()), 7)
+        );
+        assert_eq!(identity_hint(Some(&cluster), None), (None, -1));
+        assert_eq!(identity_hint(Some(&cluster), Some(-1)), (None, -1));
+        assert_eq!(identity_hint(None, Some(7)), (None, -1));
+        assert_eq!(identity_hint(None, None), (None, -1));
+    }
+
+    /// Without a rebootstrap hook (recovery strategy `None`) no hint is sent,
+    /// and a broker's `REBOOTSTRAP_REQUIRED` reaches the caller unchanged.
+    /// With one, the dial fails retriably and the hook runs once.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn rebootstrap_required_is_retriable_only_with_a_hook() {
+        use crate::testing::{ApiKey, Control, FakeBroker};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let broker = FakeBroker::start().await.unwrap();
+        broker.on(ApiKey::ApiVersions, |_| {
+            Control::Error(ErrorCode::RebootstrapRequired)
+        });
+        let addr = broker.bootstrap_servers();
+
+        let pool = ConnectionPool::new(ConnectionConfig::default());
+        let err = pool.get_connection(&addr).await.err().unwrap();
+        assert!(
+            matches!(
+                err,
+                KrafkaError::Broker {
+                    code: ErrorCode::RebootstrapRequired,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = ConnectionPool::new(ConnectionConfig::default());
+        let counted = Arc::clone(&calls);
+        pool.on_rebootstrap_required(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let err = pool.get_connection(&addr).await.err().unwrap();
+        assert!(err.is_retriable(), "{err:?}");
+        assert!(err.to_string().contains("REBOOTSTRAP_REQUIRED"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(pool.state.read().by_key.is_empty(), "never pooled");
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .all(|r| r.api_key == ApiKey::ApiVersions)
+        );
+    }
+
+    /// A broker that leaves the metadata loses its data connection; the
+    /// others keep theirs.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn a_departed_broker_loses_its_connection() {
+        let broker = crate::testing::FakeBroker::start_cluster(3).await.unwrap();
+        let addr = |id: i32| broker.broker_addr(id).unwrap().to_string();
+        let pool = ConnectionPool::new(ConnectionConfig::default());
+        let all = || (0..3).map(|id| (addr(id), id));
+        pool.learn_brokers(Some("krafka-fake-cluster"), all())
+            .unwrap();
+        let mut conns = Vec::new();
+        for id in 0..3 {
+            conns.push(pool.get_connection_by_id(id, &addr(id)).await.unwrap());
+        }
+        assert_eq!(pool.metrics().active_connections, 3);
+
+        pool.learn_brokers(
+            Some("krafka-fake-cluster"),
+            all().filter(|(_, id)| *id != 1),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while conns[1].is_alive() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the departed broker's connection closes");
+        assert!(conns[0].is_alive() && conns[2].is_alive());
+        assert_eq!(pool.metrics().active_connections, 2);
+        let s = pool.state.read();
+        assert!(!s.by_id.contains_key(&1));
+        assert!(s.by_id.contains_key(&0) && s.by_id.contains_key(&2));
+        assert!(!s.by_key.values().any(|c| Arc::ptr_eq(c, &conns[1])));
     }
 
     /// A successful dial clears the address's backoff state.

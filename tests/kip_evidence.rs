@@ -96,6 +96,8 @@ fn evidence() {
     let _ = krafka::Kafka::rebootstrap;
     // KIP-899
     let _ = krafka::KafkaBuilder::metadata_recovery_strategy;
+    // KIP-909
+    let _ = krafka::KafkaBuilder::bootstrap_resolve_timeout;
     // KIP-932
     { use krafka::share_consumer::ShareConsumer as _; }
     // KIP-932
