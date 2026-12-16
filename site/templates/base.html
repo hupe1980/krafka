@@ -8,6 +8,9 @@
 {%- set is_home = current_url is defined and current_url == get_url(path='@/_index.md') -%}
 {%- if is_home -%}
   {%- set page_title = section.title -%}
+{%- elif page is defined and page.extra.seo_title -%}
+  {#- `extra.seo_title` names the search intent; `title` stays short for the sidebar. -#}
+  {%- set page_title = page.extra.seo_title ~ " · krafka" -%}
 {%- elif page is defined and page.title -%}
   {%- set page_title = page.title ~ " · krafka Rust Kafka client" -%}
 {%- elif section is defined and section.title -%}
@@ -61,8 +64,10 @@
   "description": {{ config.description | json_encode | safe }},
   "url": {{ config.base_url | json_encode | safe }},
   "codeRepository": {{ config.extra.repo | json_encode | safe }},
-  "programmingLanguage": "Rust",
-  "runtimePlatform": "Rust",
+  "programmingLanguage": ["Rust", "Python"],
+  "runtimePlatform": ["Tokio", "CPython"],
+  "keywords": "Apache Kafka, Rust, Tokio, Python, asyncio, Kafka client, KIP-848, exactly-once, share groups",
+  "sameAs": ["https://crates.io/crates/krafka", "https://pypi.org/project/krafka/", "https://docs.rs/krafka"],
   "license": ["https://opensource.org/licenses/MIT", "https://opensource.org/licenses/Apache-2.0"],
   "softwareVersion": {{ config.extra.version | json_encode | safe }},
   "downloadUrl": "https://crates.io/crates/krafka",
