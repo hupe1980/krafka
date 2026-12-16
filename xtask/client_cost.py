@@ -13,9 +13,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-NORMAL = (100, 1, "balanced", "normal")
-STRESS = (100, 32, "hot", "stress")
-SLOW = (*STRESS[:3], "slow")
+# (record bytes, partitions, distribution, mode, codec, request bytes)
+NORMAL = (100, 1, "balanced", "normal", "none", "default")
+STRESS = (100, 32, "hot", "stress", "none", "default")
+SLOW = (100, 32, "hot", "slow", "none", "default")
+# Compressed requests: one 16 KiB record each, or 1 MiB batches of them.
+COMPRESSED = [(16384, 1, "balanced", "normal", codec, request)
+              for codec in ("lz4", "zstd") for request in ("16k", "1m")]
+SAMPLES = {"default": 500, "16k": 500, "1m": 4096}
 
 
 def require(ok, message):
@@ -32,7 +37,7 @@ def percentiles(ns):
 def summarize(data):
     n = data["offered"]
     samples = data["samples"]
-    require(n == data["completed"] == data["verified"] == len(samples) == 500,
+    require(n == data["completed"] == data["verified"] == len(samples) and n in (500, 4096),
             "offered, delivered, stored and sampled totals must agree")
     offsets = set()
     queue, latency, admission, events = [], [], [], []
@@ -84,7 +89,7 @@ def main():
         controls()
         return
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", "client_cost",
-                    "--features", "test-broker"], check=True, cwd=ROOT)
+                    "--features", "test-broker,zstd"], check=True, cwd=ROOT)
     binary = TARGET / "release/examples/client_cost"
     manifest = dict(revision=command("git", "rev-parse", "HEAD"),
                     dirty=bool(command("git", "status", "--porcelain")),
@@ -93,12 +98,14 @@ def main():
                     architecture=platform.machine(), cpus=os.cpu_count(), client_threads=1,
                     host_id=hashlib.sha256(platform.node().encode()).hexdigest()[:12],
                     broker="two loopback fake nodes, separate process", broker_workers=2,
-                    logging="off", acks="all", idempotent=True, compression="none", linger_ms=1,
+                    logging="off", acks="all", idempotent=True,
                     sample_columns=["id", "scheduled_ns", "start_ns", "enqueued_ns",
                                     "completion_ns", "partition", "offset"])
     cases = [NORMAL, STRESS, SLOW]
     if suite == "matrix":
-        cases = list(itertools.product([100, 16384], [1, 32], ["balanced", "hot"], ["normal"])) + [STRESS, SLOW]
+        cases = [(*c, "none", "default") for c in
+                 itertools.product([100, 16384], [1, 32], ["balanced", "hot"], ["normal"])]
+        cases += COMPRESSED + [STRESS, SLOW]
     if suite == "noise":
         cases = [NORMAL] * 20
     output = TARGET / f"client-cost-{suite}-{time.time_ns()}.jsonl"
@@ -109,11 +116,15 @@ def main():
         for i, case in enumerate(cases):
             config = dict(manifest, suite=suite, run=i, payload_bytes=case[0],
                           partitions=case[1], distribution=case[2], mode=case[3],
+                          compression=case[4], request=case[5],
+                          batch_size={"default": None, "16k": 16384, "1m": 1 << 20}[case[5]],
+                          linger_ms=100 if case[5] == "1m" else 1,
                           delay_ms=20 if case == SLOW else 0)
             try:
-                raw = subprocess.check_output([binary, *map(str, case)], timeout=40)
+                raw = subprocess.check_output([binary, *map(str, case)], timeout=120)
                 data = json.loads(raw)
                 require(data["rate"] == (5000 if case[3] == "normal" else 20000), "rate mismatch")
+                require(data["offered"] == SAMPLES[case[5]], "sample count mismatch")
                 if case[1:3] == (1, "balanced"):
                     require(set(data["consume"]) == {"poll", "recv", "identity", "copy", "typed",
                                                     "cold", "cancel", "seek"}, "missing consumer pass")
@@ -128,7 +139,8 @@ def main():
             print(f"{i:2} {case} {data['completed']}/{data['offered']} "
                   f"{summary['achieved_rps']:.0f}/{data['rate']} records/s "
                   f"p99 {summary['latency_us']['p99']:.0f} µs, queue {summary['queue_us']['p99']:.0f} µs "
-                  f"CPU {data['cpu_ns_per_record']/1000:.2f} µs/record", flush=True)
+                  f"CPU {data['cpu_ns_per_record']/1000:.2f} µs/record, "
+                  f"{data['records_per_batch']:.1f} records/batch", flush=True)
     print(f"Suite elapsed {time.monotonic()-start:.2f} s")
     if suite == "noise":
         for key in ["cpu_ns_per_record", "achieved_rps"]:

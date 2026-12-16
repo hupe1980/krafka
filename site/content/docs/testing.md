@@ -968,5 +968,5 @@ For contributors. `just ci` is the local gate; each of its recipes is a job in
 | `just broker-record` | Refresh the [broker operation matrix](@/docs/protocol.md#tested-broker-operations) across the pinned Docker listeners. Run `just claims-check` to validate it offline. | recording is local, probes run in CI |
 | `just mutants`, `just mutants-diff origin/main` | cargo-mutants over sequence arithmetic, the in-flight barrier, varint codecs and fetch sessions; `mutants-diff` for a branch's changes. `--re <fn>` scopes a run to one function | local only |
 | `just client-cost` | Scheduled client workload with independent broker verification | local Unix |
-| `just bench-check` | Send- and consume-path regression against a saved baseline | local only |
+| `just bench-check`, `just bench-calibrate` | Send- and consume-path regression, including compressed, wide, header-heavy, TLS and typed shapes, against a baseline from another revision; calibration measures the host's noise and proves a planted 15 % slowdown fails | local only |
 | `just ci-job-parity` | Every workflow job is inside `CI` or declared non-blocking | yes |

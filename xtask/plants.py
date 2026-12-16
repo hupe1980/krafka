@@ -101,6 +101,10 @@ PLANTS = {
     "auto-fallback": Plant("kip848_coordinator_move", "an_auto_member_fails_rather_than_switch_protocol_when_its_coordinator_loses_kip848", "never failed after its coordinator lost KIP-848"),
 }
 
+# Applied by `xtask/bench_check.py calibrate`, not by this script: 15 % more
+# work per benchmark iteration, which the regression gate must catch.
+CALIBRATION_ONLY = {"gate-slowdown"}
+
 
 def cargo_test(copy: Path, env: dict[str, str], plant: Plant) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -186,7 +190,7 @@ def main() -> int:
         print(f"unknown plant(s): {unknown}; known: {list(PLANTS)}", file=sys.stderr)
         return 2
     patches = {p.stem for p in PATCHES.glob("*.patch")}
-    if strays := sorted(patches - set(PLANTS)):
+    if strays := sorted(patches - set(PLANTS) - CALIBRATION_ONLY):
         print(f"patches without an entry in PLANTS: {strays}", file=sys.stderr)
         return 2
     seeds = os.environ.get("KRAFKA_SIM_SEEDS", DEFAULT_SEEDS)

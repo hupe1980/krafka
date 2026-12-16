@@ -1,0 +1,12 @@
+diff -ruN a/benches/gate/mod.rs b/benches/gate/mod.rs
+--- a/benches/gate/mod.rs
++++ b/benches/gate/mod.rs
+@@ -31,7 +31,7 @@
+ ///
+ /// Zero here. The calibration run applies `tests/plants/gate-slowdown.patch`
+ /// in a scratch copy to set it to 0.15 and checks that the gate fails.
+-pub const PLANTED_SLOWDOWN: f64 = 0.0;
++pub const PLANTED_SLOWDOWN: f64 = 0.15;
+ 
+ /// Records per iteration in every shape.
+ pub const RECORDS: usize = 4096;

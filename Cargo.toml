@@ -160,18 +160,18 @@ harness = false
 required-features = ["internal"]
 
 # End-to-end send path against the fake broker: a krafka-vs-krafka regression
-# gate, not a quotable benchmark.
+# gate, not a quotable benchmark. `zstd` for the Zstd shape's encoder.
 [[bench]]
 name = "send_path"
 harness = false
-required-features = ["test-broker"]
+required-features = ["test-broker", "zstd"]
 
 # End-to-end consume path (`poll`, `recv`) against the fake broker; the same
 # krafka-vs-krafka gate as `send_path`.
 [[bench]]
 name = "consume_path"
 harness = false
-required-features = ["test-broker"]
+required-features = ["test-broker", "zstd"]
 
 # CPU time per record on the send path, with and without a log subscriber:
 # a krafka-vs-krafka measurement against the fake broker, not a gate.

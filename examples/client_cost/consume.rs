@@ -1,5 +1,5 @@
 //! Replay an identical log through each consumer path.
-use super::{COUNT, Case, Kafka, Meter, TOPIC};
+use super::{Case, Kafka, Meter, TOPIC};
 use bytes::Bytes;
 use krafka::{
     Headers, Result,
@@ -38,7 +38,7 @@ impl TypedDeserializer for &Lookup {
 
 pub(super) async fn measure(kafka: &Kafka, c: Case) -> Value {
     let mut report = json!({});
-    let mut expected = Vec::with_capacity(COUNT);
+    let mut expected = Vec::with_capacity(c.count);
     for mode in [
         "poll", "recv", "identity", "copy", "typed", "cold", "cancel", "seek",
     ] {
@@ -55,7 +55,7 @@ pub(super) async fn measure(kafka: &Kafka, c: Case) -> Value {
         // Verify a complete warm pass before timing. The broker separately
         // reconciles every ID against the producer's delivery metadata.
         let mut count = 0;
-        while count < COUNT {
+        while count < c.count {
             for r in consumer.poll(wait).await.unwrap() {
                 let value = r.value.unwrap();
                 assert_eq!(r.offset, count as i64);
@@ -100,7 +100,7 @@ pub(super) async fn measure(kafka: &Kafka, c: Case) -> Value {
             assert!(value == expected[i]);
             i
         };
-        while n < COUNT {
+        while n < c.count {
             if mode == "recv" {
                 let r = typed.consumer().recv().await.unwrap().unwrap();
                 assert_eq!(check(r.offset, r.value.unwrap()), n);
@@ -117,7 +117,7 @@ pub(super) async fn measure(kafka: &Kafka, c: Case) -> Value {
                 n += 1;
             }
         }
-        assert_eq!(n, COUNT);
+        assert_eq!(n, c.count);
         let mut stats = meter.finish(n);
         if let Some((during, after, seek)) = retained {
             if let Some(bytes) = seek {
