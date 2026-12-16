@@ -149,6 +149,13 @@ impl<'a, K: ?Sized, V: ?Sized> TypedRecord<'a, K, V> {
         self
     }
 
+    /// Replace the headers set so far. The serializers' headers still come
+    /// after them.
+    pub fn headers(mut self, headers: crate::Headers) -> Self {
+        self.headers = headers;
+        self
+    }
+
     /// Send to this partition instead of the partitioner's choice.
     pub fn partition(mut self, partition: PartitionId) -> Self {
         self.partition = Some(partition);

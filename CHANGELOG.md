@@ -101,6 +101,9 @@ not a complete record.
 - Guides: Troubleshooting, Production Checklist, a concurrent-processing
   recipe (`examples/concurrent`) and a Kubernetes shutdown recipe.
 
+- `Record::headers` and `TypedRecord::headers` set the whole header list,
+  such as one a schema-registry encoder filled.
+
 - `Consumer::group_protocol()` reports the protocol a consumer runs.
 
 - Classic `JoinGroup` and `LeaveGroup` tell the broker why (KIP-800).

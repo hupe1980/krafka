@@ -280,7 +280,12 @@ fn concurrent_processing_and_typed_records_are_reachable() {
             .partition(0)
             .timestamp(0);
         let _ = record.send().await?;
-        let _ = typed.record("t").enqueue().await?.await?;
+        let _ = typed
+            .record("t")
+            .headers(krafka::Headers::new())
+            .enqueue()
+            .await?
+            .await?;
         Ok(())
     }
 }

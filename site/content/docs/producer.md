@@ -278,6 +278,20 @@ let record = Record::new("events", b"payload".to_vec())
     .null_header("X-Flag");            // null, not zero-length
 ```
 
+`headers(list)` replaces the whole list in one step, for headers filled
+elsewhere, such as by a schema-registry encoder or copied from a consumed
+record:
+
+```rust,compile
+use krafka::producer::Record;
+
+let mut headers = krafka::Headers::new();
+headers.push(("X-Source".into(), Some("api".into())));
+let record = Record::new("events", b"payload".to_vec())
+    .key("order-1")
+    .headers(headers);
+```
+
 On the read side, `ConsumerRecord::is_tombstone()` classifies a record and
 [`CompactedTable`](@/docs/consumer.md) applies the semantics — the key is
 removed from the table and reported as a `TableChange` with `is_delete()`.

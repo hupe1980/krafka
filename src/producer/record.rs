@@ -164,6 +164,22 @@ impl Record {
         self
     }
 
+    /// Replace the headers with `headers`, for a list filled elsewhere, such
+    /// as by a schema-registry encoder.
+    ///
+    /// ```
+    /// use krafka::{Headers, Record};
+    ///
+    /// let mut headers = Headers::new();
+    /// headers.push(("trace".into(), Some("abc".into())));
+    /// let record = Record::new("orders", "v").key("order-1").headers(headers);
+    /// assert_eq!(record.headers.len(), 1);
+    /// ```
+    pub fn headers(mut self, headers: crate::Headers) -> Self {
+        self.headers = headers;
+        self
+    }
+
     /// Get the key as a string (if valid UTF-8).
     #[inline]
     pub fn key_str(&self) -> Option<&str> {
