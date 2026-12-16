@@ -166,6 +166,9 @@ not a complete record.
   Consumed header keys are no longer copied: 16 headers cost one allocation
   per record instead of 18.
 
+- Splitting a batch the broker rejects as too large moves its records
+  instead of copying them.
+
 ### Fixed
 
 - A failed token or AWS credential refresh no longer fails a connection while

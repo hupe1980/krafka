@@ -12,7 +12,7 @@ slug_id = "performance"
 | Command | What it measures |
 |---------|------------------|
 | `just bench` | The criterion suite in `benches/`: varints, CRC32C, murmur2, record-batch encode/decode, compression, the partitioners, and the send and consume paths against `krafka::testing::FakeBroker` |
-| `cargo bench --bench send_cpu --features test-broker` | Process CPU time per enqueued record, including the in-process broker, with and without an INFO log subscriber |
+| `cargo bench --bench send_cpu --features test-broker` | Process CPU time per enqueued record, including the in-process broker, with and without an INFO log subscriber. `KRAFKA_SEND_CPU_COMPRESSION` (`none`, `gzip`, `snappy`, `lz4`, `zstd`) and `KRAFKA_SEND_CPU_BATCH_SIZE` (bytes) set the codec and `batch_size`; `zstd` needs `--features test-broker,zstd` |
 | `just bench-baseline` | Saves the baseline for `bench-check` with a manifest; run it on a clean known-good commit |
 | `just bench-check` | Compares `benches/send_path.rs` and `benches/consume_path.rs` against the baseline; fails when a gated measurement regresses by more than 10 % with a confidence interval excluding zero. It never overwrites the baseline |
 | `just bench-calibrate` | Ten identical-build pairs and five runs with a planted 15 % slowdown, to decide which cases this host can gate |
@@ -242,7 +242,10 @@ Measured by `tests/record_decode_allocations.rs`:
   the frame, reserved when its length prefix arrives.
 - **Producer record pipeline**: `Record` key and value use `Bytes`, so
   batching clones the reference count instead of copying data. The encoded
-  batch is copied once into the request frame.
+  batch is copied into the request body, and the body into the request frame.
+  A retry resends the encoded batch without encoding or compressing it again;
+  a batch restamped after an epoch bump is encoded again. Splitting a batch
+  the broker rejects as too large moves its records instead of copying them.
 
 ## Batch Optimization
 
