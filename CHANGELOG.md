@@ -53,6 +53,13 @@ not a complete record.
 
 ### Added
 
+- Python bindings: the `krafka` package on PyPI, an asyncio API over this
+  crate with `Producer` (`send`, `enqueue`, `send_many`),
+  `TransactionalProducer`, `Consumer` (`async for`, `poll`, `commit`),
+  `AdminClient` for topics, a `KafkaError` hierarchy, configuration by Kafka
+  property name and `krafka.testing.FakeBroker`. One abi3 wheel per platform
+  for CPython 3.11 and later.
+
 - `sasl.oauthbearer.assertion.file` configures a client assertion, or with
   `JwtBearerJwtRetriever` the jwt-bearer grant; `bootstrap.resolve.timeout.ms`
   maps to `KafkaBuilder::bootstrap_resolve_timeout`.

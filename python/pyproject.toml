@@ -1,0 +1,74 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "krafka"
+# From python/Cargo.toml: the version and the readme. A static readme would resolve to the
+# crate's README.md when a wheel is built from the sdist.
+dynamic = ["version", "readme"]
+description = "Asyncio Apache Kafka client backed by Rust: producer, transactions, consumer groups, admin and an in-process fake broker"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+# Copies of the repository's files (`just python` checks they are identical).
+license-files = ["licenses/*"]
+authors = [{ name = "hupe1980" }]
+keywords = ["kafka", "asyncio", "async", "streaming", "messaging"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://hupe1980.github.io/krafka/"
+Documentation = "https://hupe1980.github.io/krafka/docs/python/"
+Repository = "https://github.com/hupe1980/krafka"
+Changelog = "https://github.com/hupe1980/krafka/blob/main/CHANGELOG.md"
+Issues = "https://github.com/hupe1980/krafka/issues"
+
+[tool.maturin]
+module-name = "krafka._native"
+features = ["pyo3/extension-module"]
+locked = true
+# A locally built extension or bytecode must never reach a wheel or the sdist.
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.so", "**/*.pyd", "**/*.dylib"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --strict-config"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "RUF", "ASYNC"]
+# `poll(timeout)` and `close(timeout)` bound work inside the client, as in Kafka's own API.
+ignore = ["ASYNC109"]
+
+[tool.mypy]
+strict = true
+
+# `just python`: build, test, type-check.
+[dependency-groups]
+dev = [
+    "maturin>=1.16,<2",
+    "mypy>=1.18",
+    "pytest>=8.4",
+    "ruff>=0.13",
+]
+
+[tool.uv]
+# Rebuild when the Rust sources change, not only this file.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }, { file = "../Cargo.toml" }, { file = "../src/**/*.rs" }]

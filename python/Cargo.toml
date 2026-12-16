@@ -1,0 +1,38 @@
+[package]
+name = "krafka-python"
+# Kept equal to the root package's version (`just version-check`).
+version = "0.35.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The Python package krafka: the crate behind a typed asyncio module"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hupe1980/krafka"
+# The PyPI description (`readme` is dynamic in pyproject.toml: a static one would resolve to
+# the crate's README.md when a wheel is built from the sdist).
+readme = "README.md"
+publish = false
+
+[lib]
+name = "krafka_python"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one wheel per platform for every CPython from 3.11.
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+# The wheel's features: every codec, OIDC, encrypted client keys, the platform's root
+# certificates and the fake broker. `aws-msk` and `rustls-aws-lc-rs` need CMake and stay out.
+krafka = { path = "..", features = ["zstd", "oauth-oidc", "tls-encrypted-keys", "native-tls-roots", "test-broker"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1.11.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

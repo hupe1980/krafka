@@ -65,7 +65,7 @@ def own_rules(root: Path) -> list[str]:
         name = path.name
         for m in USES.finditer(text):
             ref = m.group(1)
-            if ref.startswith("./") or ref.startswith("docker://"):
+            if ref.startswith(("./", "$/", "docker://")):
                 continue
             if not re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", ref):
                 line = text.count("\n", 0, m.start()) + 1
@@ -132,7 +132,7 @@ def self_test() -> int:
             "artipacked",
         ),
         "registry token secret": (
-            "publish.yml", lambda t: t.replace("${{ steps.auth.outputs.token }}", "${{ secrets.CARGO_REGISTRY_TOKEN }}", 1),
+            "release.yml", lambda t: t.replace("${{ steps.auth.outputs.token }}", "${{ secrets.CARGO_REGISTRY_TOKEN }}", 1),
             "CARGO_REGISTRY_TOKEN",
         ),
     }

@@ -17,7 +17,8 @@ enumerate every location that declares krafka's version and require it to equal
 
   1. `Cargo.lock` and every nested lockfile (`fuzz/Cargo.lock`, …) — the
      resolved version of the `krafka` package itself, not its dependencies.
-  2. `site/zola.toml`'s `extra.version`, which the docs footer renders.
+  2. `site/zola.toml`'s `extra.version`, which the docs footer renders, and
+     `python/Cargo.toml`'s version, which is the PyPI package's.
   3. Every `krafka = "X"` / `krafka = { version = "X", … }` dependency snippet
      in Markdown and in `//!` doc comments — the lines a reader copies.
 
@@ -86,6 +87,17 @@ def main() -> int:
         if site_version != expected:
             errors.append(
                 f"site/zola.toml  extra.version is {site_version!r}, "
+                f"but Cargo.toml says {expected!r}"
+            )
+
+    # The Python package's version is its crate's (maturin reads it).
+    python = ROOT / "python" / "Cargo.toml"
+    if python.exists():
+        python_version = tomllib.loads(python.read_text())["package"].get("version")
+        checked += 1
+        if python_version != expected:
+            errors.append(
+                f"python/Cargo.toml  version is {python_version!r}, "
                 f"but Cargo.toml says {expected!r}"
             )
 

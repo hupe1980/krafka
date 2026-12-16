@@ -361,6 +361,27 @@ The default producer moves keyless traffic away from a lost leader as soon
 as metadata reflects the change. Keys retain Java-compatible placement across
 all partitions.
 
+## 🐍 Python
+
+The [`krafka` package on PyPI](https://pypi.org/project/krafka/) puts this client behind an
+asyncio API: one abi3 wheel per platform, no C library to install, typed, with the fake broker
+for tests.
+
+```python
+import krafka
+
+async with krafka.Producer({"bootstrap.servers": "localhost:9092"}) as producer:
+    await producer.send("orders", b"payload", key=b"order-1")
+
+config = {"bootstrap.servers": "localhost:9092", "group.id": "billing"}
+async with krafka.Consumer(config, topics=["orders"]) as consumer:
+    async for record in consumer:
+        print(record.offset, record.value)
+```
+
+It covers the producer, transactions, the consumer and topic administration, configured by
+Kafka property name. See the [Python guide](https://hupe1980.github.io/krafka/docs/python/).
+
 ## Status
 
 krafka is pre-1.0: a minor release may change the API. Every change is in
@@ -460,7 +481,7 @@ Release history: **[CHANGELOG.md](CHANGELOG.md)**
 | [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/) | [Consumer](https://hupe1980.github.io/krafka/docs/consumer/) | [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/) | [Metrics](https://hupe1980.github.io/krafka/docs/metrics/) | [Architecture](https://hupe1980.github.io/krafka/docs/architecture/) |
 | [Configuration](https://hupe1980.github.io/krafka/docs/configuration/) | [Share Consumer](https://hupe1980.github.io/krafka/docs/share-consumer/) | [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/) | [Performance](https://hupe1980.github.io/krafka/docs/performance/) | [Project and Support](https://hupe1980.github.io/krafka/docs/governance/) |
 | [Upgrading to 0.35](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Testing](https://hupe1980.github.io/krafka/docs/testing/) | |
-| [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | | | [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/) | |
+| [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | [Python](https://hupe1980.github.io/krafka/docs/python/) | | [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/) | |
 | | | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
 
 krafka is pre-1.0: a **minor** release may carry breaking changes, and each

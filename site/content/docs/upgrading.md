@@ -1,6 +1,6 @@
 +++
 title = "Upgrading to 0.36"
-description = "Upgrade a Rust Kafka application from krafka 0.35 to 0.36: the automatic group protocol, unsigned consumer sizes, the typed record builder and configuration by Kafka property name."
+description = "Upgrade from krafka 0.35 to 0.36: the automatic group protocol, unsigned consumer sizes, the typed record builder and Kafka property names."
 weight = 22
 
 [extra]

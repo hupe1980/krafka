@@ -27,7 +27,8 @@ For every Markdown file under `site/content/`:
      or re-exports.
   2. `.method(` at the start of a line — a builder-chain or receiver call. The
      name must be a function the crate defines, or be in ALLOWLIST.
-  3. Any mention at all — prose or code — of a name in REMOVED.
+  3. Any mention at all — prose or code — of a name in REMOVED, outside the
+     upgrade guide, whose before-and-after tables name them on purpose.
 
 Rule 3 exists because rules 1 and 2 both missed a stale `max_in_flight` in the
 producer guide's prose: it was inside backticks with no `.` and no `(`, so
@@ -152,6 +153,9 @@ def main() -> int:
             if m.group(1) not in defined:
                 failures.append((rel, m.group(1), text[: m.start()].count("\n") + 1))
 
+        # The upgrade guide names removed APIs next to their replacements.
+        if doc.name == "upgrading.md":
+            continue
         for m in removed_pattern.finditer(text):
             failures.append((rel, m.group(1), text[: m.start()].count("\n") + 1))
 
