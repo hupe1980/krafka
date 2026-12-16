@@ -10,7 +10,7 @@ use crate::{Headers, Offset, PartitionId, Timestamp};
 /// A record consumed from Kafka.
 #[non_exhaustive]
 #[must_use = "contains data consumed from Kafka"]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConsumerRecord<K = Bytes, V = Bytes> {
     /// Topic name, shared by every record of the topic in one fetch.
     pub topic: Arc<str>,
@@ -36,6 +36,27 @@ pub struct ConsumerRecord<K = Bytes, V = Bytes> {
     /// How many times a share group delivered this record (KIP-932); `None`
     /// for records from a [`Consumer`](super::Consumer).
     pub delivery_count: Option<i16>,
+    /// The partition's assignment window at delivery: its position version,
+    /// which changes on every (re)assignment, seek and truncation. `0` for a
+    /// record no consumer delivered. Read by [`OffsetTracker`](super::OffsetTracker).
+    pub(crate) window: u64,
+}
+
+impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for ConsumerRecord<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerRecord")
+            .field("topic", &self.topic)
+            .field("partition", &self.partition)
+            .field("offset", &self.offset)
+            .field("timestamp", &self.timestamp)
+            .field("timestamp_type", &self.timestamp_type)
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .field("headers", &self.headers)
+            .field("leader_epoch", &self.leader_epoch)
+            .field("delivery_count", &self.delivery_count)
+            .finish()
+    }
 }
 
 impl ConsumerRecord {
@@ -58,6 +79,7 @@ impl ConsumerRecord {
             headers: Headers::new(),
             leader_epoch: None,
             delivery_count: None,
+            window: 0,
         }
     }
 
@@ -77,6 +99,7 @@ impl ConsumerRecord {
             headers: self.headers,
             leader_epoch: self.leader_epoch,
             delivery_count: self.delivery_count,
+            window: self.window,
         }
     }
 }

@@ -5025,10 +5025,12 @@ async fn a_serializer_failure_rejects_the_record_before_the_producer() {
     let interceptor = std::sync::Arc::new(RecordingInterceptor::default());
     let producer = producer_with(&broker, &interceptor).await;
     let typed: crate::producer::TypedProducer<str, str> =
-        crate::producer::TypedProducer::new(producer, crate::serdes::StringSerializer, Failing);
+        crate::producer::TypedProducer::new(producer, crate::serdes::Utf8, Failing);
 
     let error = typed
-        .send("events", None, Some("v"))
+        .record("events")
+        .value("v")
+        .send()
         .await
         .expect_err("the serializer must reject the record");
     assert!(matches!(

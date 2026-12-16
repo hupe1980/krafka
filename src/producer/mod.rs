@@ -29,7 +29,7 @@ pub use transaction::{
     PreparedTxnState, TopicPartitionOffset, TransactionOutcome, TransactionState,
     TransactionVersion, TransactionalProducer,
 };
-pub use typed::TypedProducer;
+pub use typed::{TypedProducer, TypedRecord};
 
 use std::sync::Arc;
 use std::time::Duration;

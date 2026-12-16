@@ -22,19 +22,7 @@ not a complete record.
 - `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
   return a `FaultHandle`.
 
-- Consumer and share-consumer sizes take `usize`; `max_buffered_records` takes
-  `Option<usize>`. Replace `max_poll_records(-1)` with
-  `max_poll_records(usize::MAX)` and `max_buffered_records(0)` with
-  `max_buffered_records(None)`. Zero, where it would stall, and byte sizes
-  above `i32::MAX` fail at build time.
-- `AuthConfig::from_env` is removed; `Kafka::builder_from_env()` reads the same
-  variables as properties. `KAFKA_SASL_OAUTHBEARER_TOKEN` and
-  `KAFKA_SSL_SNI_HOSTNAME` are no longer read.
 
-- `create_topics` returns `Result<CreatedTopic>` per topic, with the topic ID,
-  partition count, replication factor and effective configs (KIP-525).
-  Replace `Ok(())` with `Ok(_)` or read the fields. CreateTopics needs v5,
-  which every supported broker serves.
 
 ### Added
 
@@ -55,19 +43,7 @@ not a complete record.
   cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
   versions recorded from Kafka 3.9.0 or 4.0.0.
 
-- `KafkaBuilder::bootstrap_resolve_timeout` (KIP-909): `connect` waits for a
-  bootstrap name that does not resolve yet, then fails naming the seeds.
 
-- Configure every builder by Kafka property name: `Properties` (from a
-  `client.properties` file, text or `KAFKA_*` variables),
-  `Kafka::builder_from_properties`, and `set` and `properties` on
-  `KafkaBuilder`, `ProducerBuilder`, `ConsumerBuilder`, `ShareConsumerBuilder`
-  and `AdminClient`. Unknown keys name the closest supported key; no error
-  repeats a value.
-
-- Add and remove KRaft controller voters with `AdminClient::add_raft_voter`
-  and `AdminClient::remove_raft_voter` (KIP-853). A change is never re-sent
-  after a lost reply. `QuorumListener::new` builds an endpoint.
 
 ### Fixed
 

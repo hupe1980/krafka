@@ -6,5 +6,5 @@ mod commit;
 mod reset;
 mod validate;
 
-pub(super) use commit::CommitRequestOffsets;
+pub(super) use commit::{CommitRequestOffsets, Committer};
 pub(super) use reset::needs_metadata_refresh;

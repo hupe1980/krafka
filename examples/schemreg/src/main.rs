@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use krafka::producer::TypedProducer;
-use krafka::serdes::{Serializer, StringSerializer, TypedDeserializer};
+use krafka::serdes::{Raw, Serializer, TypedDeserializer, Utf8};
 use krafka::testing::FakeBroker;
 use krafka::{Headers, Kafka, KrafkaError};
 use schemreg::{
@@ -140,12 +140,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         encoder.prepare("orders", EncodeTarget::Value).await?;
         let producer = TypedProducer::new(
             kafka.producer().build().await?,
-            StringSerializer,
+            Utf8,
             AvroValue { encoder, header },
         );
         for quantity in quantities {
             let order = Order { quantity };
-            let _ = producer.send("orders", Some("id"), Some(&order)).await?;
+            let _ = producer.record("orders").key("id").value(&order).send().await?;
         }
         producer.close().await?;
     }
@@ -180,7 +180,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     consumer.seek("orders", 0, 0).await?;
 
     let before = registry.lookups.load(Ordering::Relaxed);
-    let orders = consumer.typed(Ok, Orders(AvroSchemaDecoder::new(registry.clone())));
+    let orders = consumer.typed(Raw, Orders(AvroSchemaDecoder::new(registry.clone())));
     for offset in 0..4 {
         let record = tokio::time::timeout(Duration::from_secs(10), orders.recv())
             .await??

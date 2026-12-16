@@ -399,6 +399,7 @@ docs-test:
     cargo run --locked --example fake_broker --features test-broker
     cargo run --locked --example recovery --features test-broker
     cargo run --locked --example producer_page --features test-broker
+    cargo run --locked --example concurrent --features test-broker
     cargo run --locked --manifest-path examples/schemreg/Cargo.toml --target-dir target
 
 # Build the documentation site into site/public. Zola fails on a broken

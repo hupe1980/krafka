@@ -39,6 +39,7 @@ mod rebalance;
 mod record;
 mod state;
 mod stream;
+mod tracker;
 mod typed;
 
 pub mod compacted;
@@ -58,6 +59,7 @@ pub use rebalance::{ConsumerRebalanceListener, NoOpRebalanceListener};
 pub(crate) use record::headers_from_wire;
 pub use record::{ConsumerRecord, TimestampType, TopicPartition};
 pub use stream::ConsumerStream;
+pub use tracker::{InFlight, OffsetTracker};
 pub use typed::TypedConsumer;
 
 use std::sync::Arc;
@@ -135,6 +137,22 @@ pub struct CommitPosition {
     pub leader_epoch: i32,
     /// Optional application metadata stored with the offset.
     pub metadata: Option<String>,
+}
+
+/// Whether a commit was refused only because this member's group membership
+/// is changing or gone: the offsets belong to a generation that has ended.
+fn membership_changed(error: &KrafkaError) -> bool {
+    matches!(
+        error,
+        KrafkaError::Broker {
+            code: crate::error::ErrorCode::UnknownMemberId
+                | crate::error::ErrorCode::IllegalGeneration
+                | crate::error::ErrorCode::RebalanceInProgress
+                | crate::error::ErrorCode::FencedMemberEpoch
+                | crate::error::ErrorCode::StaleMemberEpoch,
+            ..
+        }
+    )
 }
 
 /// How long `Consumer::close` may take without a timeout of its own.
@@ -992,9 +1010,36 @@ impl Consumer {
 
     /// An async [`Stream`](futures_core::Stream) of records, driven by
     /// [`recv`](Self::recv). It ends when the consumer is closed.
-    #[must_use = "stream does nothing unless polled"]
     pub fn stream(&self) -> ConsumerStream<'_> {
-        ConsumerStream::new(self)
+        ConsumerStream::new(move || self.recv())
+    }
+
+    /// Like [`stream`](Self::stream), but holding the `Arc`: the stream is
+    /// `'static` and can move into `tokio::spawn` while other clones of the
+    /// `Arc` commit, seek or close.
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    /// use futures::StreamExt;
+    ///
+    /// # async fn example(consumer: krafka::consumer::Consumer) -> krafka::Result<()> {
+    /// let consumer = Arc::new(consumer);
+    /// let mut records = consumer.clone().into_stream();
+    /// let reader = tokio::spawn(async move {
+    ///     while let Some(record) = records.next().await {
+    ///         println!("{}", record?.offset);
+    ///     }
+    ///     krafka::Result::Ok(())
+    /// });
+    /// consumer.close().await?; // ends the stream
+    /// # let _ = reader.await;
+    /// # Ok(()) }
+    /// ```
+    pub fn into_stream(self: Arc<Self>) -> ConsumerStream<'static> {
+        ConsumerStream::new(move || {
+            let consumer = Arc::clone(&self);
+            async move { consumer.recv().await }
+        })
     }
 
     /// Commit the position of every assigned partition.
@@ -1184,17 +1229,8 @@ impl Consumer {
     /// only says the member already lost the group.
     fn select_close_result(commit_result: Result<()>, leave_result: Result<()>) -> Result<()> {
         match commit_result {
-            Err(KrafkaError::Broker {
-                code:
-                    crate::error::ErrorCode::UnknownMemberId
-                    | crate::error::ErrorCode::IllegalGeneration
-                    | crate::error::ErrorCode::RebalanceInProgress
-                    | crate::error::ErrorCode::FencedMemberEpoch
-                    | crate::error::ErrorCode::StaleMemberEpoch,
-                ..
-            })
-            | Ok(()) => leave_result,
-            Err(error) => Err(error),
+            Err(error) if !membership_changed(&error) => Err(error),
+            _ => leave_result,
         }
     }
 

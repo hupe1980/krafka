@@ -901,18 +901,27 @@ impl SubscriptionState {
     }
 
     /// The caller has checked every version under the state lock. Keep the
-    /// record vector intact and touch only the last offset of each partition.
+    /// record vector intact, stamp each record with its partition's window and
+    /// advance each partition past its last record.
     fn finish_full_delivery(&mut self, delivery: Delivery) -> Vec<ConsumerRecord> {
+        let Delivery {
+            mut records,
+            partitions,
+        } = delivery;
         let mut end = 0;
-        for part in delivery.partitions {
+        for part in partitions {
+            let start = end;
             end += part.count;
+            for record in &mut records[start..end] {
+                record.window = part.version;
+            }
             if let Some(r) = self.partitions.get_mut(&part.key) {
                 r.delivering = false;
-                r.advance(&delivery.records[end - 1]);
+                r.advance(&records[end - 1]);
                 r.settle_buffer();
             }
         }
-        delivery.records
+        records
     }
 
     /// Hand out the first `handed_out` records of `delivery` and put the rest
@@ -949,7 +958,14 @@ impl SubscriptionState {
             }
             r.delivering = false;
             let mut chunk = chunk.into_iter();
-            let delivered: Vec<ConsumerRecord> = chunk.by_ref().take(deliver).collect();
+            let delivered: Vec<ConsumerRecord> = chunk
+                .by_ref()
+                .take(deliver)
+                .map(|mut record| {
+                    record.window = part.version;
+                    record
+                })
+                .collect();
             let put_back: Vec<ConsumerRecord> = chunk.collect();
 
             if let Some(last) = delivered.last() {

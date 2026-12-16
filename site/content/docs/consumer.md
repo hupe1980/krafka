@@ -45,34 +45,48 @@ async fn main() -> Result<()> {
 `subscribe()` records the subscription and returns; the group join runs in the
 background and `poll()` / `recv()` applies the assignment it produces.
 
+Two defaults decide where reading starts and what is committed. A group with
+no committed offset starts at the **end** of each partition
+(`AutoOffsetReset::Latest`), so records written before the first join are not
+read; set `Earliest` to read them. Auto-commit is **on**: every 5 s it commits
+what `poll()` has returned, processed or not. For at-least-once, set
+`enable_auto_commit(false)` and commit after processing, as in
+[Manual Commit](#manual-commit) or [Concurrent processing](#concurrent-processing).
+
 Security (TLS, SASL, AWS MSK IAM) is set on the `Kafka` builder — see the
 [Authentication Guide](@/docs/authentication.md).
 
 ## Typed keys and values
 
-Call `typed` on a built consumer. Pass `Ok` to keep a field as `Bytes` or
-a function from `Bytes` to `krafka::Result<T>` for a synchronous conversion.
-Here a value must contain one big-endian counter.
+Call `typed(key, value)` on a built consumer with a decoder for each field.
+`Raw` keeps a field as `Bytes`, `Utf8` decodes text and `Json<T>` decodes any
+`serde::Deserialize` type. A function from `Bytes` to `krafka::Result<T>` is
+a decoder too.
 
 ```rust,compile
-use bytes::Bytes;
-use krafka::{ConsumerRecord, KrafkaError};
+use krafka::consumer::ConsumerRecord;
+use krafka::serdes::{Json, Utf8};
 
-fn counter(bytes: Bytes) -> krafka::Result<u64> {
-    let raw = bytes.as_ref().try_into()
-        .map_err(|_| KrafkaError::serialization("expected an eight-byte counter"))?;
-    Ok(u64::from_be_bytes(raw))
+#[derive(serde::Deserialize)]
+struct Order {
+    id: u64,
+    quantity: u32,
 }
 
-let reader = kafka.consumer("counters").enable_auto_commit(false).build().await?;
-reader.subscribe(["counts"]).await?;
-let counters = reader.typed(Ok, counter);
-let next: Option<ConsumerRecord<Bytes, u64>> = counters.recv().await?;
+let reader = kafka.consumer("orders-service").enable_auto_commit(false).build().await?;
+reader.subscribe(["orders"]).await?;
+let orders = reader.typed(Utf8, Json::<Order>::new());
+let next: Option<ConsumerRecord<String, Order>> = orders.recv().await?;
 if let Some(record) = next {
-    println!("{:?} = {:?}", record.key_str(), record.value);
-    counters.consumer().commit().await?;
+    if let Some(order) = &record.value {
+        println!("{:?}: order {} x{}", record.key, order.id, order.quantity);
+    }
+    orders.consumer().commit().await?;
 }
 ```
+
+`stream()` and `into_stream()` work on a typed consumer as on a
+[consumer](#async-stream-api).
 
 For headers or async lookups implement `serdes::TypedDeserializer`.
 The [schema registry example](@/docs/cookbook.md#use-a-schema-registry)
@@ -717,7 +731,8 @@ async fn consume_stream(consumer: &Consumer) -> krafka::Result<()> {
 `stream()` returns a
 [`futures_core::Stream`](https://docs.rs/futures-core/latest/futures_core/stream/trait.Stream.html)
 of `Result<ConsumerRecord>` built on `recv()`; it ends when the consumer is
-closed.
+closed. Like `recv()`, it is cancel safe: dropping the stream or a pending
+`next()` loses no record.
 
 ```rust,compile
 use futures::StreamExt; // or tokio_stream::StreamExt
@@ -735,6 +750,81 @@ async fn consume_with_stream(consumer: &Consumer) -> krafka::Result<()> {
     Ok(())
 }
 ```
+
+`stream()` borrows the consumer. `into_stream()` takes an `Arc<Consumer>` and
+returns a `'static` stream that can move into `tokio::spawn` while other
+clones of the `Arc` commit or close:
+
+```rust,compile
+use futures::StreamExt;
+use std::sync::Arc;
+
+let consumer = Arc::new(kafka.consumer("audit").build().await?);
+consumer.subscribe(["events"]).await?;
+let mut events = consumer.clone().into_stream();
+let reader = tokio::spawn(async move {
+    while let Some(event) = events.next().await {
+        println!("{}", event?.offset);
+    }
+    krafka::Result::Ok(())
+});
+consumer.close().await?; // the stream ends
+reader.await.ok();
+```
+
+### Concurrent processing
+
+When records are processed concurrently they finish out of order, and
+`commit()` would commit records still being processed. An `OffsetTracker`
+commits, per partition, only up to the first record that has not finished:
+
+```rust,compile
+use futures::StreamExt;
+use krafka::consumer::{ConsumerRecord, OffsetTracker};
+use std::sync::Arc;
+
+async fn handle(record: ConsumerRecord) {}
+
+let consumer = Arc::new(
+    kafka.consumer("orders-service").enable_auto_commit(false).build().await?,
+);
+consumer.subscribe(["orders"]).await?;
+let tracker = OffsetTracker::new(&consumer)?;
+let mut records = consumer.clone().into_stream();
+let mut commit = tokio::time::interval(Duration::from_secs(5));
+loop {
+    tokio::select! {
+        _ = commit.tick() => tracker.commit().await?,
+        record = records.next() => {
+            let Some(record) = record else { break };
+            let record = record?;
+            let in_flight = tracker.track(&record);
+            tokio::spawn(async move {
+                handle(record).await;
+                in_flight.done();
+            });
+        }
+    }
+}
+```
+
+- `track(&record)` returns an `InFlight`; call `done()` on it when the record's
+  work has finished. An `InFlight` dropped without `done()` (a panicked task)
+  keeps holding its partition back and logs a warning.
+- `commit()` sends, per partition, the offset after the last record of the
+  finished prefix with that record's leader epoch. `ready()` shows what it
+  would send.
+- Ownership comes from the consumer. After a revocation, a loss, a `seek` or a
+  log truncation the partition starts a new window: `done()` for a record
+  delivered before returns `false`, and nothing from the old window is
+  committed. No rebalance listener is needed.
+- A commit refused because the group is rebalancing returns `Ok` and the
+  finished records are sent by the next commit.
+- The tracker needs `enable_auto_commit(false)`; `OffsetTracker::new` refuses
+  an auto-committing consumer.
+
+The [cookbook recipe](@/docs/cookbook.md#process-partitions-concurrently-and-commit-what-finished)
+keeps each partition in order, bounds the queue and shuts down cleanly.
 
 ### Interrupting a poll
 
@@ -798,6 +888,52 @@ let task = tokio::spawn(async move {
 consumer.close().await?;
 task.await.ok();
 ```
+
+#### On Kubernetes
+
+Kubernetes sends `SIGTERM`, waits `terminationGracePeriodSeconds` (30 s by
+default) and then kills the pod. Stop reading on `SIGTERM`, finish or abandon
+in-flight work, commit, then `close()` so the group rebalances at once instead
+of after the session timeout:
+
+```rust,compile
+use futures::StreamExt;
+use krafka::consumer::OffsetTracker;
+use std::sync::Arc;
+use tokio::signal::unix::{SignalKind, signal};
+
+let consumer = Arc::new(
+    kafka.consumer("orders-service").enable_auto_commit(false).build().await?,
+);
+consumer.subscribe(["orders"]).await?;
+let tracker = OffsetTracker::new(&consumer)?;
+let mut terminate = signal(SignalKind::terminate()).map_err(|e| KrafkaError::config(e.to_string()))?;
+let mut records = consumer.clone().into_stream();
+let mut work = tokio::task::JoinSet::new();
+loop {
+    tokio::select! {
+        _ = terminate.recv() => break,
+        record = records.next() => {
+            let Some(record) = record else { break };
+            let in_flight = tracker.track(&record?);
+            work.spawn(async move { /* process */ in_flight.done(); });
+        }
+    }
+}
+// Give in-flight work part of the grace period, then commit what finished.
+let _ = tokio::time::timeout(Duration::from_secs(20), async {
+    while work.join_next().await.is_some() {}
+})
+.await;
+tracker.commit().await?;
+consumer.close().await?;
+```
+
+Keep the drain timeout plus `close()` (up to 30 s; see `close_with`) inside the
+grace period, or raise `terminationGracePeriodSeconds`. Work cut off by the
+timeout is not committed and is processed again by the next owner. A static
+member (`group_instance_id`) that will come back under the same name can
+`close_with(RemainInGroup)` to skip the rebalance during a rolling restart.
 
 `close_with` chooses how to leave the group (KIP-1092):
 

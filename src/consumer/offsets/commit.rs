@@ -76,6 +76,25 @@ impl Committer {
         self.send(offsets).await
     }
 
+    /// Commit the offsets `compute` reads from the state once the gate is
+    /// taken, so they reflect ownership as of the send.
+    pub(in crate::consumer) async fn commit_computed(
+        &self,
+        compute: impl FnOnce(&SubscriptionState) -> CommitRequestOffsets,
+    ) -> Result<()> {
+        let _gate = self.gate.lock().await;
+        let offsets = compute(&self.state.lock());
+        if offsets.is_empty() {
+            return Ok(());
+        }
+        self.send(offsets).await
+    }
+
+    /// The consumer state this committer reads.
+    pub(in crate::consumer) fn state(&self) -> &Arc<parking_lot::Mutex<SubscriptionState>> {
+        &self.state
+    }
+
     async fn send(&self, offsets: CommitRequestOffsets) -> Result<()> {
         self.metrics.commits.inc();
         let span = crate::tracing_ext::commit_span(

@@ -87,17 +87,12 @@ configuration.
 in-process fake Kafka cluster with fault injection; see
 [Testing](#-testing-against-a-fake-broker).
 
-For typed records, call `consumer.typed(Ok, decode_value)` to keep byte keys and
-decode values before offsets advance. The [Avro example](examples/schemreg/)
-pairs it with `TypedProducer` and schemreg 0.9.0. It covers prefix and header
-framing, async decoding after polling and replay through the typed hook.
-
 ### What is in the box
 
 | | |
 |---|---|
-| **Clients** | `Producer` (`send` waits, `enqueue` pipelines) and `TypedProducer<K, V>` · `TransactionalProducer` with KIP-447 offset commits and two-phase `prepare`/`complete` · `Consumer` and `TypedConsumer` (sync or async decoding), classic and KIP-848 groups · `ShareConsumer` (KIP-932 share groups) · `AdminClient` |
-| **Security** | rustls TLS and mTLS from files or in-memory PEM, with certificate reload (KIP-1288) · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER · built-in OIDC provider (`client_credentials`, RFC 7523 client assertions) · AWS MSK IAM · every mechanism composes with TLS through `with_tls` |
+| **Clients** | `Producer` (`send` waits, `enqueue` pipelines) and `TypedProducer<K, V>` · `TransactionalProducer` with KIP-447 offset commits and two-phase `prepare`/`complete` · `Consumer` and `TypedConsumer` (sync or async decoding), classic and KIP-848 groups, borrowed or `'static` streams, `OffsetTracker` for out-of-order commits · `ShareConsumer` (KIP-932 share groups) · `AdminClient` · `Raw`, `Utf8` and `Json<T>` codecs |
+| **Security** | rustls TLS and mTLS from files or in-memory PEM, with certificate reload (KIP-1288) · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER · built-in OIDC provider (`client_credentials`, RFC 7523 client assertions, jwt-bearer grant) that rides out identity-provider outages · AWS MSK IAM · every mechanism composes with TLS through `with_tls` |
 | **Observability** | `metrics()` on every client and on `Kafka` returns one `Metrics` snapshot; `prometheus_text()` renders it · spans through `tracing` on OpenTelemetry messaging conventions · KIP-714 client telemetry to brokers that subscribe · producer and consumer interceptors |
 | **Transport** | Set once on the `Kafka` builder: TCP keepalive, response ceiling, in-flight cap, idle eviction, connection cap · a separate coordination connection per group member · KIP-227 incremental fetch sessions · SOCKS5 |
 | **Testing** | `krafka::testing::FakeBroker`: real clients over a real or in-memory socket, fault injection per request, the full transaction protocol, both group protocols and share groups *(`test-broker`; unstable, outside semver)* |
@@ -170,7 +165,8 @@ let kafka = Kafka::builder("localhost:9092").connect().await?;
 let consumer = kafka
     .consumer("my-group")
     .group_protocol(GroupProtocol::Consumer) // KIP-848; needs Kafka 4.0+
-    .auto_offset_reset(AutoOffsetReset::Earliest)
+    .auto_offset_reset(AutoOffsetReset::Earliest) // default: Latest, only new records
+    .enable_auto_commit(false) // default: on, commits records before they are processed
     .build()
     .await?;
 consumer.subscribe(["my-topic"]).await?;
@@ -181,6 +177,46 @@ while let Some(record) = consumer.recv().await? {
     consumer.commit().await?;
 }
 ```
+
+Decode with a codec and process concurrently. `into_stream()` moves into a
+task, and the `OffsetTracker` commits only records whose work has finished:
+
+```rust,compile
+use futures::StreamExt;
+use krafka::consumer::OffsetTracker;
+use krafka::serdes::{Json, Raw};
+use std::sync::Arc;
+
+#[derive(serde::Deserialize)]
+struct Order { id: u64 }
+
+let consumer = kafka.consumer("orders-service").enable_auto_commit(false).build().await?;
+consumer.subscribe(["orders"]).await?;
+let tracker = OffsetTracker::new(&consumer)?;
+let orders = Arc::new(consumer.typed(Raw, Json::<Order>::new()));
+let mut records = orders.clone().into_stream();
+let mut commit = tokio::time::interval(std::time::Duration::from_secs(5));
+loop {
+    tokio::select! {
+        _ = commit.tick() => tracker.commit().await?,
+        record = records.next() => {
+            let Some(record) = record else { break };
+            let record = record?;
+            let in_flight = tracker.track(&record);
+            tokio::spawn(async move {
+                if let Some(order) = record.value { println!("order {}", order.id); }
+                in_flight.done();
+            });
+        }
+    }
+}
+```
+
+A decode error leaves the record in place for a retry. The
+[cookbook](https://hupe1980.github.io/krafka/docs/cookbook/#process-partitions-concurrently-and-commit-what-finished)
+keeps partitions in order and shuts down cleanly. The
+[Avro example](examples/schemreg/) pairs typed decoding with `TypedProducer`
+and schemreg 0.9.0.
 
 `poll(timeout)` returns a batch. A partition's position is the next record to
 hand out; `commit()` commits the positions, `commit_offsets(offsets)` the
@@ -359,13 +395,14 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 
 Each example has a header comment saying what it shows and how to run it.
 Broker examples use `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`).
-`fake_broker`, `producer_page` and `recovery` run locally without Kafka.
+`fake_broker`, `producer_page`, `concurrent` and `recovery` run locally without Kafka.
 
 | Example | What it shows | Run |
 |---|---|---|
 | [`producer`](examples/producer.rs) | `send`, then `enqueue` with the delivery handles awaited later | `cargo run --example producer` |
 | [`producer_page`](examples/producer_page/main.rs) | Keep the unsent suffix and inspect each accepted outcome after a partial failure | `cargo run --example producer_page --features test-broker` |
 | [`consumer`](examples/consumer.rs) | a group member that commits after each batch, then reports lag | `cargo run --example consumer` |
+| [`concurrent`](examples/concurrent/main.rs) | per-partition concurrent processing that commits only finished records, through a revocation | `cargo run --example concurrent --features test-broker` |
 | [`share_consumer`](examples/share_consumer.rs) | KIP-932: ack or reject each record, check the commit results (Kafka 4.2+) | `cargo run --example share_consumer` |
 | [`exactly_once`](examples/exactly_once.rs) | consume-transform-produce with `send_offsets`; abort and seek back on failure | `cargo run --example exactly_once` |
 | [`admin`](examples/admin.rs) | describe the cluster; create, describe and delete a topic | `cargo run --example admin` |
@@ -385,11 +422,12 @@ Release history: **[CHANGELOG.md](CHANGELOG.md)**
 
 | Start here | Clients | Integration | Operations | Reference |
 |---|---|---|---|---|
-| [Getting Started](https://hupe1980.github.io/krafka/docs/getting-started/) | [Producer](https://hupe1980.github.io/krafka/docs/producer/) | [Authentication](https://hupe1980.github.io/krafka/docs/authentication/) | [Metrics](https://hupe1980.github.io/krafka/docs/metrics/) | [Protocol Support](https://hupe1980.github.io/krafka/docs/protocol/) |
-| [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/) | [Consumer](https://hupe1980.github.io/krafka/docs/consumer/) | [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/) | [Performance](https://hupe1980.github.io/krafka/docs/performance/) | [Architecture](https://hupe1980.github.io/krafka/docs/architecture/) |
-| [Configuration](https://hupe1980.github.io/krafka/docs/configuration/) | [Share Consumer](https://hupe1980.github.io/krafka/docs/share-consumer/) | [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/) | [Testing](https://hupe1980.github.io/krafka/docs/testing/) | [Project and Support](https://hupe1980.github.io/krafka/docs/governance/) |
-| [Upgrading to 0.35](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
-| [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | | | | |
+| [Getting Started](https://hupe1980.github.io/krafka/docs/getting-started/) | [Producer](https://hupe1980.github.io/krafka/docs/producer/) | [Authentication](https://hupe1980.github.io/krafka/docs/authentication/) | [Production Checklist](https://hupe1980.github.io/krafka/docs/production/) | [Protocol Support](https://hupe1980.github.io/krafka/docs/protocol/) |
+| [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/) | [Consumer](https://hupe1980.github.io/krafka/docs/consumer/) | [Cloud Platforms](https://hupe1980.github.io/krafka/docs/cloud/) | [Metrics](https://hupe1980.github.io/krafka/docs/metrics/) | [Architecture](https://hupe1980.github.io/krafka/docs/architecture/) |
+| [Configuration](https://hupe1980.github.io/krafka/docs/configuration/) | [Share Consumer](https://hupe1980.github.io/krafka/docs/share-consumer/) | [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/) | [Performance](https://hupe1980.github.io/krafka/docs/performance/) | [Project and Support](https://hupe1980.github.io/krafka/docs/governance/) |
+| [Upgrading to 0.35](https://hupe1980.github.io/krafka/docs/upgrading/) | [Admin Client](https://hupe1980.github.io/krafka/docs/admin/) | | [Testing](https://hupe1980.github.io/krafka/docs/testing/) | |
+| [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/) | | | [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/) | |
+| | | | [Error Handling](https://hupe1980.github.io/krafka/docs/errors/) | |
 
 krafka is pre-1.0: a **minor** release may carry breaking changes, and each
 one is listed under `Breaking` in [CHANGELOG.md](CHANGELOG.md).

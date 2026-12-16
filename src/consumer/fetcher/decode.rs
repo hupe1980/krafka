@@ -350,6 +350,7 @@ impl PartitionDecoder {
                             headers: crate::consumer::headers_from_wire(record.headers),
                             leader_epoch: Some(batch_epoch),
                             delivery_count: None,
+                            window: 0,
                         });
                         outcome.last_offset = Some(record_offset);
                         outcome.last_epoch = batch_epoch;

@@ -1464,7 +1464,12 @@ mod tests {
             let lifetime = token.lifetime_ms().unwrap();
             match expected {
                 Some(ms) => assert_eq!(lifetime, ms),
-                None => assert!(lifetime <= (now + 61) * 1000, "expires_in wins: {lifetime}"),
+                // `now` is truncated to seconds and the fetch takes time, so
+                // allow slack well below the JWT's one-hour `exp`.
+                None => assert!(
+                    lifetime <= (now + 600) * 1000,
+                    "expires_in wins: {lifetime}"
+                ),
             }
         }
     }

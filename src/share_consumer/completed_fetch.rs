@@ -126,6 +126,7 @@ pub(crate) fn process(
                     headers: crate::consumer::headers_from_wire(record.headers),
                     leader_epoch: Some(batch.partition_leader_epoch),
                     delivery_count: Some(range.delivery_count),
+                    window: 0,
                 });
             }
         }

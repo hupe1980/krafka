@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use krafka::consumer::{
-    AutoOffsetReset, Consumer, ConsumerRebalanceListener, GroupProtocol, OffsetAndMetadata,
-    TopicPartition,
+    AutoOffsetReset, Consumer, ConsumerRebalanceListener, GroupProtocol, InFlight,
+    OffsetAndMetadata, OffsetTracker, TopicPartition,
 };
-use krafka::error::ErrorCode;
+use krafka::error::{ErrorCode, KrafkaError};
+use krafka::producer::TypedProducer;
+use krafka::serdes::{Json, Raw, Utf8};
 use krafka::testing::ApiKey;
 use krafka::testing::{Control, FakeBroker};
 
@@ -1171,4 +1173,442 @@ async fn group_members_never_share_a_partition_through_node_churn() {
     }
     assert!(step > 5, "every churn step ran");
     assert_eq!(seen.len(), produced, "every record is consumed");
+}
+
+// ── Offset tracking and typed records ───────────────────────────────────
+
+async fn produce_to(broker: &FakeBroker, topic: &str, partition: i32, n: usize) {
+    let producer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .build()
+        .await
+        .unwrap();
+    for i in 0..n {
+        let _ = producer
+            .send(krafka::Record::new(topic, format!("v{i}")).partition(partition))
+            .await
+            .unwrap();
+    }
+    producer.close().await.unwrap();
+}
+
+async fn tracking_member(
+    broker: &FakeBroker,
+    group: &str,
+    protocol: GroupProtocol,
+    events: Option<Events>,
+) -> Consumer {
+    let mut builder = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer(group)
+        .group_protocol(protocol)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .enable_auto_commit(false)
+        .heartbeat_interval(Duration::from_millis(100));
+    if let Some(events) = events {
+        builder = builder.rebalance_listener(events);
+    }
+    builder.build().await.unwrap()
+}
+
+async fn recv_n(consumer: &Consumer, n: usize) -> Vec<krafka::ConsumerRecord> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let record = tokio::time::timeout(Duration::from_secs(10), consumer.recv())
+            .await
+            .expect("records arrive")
+            .unwrap()
+            .unwrap();
+        out.push(record);
+    }
+    out
+}
+
+/// Offsets 0–9 finish in a shuffled order with 3, 5 and 8 pending: the
+/// commit is exactly 3, then 5 once 3 finishes, then 10. `ready` sends
+/// nothing, and a commit with no new progress sends nothing.
+#[tokio::test]
+async fn the_tracker_commits_only_the_finished_prefix() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("work", 1);
+    produce(&broker, "work", 10).await;
+    let consumer = tracking_member(&broker, "prefix", GroupProtocol::Classic, None).await;
+    consumer.subscribe(["work"]).await.unwrap();
+    let tracker = OffsetTracker::new(&consumer).unwrap();
+    let records = recv_n(&consumer, 10).await;
+    let epoch = records[2].leader_epoch;
+    let mut in_flight: Vec<Option<InFlight>> =
+        records.iter().map(|r| Some(tracker.track(r))).collect();
+    let mut finish = |offset: usize| assert!(in_flight[offset].take().unwrap().done());
+    for offset in [9, 0, 7, 2, 1, 4, 6] {
+        finish(offset);
+    }
+    let commits = broker.request_count(ApiKey::OffsetCommit);
+    let ready = tracker.ready();
+    assert_eq!(
+        broker.request_count(ApiKey::OffsetCommit),
+        commits,
+        "ready sends nothing"
+    );
+    let meta = &ready[&TopicPartition::new("work", 0)];
+    assert_eq!((meta.offset, meta.leader_epoch), (3, epoch));
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset("prefix", "work", 0), Some(3));
+
+    finish(3);
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset("prefix", "work", 0), Some(5));
+    finish(5);
+    finish(8);
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset("prefix", "work", 0), Some(10));
+    let commits = broker.request_count(ApiKey::OffsetCommit);
+    tracker.commit().await.unwrap();
+    assert_eq!(
+        broker.request_count(ApiKey::OffsetCommit),
+        commits,
+        "nothing new to commit"
+    );
+    consumer.close().await.unwrap();
+}
+
+/// A commit refused because the group is rebalancing is not an error for
+/// the tracker: the finished records stay tracked and the next commit sends
+/// them.
+#[tokio::test]
+async fn a_commit_refused_during_a_rebalance_is_kept_for_the_next_one() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("work", 1);
+    produce(&broker, "work", 3).await;
+    let consumer = tracking_member(&broker, "refused", GroupProtocol::Classic, None).await;
+    consumer.subscribe(["work"]).await.unwrap();
+    let tracker = OffsetTracker::new(&consumer).unwrap();
+    for record in recv_n(&consumer, 3).await {
+        assert!(tracker.track(&record).done());
+    }
+    let refusal = broker.on(ApiKey::OffsetCommit, |_| {
+        Control::Error(ErrorCode::RebalanceInProgress)
+    });
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset("refused", "work", 0), None);
+    refusal.remove();
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset("refused", "work", 0), Some(3));
+    consumer.close().await.unwrap();
+}
+
+/// Auto-commit would commit records that have not finished.
+#[tokio::test]
+async fn the_tracker_refuses_an_auto_committing_consumer() {
+    let broker = FakeBroker::start().await.unwrap();
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer("auto")
+        .build()
+        .await
+        .unwrap();
+    let error = OffsetTracker::new(&consumer).unwrap_err();
+    assert!(matches!(error, KrafkaError::Config { .. }), "{error:?}");
+}
+
+/// A KIP-848 member gives a partition to a second member while its records
+/// are in flight: their late `done` is refused and nothing is committed for
+/// the partition that moved.
+#[tokio::test]
+async fn a_partition_moved_to_another_member_refuses_late_completion() {
+    let group = "revoke-848";
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("jobs", 2);
+    produce_to(&broker, "jobs", 0, 3).await;
+    produce_to(&broker, "jobs", 1, 3).await;
+    let a = tracking_member(&broker, group, GroupProtocol::Consumer, None).await;
+    a.subscribe(["jobs"]).await.unwrap();
+    let tracker = OffsetTracker::new(&a).unwrap();
+    let records = recv_n(&a, 6).await;
+    let in_flight: Vec<(i32, InFlight)> = records
+        .iter()
+        .map(|r| (r.partition, tracker.track(r)))
+        .collect();
+
+    let b = tracking_member(&broker, group, GroupProtocol::Consumer, None).await;
+    b.subscribe(["jobs"]).await.unwrap();
+    let mut moved = None;
+    for _ in 0..200 {
+        let _ = tokio::join!(
+            a.poll(Duration::from_millis(50)),
+            b.poll(Duration::from_millis(50))
+        );
+        let (owned_a, owned_b) = (a.assignment().await, b.assignment().await);
+        let owned_a = owned_a.get("jobs").cloned().unwrap_or_default();
+        let owned_b = owned_b.get("jobs").cloned().unwrap_or_default();
+        if owned_a.len() == 1 && owned_b.len() == 1 {
+            moved = Some(owned_b[0]);
+            break;
+        }
+    }
+    let moved = moved.expect("never rebalanced");
+    let kept = 1 - moved;
+    for (partition, in_flight) in in_flight {
+        assert_eq!(in_flight.done(), partition == kept, "partition {partition}");
+    }
+    assert!(
+        !tracker
+            .ready()
+            .contains_key(&TopicPartition::new("jobs", moved))
+    );
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset(group, "jobs", moved), None);
+    assert_eq!(broker.committed_offset(group, "jobs", kept), Some(3));
+    let _ = tokio::join!(a.close(), b.close());
+}
+
+/// A classic member revokes its partitions eagerly when the coordinator
+/// starts a rebalance: completions from before the revocation are refused,
+/// and only the redelivered records commit.
+#[tokio::test]
+async fn an_eager_revocation_refuses_completions_from_before_it() {
+    let group = "revoke-classic";
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("jobs", 1);
+    produce(&broker, "jobs", 3).await;
+    let events = Events::default();
+    let consumer =
+        tracking_member(&broker, group, GroupProtocol::Classic, Some(events.clone())).await;
+    consumer.subscribe(["jobs"]).await.unwrap();
+    let tracker = OffsetTracker::new(&consumer).unwrap();
+    let before: Vec<InFlight> = recv_n(&consumer, 3)
+        .await
+        .iter()
+        .map(|r| tracker.track(r))
+        .collect();
+
+    broker.on_once(ApiKey::Heartbeat, |_| {
+        Control::Error(ErrorCode::RebalanceInProgress)
+    });
+    let again = redelivered(&consumer, &events, "revoked", 3).await;
+    for in_flight in before {
+        assert!(!in_flight.done(), "completion from before the revocation");
+    }
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset(group, "jobs", 0), None);
+    for record in &again {
+        assert!(tracker.track(record).done());
+    }
+    tracker.commit().await.unwrap();
+    assert_eq!(broker.committed_offset(group, "jobs", 0), Some(3));
+    consumer.close().await.unwrap();
+}
+
+/// Poll until `events` reports `kind` once and `n` records came back.
+async fn redelivered(
+    consumer: &Consumer,
+    events: &Events,
+    kind: &str,
+    n: usize,
+) -> Vec<krafka::ConsumerRecord> {
+    let mut again = Vec::new();
+    for _ in 0..200 {
+        if let Ok(records) = consumer.poll(Duration::from_millis(50)).await {
+            again.extend(records);
+        }
+        if events.count(kind) == 1 && again.len() == n {
+            return again;
+        }
+    }
+    panic!(
+        "{kind}: {} events, {} records",
+        events.count(kind),
+        again.len()
+    );
+}
+
+/// A fenced member loses its partitions with records in flight, on both
+/// group protocols. After it rejoins, the old completions are refused and
+/// only the redelivered records commit.
+#[tokio::test]
+async fn a_lost_partition_refuses_completions_from_before_the_loss() {
+    for (protocol, api, code, group) in [
+        (
+            GroupProtocol::Classic,
+            ApiKey::Heartbeat,
+            ErrorCode::UnknownMemberId,
+            "lost-classic",
+        ),
+        (
+            GroupProtocol::Consumer,
+            ApiKey::ConsumerGroupHeartbeat,
+            ErrorCode::FencedMemberEpoch,
+            "lost-848",
+        ),
+    ] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.create_topic("jobs", 1);
+        produce(&broker, "jobs", 3).await;
+        let events = Events::default();
+        let consumer = tracking_member(&broker, group, protocol, Some(events.clone())).await;
+        consumer.subscribe(["jobs"]).await.unwrap();
+        let tracker = OffsetTracker::new(&consumer).unwrap();
+        let before: Vec<InFlight> = recv_n(&consumer, 3)
+            .await
+            .iter()
+            .map(|r| tracker.track(r))
+            .collect();
+
+        broker.on_once(api, move |_| Control::Error(code));
+        let again = redelivered(&consumer, &events, "lost", 3).await;
+        for in_flight in before {
+            assert!(
+                !in_flight.done(),
+                "{protocol:?}: completion from before the loss"
+            );
+        }
+        tracker.commit().await.unwrap();
+        assert_eq!(
+            broker.committed_offset(group, "jobs", 0),
+            None,
+            "{protocol:?}"
+        );
+        for record in &again {
+            assert!(tracker.track(record).done(), "{protocol:?}");
+        }
+        tracker.commit().await.unwrap();
+        assert_eq!(
+            broker.committed_offset(group, "jobs", 0),
+            Some(3),
+            "{protocol:?}"
+        );
+        consumer.close().await.unwrap();
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Order {
+    id: u64,
+}
+
+/// JSON plus a content-type header, as a registry serializer adds one.
+struct Tagged;
+
+impl krafka::serdes::Serializer<Order> for Tagged {
+    fn serialize(
+        &self,
+        topic: &str,
+        headers: &mut krafka::Headers,
+        value: &Order,
+    ) -> krafka::Result<bytes::Bytes> {
+        headers.push((
+            "content-type".into(),
+            Some(bytes::Bytes::from_static(b"json")),
+        ));
+        Json::new().serialize(topic, headers, value)
+    }
+}
+
+/// Headers, partition and timestamp round-trip through a typed send, with
+/// the caller's headers before the serializer's. A JSON decode error leaves
+/// the record in place, and `Raw` delivers the bytes `Ok` does.
+#[tokio::test]
+async fn typed_records_round_trip_and_json_errors_stay_retryable() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("typed", 2);
+    let kafka = broker.kafka().connect().await.unwrap();
+    let typed = TypedProducer::new(kafka.producer().build().await.unwrap(), Utf8, Tagged);
+    let meta = typed
+        .record("typed")
+        .key("k")
+        .value(&Order { id: 1 })
+        .header("trace", "t1")
+        .header("content-type", "caller")
+        .partition(1)
+        .timestamp(1234)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta.partition, 1);
+    typed.close().await.unwrap();
+    let raw = kafka.producer().build().await.unwrap();
+    let _ = raw
+        .send(krafka::Record::new("typed", "{").partition(0))
+        .await
+        .unwrap();
+    let _ = raw
+        .send(
+            krafka::Record::new("typed", serde_json::to_vec(&Order { id: 2 }).unwrap())
+                .partition(0),
+        )
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+
+    let consumer = kafka.consumer_without_group().build().await.unwrap();
+    consumer.assign("typed", vec![0, 1]).await.unwrap();
+    consumer.seek("typed", 0, 0).await.unwrap();
+    consumer.seek("typed", 1, 0).await.unwrap();
+    let orders = consumer.typed(Utf8, Json::<Order>::new());
+    let mut failures = 0;
+    let mut first = None;
+    while failures < 2 || first.is_none() {
+        match tokio::time::timeout(Duration::from_secs(5), orders.recv())
+            .await
+            .unwrap()
+        {
+            Ok(Some(record)) => {
+                assert_eq!(record.partition, 1, "the malformed record is never skipped");
+                first = Some(record);
+            }
+            Ok(None) => panic!("closed"),
+            Err(KrafkaError::RecordDeserialization { offset, .. }) => {
+                assert_eq!(offset, 0);
+                assert_eq!(orders.consumer().position("typed", 0).await, Some(0));
+                failures += 1;
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    let first = first.unwrap();
+    assert_eq!(first.key.as_deref(), Some("k"));
+    assert_eq!(first.value, Some(Order { id: 1 }));
+    assert_eq!(first.timestamp, 1234);
+    let headers: Vec<(&str, Option<&[u8]>)> = first
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            ("trace", Some(&b"t1"[..])),
+            ("content-type", Some(&b"caller"[..])),
+            ("content-type", Some(&b"json"[..])),
+        ]
+    );
+    orders.consumer().seek("typed", 0, 1).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), orders.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.value, Some(Order { id: 2 }));
+
+    let consumer = orders.into_inner();
+    consumer.seek("typed", 1, 0).await.unwrap();
+    let raw = consumer.typed(Raw, Raw);
+    let a = raw.recv().await.unwrap().unwrap();
+    let consumer = raw.into_inner();
+    consumer.seek("typed", 1, 0).await.unwrap();
+    let ok = consumer.typed(Ok, Ok);
+    let b = ok.recv().await.unwrap().unwrap();
+    assert_eq!((a.partition, a.offset), (b.partition, b.offset));
+    assert_eq!((a.key, a.value), (b.key, b.value));
+    ok.into_inner().close().await.unwrap();
 }
