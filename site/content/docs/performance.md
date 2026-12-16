@@ -87,8 +87,14 @@ every planted run fails it. Other cases are listed in `DIAGNOSTIC` in
 `xtask/bench_check.py`: `bench-check` prints their change and never fails on
 them. Calibration writes every comparison and the load average to a JSONL
 file under the target directory, and fails when its classification
-disagrees with `DIAGNOSTIC`. A gate run takes about five minutes after the
-build, a calibration about an hour and a half.
+disagrees with `DIAGNOSTIC`. A gate run takes about four minutes after the
+build, a calibration about an hour.
+
+Only an otherwise idle host gives usable numbers. With parallel builds
+running, identical builds of these benches drift by tens of percent, every
+case fails some identical-build pair, and a calibration admits nothing.
+Check `uptime` before you start, and keep the baseline and the check close
+together in time.
 
 ### Reading a client cost report
 
