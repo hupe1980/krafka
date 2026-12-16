@@ -1,30 +1,34 @@
 # krafka
 
-> An async Apache Kafka client in pure Rust for Tokio: producer, transactions, consumer groups (classic and KIP-848), share groups (KIP-932) and admin. No librdkafka, no OpenSSL. Supports Apache Kafka 3.9+ and Redpanda.
+> A pure-Rust Apache Kafka client for Tokio, and an alternative to rust-rdkafka that links neither librdkafka nor OpenSSL: idempotent and transactional (exactly-once) producer, consumer groups (classic and KIP-848), share groups (KIP-932), admin client, and an in-process fake broker for tests. Supports Apache Kafka 3.9+ and Redpanda. The same client is on PyPI as `krafka`, an asyncio package for Python 3.11+.
 
 - Crate: https://crates.io/crates/krafka
+- Python package: https://pypi.org/project/krafka/
 - API reference: https://docs.rs/krafka
 - Source: https://github.com/hupe1980/krafka
 
 ## Docs
 
 - [Getting started](https://hupe1980.github.io/krafka/docs/getting-started/): install, connect, produce and consume
-- [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/): short recipes for common tasks
-- [Configuration](https://hupe1980.github.io/krafka/docs/configuration/): every option and its default
-- [Producer](https://hupe1980.github.io/krafka/docs/producer/): delivery, batching, idempotence and transactions
-- [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): groups, offsets, rebalances and KIP-848
+- [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/): exactly-once, at-least-once, dead-letter topics, backpressure
+- [Configuration](https://hupe1980.github.io/krafka/docs/configuration/): every setting, its default and its Kafka property name
+- [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): librdkafka properties and API mapping
+- [Producer](https://hupe1980.github.io/krafka/docs/producer/): batching, compression, idempotence and transactions
+- [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): consumer groups, offsets, rebalances and KIP-848
 - [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
-- [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, groups, ACLs and configs
-- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, SASL, OAUTHBEARER and AWS MSK IAM
-- [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Azure Event Hubs, Google Managed Kafka, Amazon MSK and Confluent Cloud
-- [Errors](https://hupe1980.github.io/krafka/docs/errors/): error types and what to retry
-- [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/): symptoms, causes and fixes
+- [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups and the KRaft quorum
+- [Python](https://hupe1980.github.io/krafka/docs/python/): the asyncio package
+- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
+- [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Amazon MSK, Azure Event Hubs, Google Managed Kafka, Confluent Cloud
+- [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/): producer and consumer hooks
 - [Production checklist](https://hupe1980.github.io/krafka/docs/production/): what to decide before going live
-- [Testing](https://hupe1980.github.io/krafka/docs/testing/): the in-process fake broker
-- [Protocol support](https://hupe1980.github.io/krafka/docs/protocol/): APIs, versions and KIPs
-- [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): configuration and API mapping
+- [Metrics](https://hupe1980.github.io/krafka/docs/metrics/): Prometheus, health probes, tracing spans and KIP-714
+- [Testing](https://hupe1980.github.io/krafka/docs/testing/): the in-process fake broker and testcontainers
+- [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/): symptoms, causes and fixes
+- [Errors](https://hupe1980.github.io/krafka/docs/errors/): error kinds and what to retry
+- [Protocol support](https://hupe1980.github.io/krafka/docs/protocol/): APIs, versions, KIPs and tested brokers
 
 ## Optional
 
 - [Upgrading](https://hupe1980.github.io/krafka/docs/upgrading/): breaking changes per release
-- [Metrics](https://hupe1980.github.io/krafka/docs/metrics/), [Performance](https://hupe1980.github.io/krafka/docs/performance/), [Architecture](https://hupe1980.github.io/krafka/docs/architecture/)
+- [Performance](https://hupe1980.github.io/krafka/docs/performance/), [Architecture](https://hupe1980.github.io/krafka/docs/architecture/), [Project and support](https://hupe1980.github.io/krafka/docs/governance/)
