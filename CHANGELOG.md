@@ -122,6 +122,8 @@ not a complete record.
 
 - `FakeBroker::set_node_api_versions` and `set_finalized_feature`.
 
+- The fake broker answers `DescribeCluster` v0–v2.
+
 - `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
   `ShareConsumer`: a `Health` snapshot with `is_live()` and `is_ready()` for
   Kubernetes probes.
