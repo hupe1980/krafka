@@ -140,6 +140,9 @@ not a complete record.
 
 - The fake broker answers `DescribeCluster` v0–v2.
 
+- The fake broker answers every admin API the client sends, over every version
+  it speaks; `FakeBroker::truncate` cuts a log back under a new leader epoch.
+
 - `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
   `ShareConsumer`: a `Health` snapshot with `is_live()` and `is_ready()` for
   Kubernetes probes.
@@ -167,6 +170,11 @@ not a complete record.
   per record instead of 18.
 
 ### Fixed
+
+- A consumer no longer validates a position that has no leader epoch (after a
+  seek or a reset), as the Java client: a seek past the log end now fails the
+  fetch with `OFFSET_OUT_OF_RANGE` and applies `auto.offset.reset` instead of
+  moving to the log end.
 
 - A failed token or AWS credential refresh no longer fails a connection while
   the cached credential is still valid. The provider is retried at most once a

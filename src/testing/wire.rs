@@ -18,9 +18,12 @@
 //! The broker advertises only the versions a reader/writer pair here was
 //! written against — one version for most APIs, a range where the readers
 //! branch on the version. Adding a version means changing both the advertised
-//! range and the codec together. Non-flexible
-//! versions are preferred where the client still supports them: they need no
-//! tagged-field or compact-length handling, so there is less to get wrong.
+//! range and the codec together.
+//!
+//! The admin handlers serve every version the client speaks from one body
+//! each, through [`FlexReader`] and [`FlexWriter`]: each field is read or
+//! written in the classic or the flexible (KIP-482) form the version calls
+//! for, and version-gated fields are handled inline.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -1720,6 +1723,245 @@ pub(crate) fn control_batch(committed: bool, producer_id: i64, producer_epoch: i
     // transaction never completes, so the panic-free path returns something
     // the test will notice instead.
     batch.encode().unwrap_or_else(|_| Bytes::new())
+}
+
+// ===========================================================================
+// Version-agnostic field codecs
+// ===========================================================================
+//
+// Most admin APIs differ between versions only in a few gated fields and in
+// whether the version is flexible (KIP-482). `FlexReader` and `FlexWriter`
+// pick the compact or classic form of every primitive from that one flag, so
+// one handler body serves every version of an API and the version-gated
+// fields are written inline.
+
+/// Reads a request body in the classic or the flexible encoding.
+pub(crate) struct FlexReader<'a> {
+    buf: &'a mut Bytes,
+    flexible: bool,
+}
+
+impl<'a> FlexReader<'a> {
+    pub(crate) fn new(buf: &'a mut Bytes, flexible: bool) -> Self {
+        Self { buf, flexible }
+    }
+
+    pub(crate) fn i8(&mut self) -> Result<i8> {
+        i8::decode(self.buf)
+    }
+
+    pub(crate) fn i16(&mut self) -> Result<i16> {
+        i16::decode(self.buf)
+    }
+
+    pub(crate) fn i32(&mut self) -> Result<i32> {
+        i32::decode(self.buf)
+    }
+
+    pub(crate) fn i64(&mut self) -> Result<i64> {
+        i64::decode(self.buf)
+    }
+
+    pub(crate) fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(i64::decode(self.buf)? as u64))
+    }
+
+    pub(crate) fn bool(&mut self) -> Result<bool> {
+        Ok(i8::decode(self.buf)? != 0)
+    }
+
+    pub(crate) fn string(&mut self) -> Result<String> {
+        if self.flexible {
+            read_compact_string(self.buf)
+        } else {
+            read_string(self.buf)
+        }
+    }
+
+    pub(crate) fn nullable_string(&mut self) -> Result<Option<String>> {
+        if self.flexible {
+            read_compact_nullable_string(self.buf)
+        } else {
+            read_nullable_string(self.buf)
+        }
+    }
+
+    pub(crate) fn bytes(&mut self) -> Result<Bytes> {
+        let value = if self.flexible {
+            read_compact_nullable_bytes(self.buf)?
+        } else {
+            read_nullable_bytes(self.buf)?
+        };
+        Ok(value.unwrap_or_default())
+    }
+
+    /// An array length, or `None` for a null array.
+    pub(crate) fn nullable_len(&mut self) -> Result<Option<usize>> {
+        if self.flexible {
+            read_compact_nullable_array_len(self.buf)
+        } else {
+            read_nullable_array_len(self.buf)
+        }
+        .and_then(|len| len.map(check_len).transpose())
+    }
+
+    /// Read an array of `item`s; a null array reads as empty.
+    ///
+    /// Nothing is reserved from the declared count: a count with no bytes
+    /// behind it fails on the first missing item.
+    pub(crate) fn array<T>(&mut self, item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        Ok(self.nullable_array(item)?.unwrap_or_default())
+    }
+
+    /// Read a nullable array of `item`s.
+    pub(crate) fn nullable_array<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Option<Vec<T>>> {
+        let Some(len) = self.nullable_len()? else {
+            return Ok(None);
+        };
+        let mut items = Vec::new();
+        for _ in 0..len {
+            items.push(item(self)?);
+        }
+        Ok(Some(items))
+    }
+
+    pub(crate) fn i32_array(&mut self) -> Result<Vec<i32>> {
+        self.array(Self::i32)
+    }
+
+    pub(crate) fn string_array(&mut self) -> Result<Vec<String>> {
+        self.array(Self::string)
+    }
+
+    /// Skip a tagged-field section, which exists only in flexible versions.
+    pub(crate) fn tags(&mut self) -> Result<()> {
+        if self.flexible {
+            skip_tagged_fields(self.buf)?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes a response body in the classic or the flexible encoding.
+pub(crate) struct FlexWriter<'a> {
+    out: &'a mut BytesMut,
+    flexible: bool,
+}
+
+impl<'a> FlexWriter<'a> {
+    pub(crate) fn new(out: &'a mut BytesMut, flexible: bool) -> Self {
+        Self { out, flexible }
+    }
+
+    pub(crate) fn i8(&mut self, value: i8) {
+        self.out.put_i8(value);
+    }
+
+    pub(crate) fn i16(&mut self, value: i16) {
+        self.out.put_i16(value);
+    }
+
+    pub(crate) fn i32(&mut self, value: i32) {
+        self.out.put_i32(value);
+    }
+
+    pub(crate) fn i64(&mut self, value: i64) {
+        self.out.put_i64(value);
+    }
+
+    pub(crate) fn u16(&mut self, value: u16) {
+        self.out.put_u16(value);
+    }
+
+    pub(crate) fn f64(&mut self, value: f64) {
+        self.out.put_u64(value.to_bits());
+    }
+
+    pub(crate) fn bool(&mut self, value: bool) {
+        self.out.put_u8(u8::from(value));
+    }
+
+    pub(crate) fn error(&mut self, code: ErrorCode) {
+        write_error(self.out, code);
+    }
+
+    pub(crate) fn uuid(&mut self, id: &[u8; 16]) {
+        self.out.put_slice(id);
+    }
+
+    pub(crate) fn string(&mut self, value: &str) -> Result<()> {
+        if self.flexible {
+            write_compact_string(self.out, value)
+        } else {
+            write_string(self.out, value)
+        }
+    }
+
+    pub(crate) fn nullable_string(&mut self, value: Option<&str>) -> Result<()> {
+        if self.flexible {
+            write_compact_nullable_string(self.out, value)
+        } else {
+            write_nullable_string(self.out, value)
+        }
+    }
+
+    pub(crate) fn bytes(&mut self, value: &Bytes) -> Result<()> {
+        if self.flexible {
+            write_compact_nullable_bytes(self.out, Some(value))
+        } else {
+            write_nullable_bytes(self.out, Some(value))
+        }
+    }
+
+    pub(crate) fn len(&mut self, len: usize) -> Result<()> {
+        if self.flexible {
+            write_compact_array_len(self.out, len)
+        } else {
+            write_array_len(self.out, len)
+        }
+    }
+
+    /// A nullable array length: `None` writes the null marker.
+    pub(crate) fn nullable_len(&mut self, len: Option<usize>) -> Result<()> {
+        match (len, self.flexible) {
+            (Some(len), _) => self.len(len),
+            (None, true) => {
+                self.out.put_u8(0);
+                Ok(())
+            }
+            (None, false) => {
+                self.out.put_i32(-1);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn i32_array(&mut self, values: &[i32]) -> Result<()> {
+        self.len(values.len())?;
+        for value in values {
+            self.out.put_i32(*value);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn string_array(&mut self, values: &[String]) -> Result<()> {
+        self.len(values.len())?;
+        for value in values {
+            self.string(value)?;
+        }
+        Ok(())
+    }
+
+    /// Write an empty tagged-field section in flexible versions.
+    pub(crate) fn tags(&mut self) -> Result<()> {
+        if self.flexible {
+            write_empty_tagged_fields(self.out)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

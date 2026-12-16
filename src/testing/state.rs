@@ -84,10 +84,16 @@ pub struct PartitionState {
     /// mark its producer aborted again and silently filter that producer's
     /// *committed* batches later in the log.
     pub aborted_transactions: Vec<(i64, i64, i64)>,
+    /// Every leader epoch still in the log and the offset it started at,
+    /// oldest first, as a leader's epoch cache records them. The last entry
+    /// is the current epoch.
+    pub epoch_history: Vec<(i32, i64)>,
+    /// A reassignment the controller accepted and has not completed.
+    pub reassignment: Option<ReassignmentState>,
 }
 
 impl PartitionState {
-    fn new(leader: i32) -> Self {
+    pub(crate) fn new(leader: i32) -> Self {
         Self {
             leader,
             leader_epoch: 0,
@@ -99,14 +105,92 @@ impl PartitionState {
             open_transactions: HashMap::new(),
             producers: HashMap::new(),
             aborted_transactions: Vec::new(),
+            epoch_history: vec![(0, 0)],
+            reassignment: None,
         }
+    }
+
+    /// Start the next leader epoch at the log end, as an elected leader
+    /// does. An earlier epoch that starts at the same offset held no records
+    /// and is dropped from the history, as Kafka's epoch cache drops it.
+    pub(crate) fn bump_epoch(&mut self) {
+        self.leader_epoch += 1;
+        let (epoch, start) = (self.leader_epoch, self.next_offset);
+        self.epoch_history.retain(|&(e, s)| e < epoch && s < start);
+        self.epoch_history.push((epoch, start));
+    }
+
+    /// Where `requested` ends in this log, as `(epoch, end_offset)`, following
+    /// Kafka's `LeaderEpochFileCache.endOffsetFor`.
+    ///
+    /// The current epoch ends at the log end. An older epoch ends where the
+    /// next recorded epoch starts, and the epoch reported is the largest one
+    /// at or below the request. An epoch older than every recorded one ends
+    /// where the first starts. An epoch newer than the current one, or a
+    /// negative one, is undefined: `(-1, -1)`.
+    pub(crate) fn end_offset_for(&self, requested: i32) -> (i32, i64) {
+        if requested < 0 {
+            return (-1, -1);
+        }
+        if self
+            .epoch_history
+            .last()
+            .is_some_and(|&(e, _)| e == requested)
+        {
+            return (requested, self.next_offset);
+        }
+        let Some(&(_, higher_start)) = self.epoch_history.iter().find(|&&(e, _)| e > requested)
+        else {
+            return (-1, -1);
+        };
+        match self
+            .epoch_history
+            .iter()
+            .rev()
+            .find(|&&(e, _)| e <= requested)
+        {
+            Some(&(floor, _)) => (floor, higher_start),
+            None => (requested, higher_start),
+        }
+    }
+
+    /// Cut the log back to `offset`, as an unclean leader election leaves it,
+    /// and start a new leader epoch there. Returns the new log end.
+    ///
+    /// Whole batches are kept: a batch spanning `offset` is dropped with
+    /// everything after it. Epochs, producer state, open and aborted
+    /// transactions past the new end go too.
+    pub(crate) fn truncate(&mut self, offset: i64) -> i64 {
+        let mut end = offset.clamp(self.log_start_offset, self.next_offset);
+        for batch in &self.log {
+            let base = wire::batch_base_offset(batch).unwrap_or(0);
+            let count = wire::batch_record_count(batch).unwrap_or(0);
+            if base < end && base + count > end {
+                end = base;
+            }
+        }
+        self.log.retain(|batch| {
+            let base = wire::batch_base_offset(batch).unwrap_or(0);
+            base + wire::batch_record_count(batch).unwrap_or(0) <= end
+        });
+        self.next_offset = end;
+        self.log_start_offset = self.log_start_offset.min(end);
+        self.epoch_history.retain(|&(_, start)| start < end);
+        self.open_transactions.retain(|_, first| *first < end);
+        self.aborted_transactions
+            .retain(|&(_, _, marker)| marker < end);
+        for entry in self.producers.values_mut() {
+            entry.batches.retain(|b| b.base_offset < end);
+        }
+        self.bump_epoch();
+        end
     }
 
     /// Make `node_id` the leader, bump the leader epoch and keep it in the
     /// replica and in-sync sets.
     pub(crate) fn move_leader(&mut self, node_id: i32) {
         self.leader = node_id;
-        self.leader_epoch += 1;
+        self.bump_epoch();
         if !self.replicas.contains(&node_id) {
             self.replicas.push(node_id);
         }
@@ -198,6 +282,7 @@ impl PartitionState {
         let entry = self.producers.entry(producer_id).or_insert(ProducerEntry {
             epoch: producer_epoch,
             batches: VecDeque::new(),
+            coordinator_epoch: -1,
         });
         if entry.epoch != producer_epoch {
             entry.epoch = producer_epoch;
@@ -225,6 +310,23 @@ impl PartitionState {
         producer_id: i64,
         producer_epoch: i16,
     ) -> i64 {
+        self.append_marker_at(
+            committed,
+            producer_id,
+            producer_epoch,
+            TXN_COORDINATOR_EPOCH,
+        )
+    }
+
+    /// [`append_marker`](Self::append_marker) for a marker sent with
+    /// `coordinator_epoch`, which the producer's entry then remembers.
+    pub(crate) fn append_marker_at(
+        &mut self,
+        committed: bool,
+        producer_id: i64,
+        producer_epoch: i16,
+        coordinator_epoch: i32,
+    ) -> i64 {
         let marker = wire::control_batch(committed, producer_id, producer_epoch);
         let marker_offset = self.append(&marker);
         let first_offset = self.open_transactions.remove(&producer_id);
@@ -235,11 +337,13 @@ impl PartitionState {
         let entry = self.producers.entry(producer_id).or_insert(ProducerEntry {
             epoch: producer_epoch,
             batches: VecDeque::new(),
+            coordinator_epoch,
         });
         if producer_epoch > entry.epoch {
             entry.epoch = producer_epoch;
             entry.batches.clear();
         }
+        entry.coordinator_epoch = coordinator_epoch;
         marker_offset
     }
 
@@ -319,6 +423,10 @@ fn next_sequence(last_sequence: i32) -> i32 {
     }
 }
 
+/// The coordinator epoch the fake's transaction coordinator writes markers
+/// with. Its coordinators never fail over, so the epoch never moves.
+pub(crate) const TXN_COORDINATOR_EPOCH: i32 = 0;
+
 /// What a partition leader knows about one producer ID.
 #[derive(Debug, Clone, Default)]
 pub struct ProducerEntry {
@@ -326,6 +434,84 @@ pub struct ProducerEntry {
     pub epoch: i16,
     /// The last appended batches at that epoch, oldest first, at most five.
     pub batches: VecDeque<BatchMetadata>,
+    /// Coordinator epoch of the last transaction marker written here, or
+    /// `-1` before the first.
+    pub coordinator_epoch: i32,
+}
+
+/// A partition reassignment the controller accepted and has not completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReassignmentState {
+    /// The replica set the reassignment moves to.
+    pub target: Vec<i32>,
+    /// Replicas in the target that are not current replicas.
+    pub adding: Vec<i32>,
+    /// Current replicas that are not in the target.
+    pub removing: Vec<i32>,
+}
+
+/// One ACL binding, with Kafka's numeric codes for its enums.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AclEntry {
+    /// Resource type (`2` topic, `3` group, `4` cluster, ...).
+    pub resource_type: i8,
+    /// Resource name, or a prefix for a prefixed pattern.
+    pub resource_name: String,
+    /// Pattern type (`3` literal, `4` prefixed).
+    pub pattern_type: i8,
+    /// Principal, as `Type:name`.
+    pub principal: String,
+    /// Host, or `*`.
+    pub host: String,
+    /// Operation (`2` all, `3` read, `4` write, ...).
+    pub operation: i8,
+    /// Permission (`2` deny, `3` allow).
+    pub permission_type: i8,
+}
+
+/// A client-quota entity: `(entity type, name)` pairs sorted by type, a
+/// `None` name standing for the default entity of that type.
+pub type QuotaEntity = Vec<(String, Option<String>)>;
+
+/// A delegation token the fake broker issued.
+///
+/// `Debug` shows the token ID, owner and timestamps but never the HMAC.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct FakeDelegationToken {
+    /// Token ID.
+    pub token_id: String,
+    /// The HMAC that names the token in renew and expire requests.
+    pub hmac: Bytes,
+    /// Owner principal, as `Type:name`.
+    pub owner: String,
+    /// The principal that requested the token.
+    pub requester: String,
+    /// Principals allowed to renew it, as `Type:name`.
+    pub renewers: Vec<String>,
+    /// Issue time, in milliseconds since the epoch.
+    pub issue_timestamp_ms: i64,
+    /// Expiry time, in milliseconds since the epoch.
+    pub expiry_timestamp_ms: i64,
+    /// The latest the token can be renewed to.
+    pub max_timestamp_ms: i64,
+}
+
+impl std::fmt::Debug for FakeDelegationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeDelegationToken")
+            .field("token_id", &self.token_id)
+            .field("hmac", &"<redacted>")
+            .field("owner", &self.owner)
+            .field("requester", &self.requester)
+            .field("renewers", &self.renewers)
+            .field("issue_timestamp_ms", &self.issue_timestamp_ms)
+            .field("expiry_timestamp_ms", &self.expiry_timestamp_ms)
+            .field("max_timestamp_ms", &self.max_timestamp_ms)
+            .finish()
+    }
 }
 
 /// One appended batch, as remembered for de-duplication.
@@ -357,6 +543,8 @@ pub struct TopicState {
     pub topic_id: [u8; 16],
     /// Partitions, indexed by partition number.
     pub partitions: Vec<PartitionState>,
+    /// Topic config overrides; unset keys take their defaults.
+    pub configs: BTreeMap<String, String>,
 }
 
 /// One transactional producer, as the transaction coordinator sees it.
@@ -394,6 +582,8 @@ pub struct BrokerTransaction {
     /// committed offsets exactly as it found them, which is the half of
     /// exactly-once that a produce-only test never reaches.
     pub staged_offsets: HashMap<String, HashMap<(String, i32), CommittedOffset>>,
+    /// When the current or last transaction started, on Tokio's clock.
+    pub started: Option<tokio::time::Instant>,
 }
 
 impl BrokerTransaction {
@@ -414,9 +604,10 @@ impl BrokerTransaction {
     pub(crate) fn begin(&mut self) {
         if !matches!(
             self.status,
-            TxnStatus::PrepareCommit | TxnStatus::PrepareAbort
+            TxnStatus::PrepareCommit | TxnStatus::PrepareAbort | TxnStatus::Ongoing
         ) {
             self.status = TxnStatus::Ongoing;
+            self.started = Some(tokio::time::Instant::now());
         }
     }
 }
@@ -444,6 +635,20 @@ pub enum TxnStatus {
     CompleteCommit,
     /// Abort markers written.
     CompleteAbort,
+}
+
+impl TxnStatus {
+    /// The name Kafka puts on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::Ongoing => "Ongoing",
+            Self::PrepareCommit => "PrepareCommit",
+            Self::PrepareAbort => "PrepareAbort",
+            Self::CompleteCommit => "CompleteCommit",
+            Self::CompleteAbort => "CompleteAbort",
+        }
+    }
 }
 
 /// A member of a consumer group.
@@ -564,6 +769,9 @@ pub struct ConsumerGroupMemberState {
     /// When the member last heartbeat, on Tokio's clock. A member silent for
     /// the session timeout is removed from the group; `None` never expires.
     pub last_heartbeat: Option<tokio::time::Instant>,
+    /// Client ID from the header of the member's joining heartbeat, as
+    /// `ConsumerGroupDescribe` reports it.
+    pub client_id: String,
 }
 
 /// A share group (KIP-932).
@@ -992,6 +1200,34 @@ pub struct ClusterState {
     pub telemetry: Option<TelemetrySubscription>,
     /// `PushTelemetry` requests received, in arrival order.
     pub telemetry_pushes: Vec<TelemetryPush>,
+    /// Broker config overrides, keyed by broker ID as a string, or `""` for
+    /// the cluster-wide default.
+    pub broker_configs: BTreeMap<String, BTreeMap<String, String>>,
+    /// Group config overrides (KIP-848, KIP-932), keyed by group ID.
+    pub group_configs: BTreeMap<String, BTreeMap<String, String>>,
+    /// ACL bindings, in creation order. Stored and matched, never enforced.
+    pub acls: Vec<AclEntry>,
+    /// Client quotas by entity.
+    pub client_quotas: BTreeMap<QuotaEntity, BTreeMap<String, f64>>,
+    /// SCRAM credentials by user: mechanism (`1` SHA-256, `2` SHA-512) to
+    /// iterations. The salt and salted password are not kept.
+    pub scram_credential_infos: BTreeMap<String, BTreeMap<i8, i32>>,
+    /// Delegation tokens, in issue order.
+    pub delegation_tokens: Vec<FakeDelegationToken>,
+    /// Log directories every broker has. Replicas live in the first unless
+    /// [`Self::replica_log_dirs`] moves them.
+    pub log_dirs: Vec<String>,
+    /// Replicas moved by `AlterReplicaLogDirs`, keyed by
+    /// `(topic, partition, broker)`.
+    pub replica_log_dirs: HashMap<(String, i32, i32), String>,
+    /// Controllers registered with the quorum. A voter added with
+    /// `AddRaftVoter` is registered; `UnregisterController` removes one.
+    pub controller_registrations: BTreeSet<i32>,
+    /// Counter behind generated delegation token IDs.
+    issued_seq: u64,
+    /// Wall-clock milliseconds and Tokio instant when the cluster started:
+    /// timestamps follow Tokio's clock, so they advance with paused time.
+    clock_origin: (i64, tokio::time::Instant),
     /// Counter behind generated topic UUIDs.
     topic_id_seq: u64,
 }
@@ -1100,8 +1336,83 @@ impl ClusterState {
             hold_transaction_markers: false,
             throttle_time_ms: HashMap::new(),
             share_sessions: HashMap::new(),
+            broker_configs: BTreeMap::new(),
+            group_configs: BTreeMap::new(),
+            acls: Vec::new(),
+            client_quotas: BTreeMap::new(),
+            scram_credential_infos: BTreeMap::new(),
+            delegation_tokens: Vec::new(),
+            log_dirs: vec![DEFAULT_LOG_DIR.to_string()],
+            replica_log_dirs: HashMap::new(),
+            controller_registrations: BTreeSet::new(),
+            issued_seq: 0,
+            clock_origin: (wall_clock_ms(), tokio::time::Instant::now()),
             topic_id_seq: 1,
         }
+    }
+
+    /// Milliseconds since the Unix epoch on the cluster's clock, which
+    /// advances with Tokio's (possibly paused) clock.
+    pub fn now_ms(&self) -> i64 {
+        let elapsed = i64::try_from(self.clock_origin.1.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.clock_origin.0.saturating_add(elapsed)
+    }
+
+    /// The next delegation token ID and HMAC. The HMAC is derived from a
+    /// counter: unique, not secret.
+    pub(crate) fn next_token(&mut self) -> (String, Bytes) {
+        self.issued_seq += 1;
+        let mut seed = self.issued_seq ^ 0x6b72_6166_6b61_0000;
+        let mut hmac = Vec::with_capacity(32);
+        for _ in 0..4 {
+            hmac.extend_from_slice(&splitmix64(&mut seed).to_be_bytes());
+        }
+        (format!("fake-token-{}", self.issued_seq), Bytes::from(hmac))
+    }
+
+    /// The log directory of `broker`'s replica of `topic`-`partition`.
+    pub fn replica_log_dir(&self, topic: &str, partition: i32, broker: i32) -> &str {
+        self.replica_log_dirs
+            .get(&(topic.to_string(), partition, broker))
+            .or(self.log_dirs.first())
+            .map_or(DEFAULT_LOG_DIR, String::as_str)
+    }
+
+    /// Cut a partition's log back to `offset` and start a new leader epoch,
+    /// as an unclean leader election does. Returns the new log end.
+    pub fn truncate(&mut self, topic: &str, partition: i32, offset: i64) -> Option<i64> {
+        let end = self.partition_mut(topic, partition)?.truncate(offset);
+        for group in self.share_groups.values_mut() {
+            if let Some(p) = group.partitions.get_mut(&(topic.to_string(), partition)) {
+                p.acquired.retain(|&o, _| o < end);
+                p.archived.retain(|&o| o < end);
+                p.start_offset = p.start_offset.min(end);
+            }
+        }
+        Some(end)
+    }
+
+    /// Apply every held partition reassignment: the target becomes the
+    /// replica set and the in-sync set, and a leader outside it moves to the
+    /// target's first replica. Returns how many completed.
+    pub fn complete_reassignments(&mut self) -> usize {
+        let mut completed = 0;
+        for topic in self.topics.values_mut() {
+            for partition in &mut topic.partitions {
+                let Some(r) = partition.reassignment.take() else {
+                    continue;
+                };
+                partition.replicas = r.target.clone();
+                partition.isr = r.target.clone();
+                if !r.target.contains(&partition.leader)
+                    && let Some(&leader) = r.target.first()
+                {
+                    partition.move_leader(leader);
+                }
+                completed += 1;
+            }
+        }
+        completed
     }
 
     /// The broker every group and transaction resolves to unless a test has
@@ -1235,6 +1546,7 @@ impl ClusterState {
             TopicState {
                 topic_id,
                 partitions: partition_states,
+                configs: BTreeMap::new(),
             },
         );
         true
@@ -1424,6 +1736,15 @@ impl ClusterState {
     }
 }
 
+/// The log directory every fake broker starts with.
+pub(crate) const DEFAULT_LOG_DIR: &str = "/var/lib/kafka/data";
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// SplitMix64: a small, well-mixed generator for reproducible test choices.
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1498,5 +1819,46 @@ mod tests {
             .map(|p| p.leader)
             .collect();
         assert_eq!(leaders, vec![0, 1, 2]);
+    }
+
+    /// Epoch lookups follow Kafka's `LeaderEpochFileCache.endOffsetFor`.
+    #[test]
+    fn epoch_end_offsets_follow_the_leader_epoch_cache() {
+        let mut p = PartitionState::new(0);
+        p.append(&batch(&["a", "b"])); // epoch 0: 0..2
+        p.bump_epoch();
+        p.bump_epoch(); // epoch 1 held nothing and is dropped
+        p.append(&batch(&["c"])); // epoch 2: 2..3
+        assert_eq!(p.epoch_history, vec![(0, 0), (2, 2)]);
+        assert_eq!(
+            p.end_offset_for(2),
+            (2, 3),
+            "the current epoch ends at the log end"
+        );
+        assert_eq!(p.end_offset_for(0), (0, 2));
+        assert_eq!(
+            p.end_offset_for(1),
+            (0, 2),
+            "a missing epoch reports its floor"
+        );
+        assert_eq!(p.end_offset_for(3), (-1, -1), "a future epoch is undefined");
+        assert_eq!(p.end_offset_for(-1), (-1, -1));
+    }
+
+    /// Truncation drops whole batches past the offset, forgets the epochs
+    /// that started there, and opens a new epoch at the new end.
+    #[test]
+    fn truncation_cuts_whole_batches_and_starts_an_epoch() {
+        let mut p = PartitionState::new(0);
+        p.append(&batch(&["a", "b"])); // 0..2
+        p.bump_epoch();
+        p.append(&batch(&["c", "d"])); // epoch 1: 2..4
+        assert_eq!(p.truncate(3), 2, "the batch spanning offset 3 goes whole");
+        assert_eq!(p.next_offset, 2);
+        assert_eq!(p.log.len(), 1);
+        assert_eq!(p.leader_epoch, 2);
+        assert_eq!(p.epoch_history, vec![(0, 0), (2, 2)]);
+        assert_eq!(p.end_offset_for(1), (0, 2));
+        assert_eq!(p.truncate(10), 2, "an offset past the end is clamped");
     }
 }

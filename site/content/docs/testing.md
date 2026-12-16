@@ -846,6 +846,28 @@ controller routing, KIP-714 telemetry, the full transaction protocol, and
   exactly `max_records`. `ShareGroupDescribe` v1 reports the members, their
   subscriptions and assignments.
 
+- **Admin APIs** — every one the client sends, over every version it
+  speaks, against the same state the data path uses. `DeleteRecords` moves the
+  log start (a fetch below it is `OFFSET_OUT_OF_RANGE`; `ListOffsets` earliest
+  follows); `CreatePartitions` shows in the next metadata;
+  `OffsetForLeaderEpoch` answers from each partition's epoch history;
+  `ElectLeaders`, `DescribeLogDirs` and `AlterReplicaLogDirs` work on the
+  replica sets; reassignments stay in progress until
+  `complete_reassignments()`. `ListGroups`, `DeleteGroups` (`NON_EMPTY_GROUP`
+  while members remain), `OffsetDelete` (`GROUP_SUBSCRIBED_TO_TOPIC` for a
+  subscribed topic), `ConsumerGroupDescribe`, `DescribeTransactions`,
+  `ListTransactions`, `DescribeProducers`, `WriteTxnMarkers` and the share-group
+  offset APIs read and change the group and transaction state.
+  `DescribeConfigs` reports Kafka's defaults for topic, broker and group
+  configs until `IncrementalAlterConfigs` sets them; invalid values are
+  `INVALID_CONFIG`. ACLs, client quotas and SCRAM credentials (mechanism and
+  iteration count only) are stored and filtered as Kafka does. Delegation
+  tokens are issued only on a broker that requires SASL
+  (`require_sasl_plain`), and `DescribeQuorum` reports the KRaft voters.
+- **Log truncation** — `truncate(topic, partition, offset)` cuts a log back
+  under a new leader epoch, as an unclean election does, so a consumer's
+  KIP-320 validation rewinds its position to where its epoch now ends.
+
 `StreamsGroupDescribe` (KIP-1071, key 89) is served from a fixture a test
 populates directly via `with_state`. krafka cannot *join* a Streams group — that
 needs `StreamsGroupHeartbeat` and an application topology.
@@ -864,7 +886,9 @@ needs `StreamsGroupHeartbeat` and an application topology.
 - **Producer-ID exhaustion.** Epochs are bumped without the overflow to a new
   producer ID at `i16::MAX`.
 - **Replication, retention, compaction and quotas.** There is one in-memory log
-  per partition and no background machinery at all.
+  per partition and no background machinery at all. Configs and quotas are
+  stored and reported, not applied.
+- **Authorization.** ACLs are stored and matched, never enforced.
 - **Partition-scoped controls.** A fault's control applies to its whole
   request, whatever partition the filter matched.
 - **Under-replication.** Logs are cluster-wide, so every broker acts as an

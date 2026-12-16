@@ -1,0 +1,11 @@
+--- a/src/testing/admin/mod.rs
++++ b/src/testing/admin/mod.rs
+@@ -42,7 +42,7 @@
+             v::WRITE_TXN_MARKERS_MAX,
+         ),
+         (
+-            ApiKey::DescribeAcls,
++            ApiKey::Vote,
+             v::DESCRIBE_ACLS_MIN,
+             v::DESCRIBE_ACLS_MAX,
+         ),

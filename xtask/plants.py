@@ -35,6 +35,9 @@ Operator-metrics plants: a sample counted one bucket too high, a recent
 maximum that never rotates, lag series without their cap or ranked in
 insertion order, an OpenTelemetry name in the default rendering, a lost
 member reported as stable, and a producer fatal error cleared from health.
+
+Fake-broker plant: a client API the fake broker no longer advertises.
+
 The `lib` suite runs the crate's unit tests.
 
 Consume-path plants: a fast-path `recv` that moves the position past the
@@ -116,6 +119,7 @@ PLANTS = {
     "lag-uncapped": Plant("lib", "metrics::tests::the_stalled_partition_is_named_under_the_cap", "more series than the cap"),
     "lag-insertion-order": Plant("lib", "metrics::tests::the_stalled_partition_is_named_under_the_cap", "the stalled partition is not named"),
     "otel-default": Plant("lib", "metrics::tests::the_default_rendering_has_no_opentelemetry_name", "an OpenTelemetry name in the default rendering"),
+    "fake-coverage": Plant("lib", "testing::admin::tests::every_client_api_is_answered", "the fake broker answers none of the client's versions of [\"DescribeAcls\"]"),
     "stable-after-loss": Plant("consumer_core", "a_stalled_classic_member_leaves_and_rejoins", "health after the stall"),
     "fatal-cleared": Plant("operator_metrics", "a_producer_fatal_error_is_not_live", "the fatal error stays set"),
     "recv-batch-position": Plant("consumer_core", "recv_moves_the_position_one_record_at_a_time", "the position is past the returned record only"),

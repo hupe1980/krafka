@@ -2350,3 +2350,62 @@ async fn headers_round_trip_with_order_duplicates_and_nulls() {
     assert_eq!(record.headers.get("empty"), Some(Some(&empty)));
     consumer.close().await.unwrap();
 }
+
+// ── Log truncation (KIP-320) ──
+
+/// Consume five records, truncate the log to three under a new leader
+/// epoch, and write two more. Returns the offsets polled afterwards.
+async fn after_truncation(validate: bool) -> (Vec<i64>, usize) {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    if !validate {
+        broker.set_node_api_versions(0, ApiKey::OffsetForLeaderEpoch, None);
+    }
+    produce(&broker, "events", 5).await;
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 0).await.unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..25 {
+        seen.extend(drain(&consumer, 1).await);
+        if seen.len() >= 5 {
+            break;
+        }
+    }
+    assert_eq!(seen, (0..5).collect::<Vec<_>>());
+
+    assert_eq!(broker.truncate("events", 0, 3), Some(3));
+    produce(&broker, "events", 2).await; // offsets 3 and 4, epoch 1
+    let after = drain(&consumer, 10).await;
+    let lookups = broker.request_count(ApiKey::OffsetForLeaderEpoch);
+    let _ = consumer.close().await;
+    (after, lookups)
+}
+
+/// A consumer whose position is past the end of its epoch after an unclean
+/// election rewinds to where the epoch ends, and reads what the new leader
+/// wrote there.
+#[tokio::test]
+async fn a_truncated_log_rewinds_the_position_to_the_epoch_end() {
+    let (after, lookups) = after_truncation(true).await;
+    assert!(lookups >= 1, "the position was validated");
+    assert_eq!(after, vec![3, 4], "the records written after truncation");
+}
+
+/// Without the epoch lookup the consumer keeps its position and skips the
+/// records written in the truncated range: what the lookup prevents.
+#[tokio::test]
+async fn without_epoch_validation_the_truncated_range_is_skipped() {
+    let (after, lookups) = after_truncation(false).await;
+    assert_eq!(lookups, 0);
+    assert!(after.is_empty(), "read {after:?}");
+}
