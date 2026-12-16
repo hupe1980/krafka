@@ -1,6 +1,6 @@
 +++
 title = "Metrics"
-description = "Each client's metrics snapshot, the Prometheus text format, the spans krafka emits, and KIP-714 client telemetry."
+description = "Each client's metrics snapshot, the Prometheus text format, health probes, the spans krafka emits, and KIP-714 client telemetry."
 weight = 100
 
 [extra]
@@ -14,6 +14,8 @@ krafka reports what its clients do in three ways:
 - **Metrics.** Every client's `metrics()` returns one owned `Metrics`
   snapshot. `Kafka::metrics()` sums the clients of a handle, and
   `Metrics::prometheus_text()` renders a snapshot for a scrape endpoint.
+- **Health.** `health()` on `Kafka` and on every data client returns a
+  `Health` snapshot with `is_live()` and `is_ready()` for Kubernetes probes.
 - **Spans.** The clients emit spans through `tracing`, named and attributed
   per the OpenTelemetry messaging semantic conventions.
 - **KIP-714 telemetry.** Producers and consumers push their metrics to the
@@ -48,10 +50,11 @@ A snapshot is a copy: later activity does not change it. Counters are
 monotonic for a client's lifetime and there is no reset; take two snapshots
 and subtract to get a rate.
 
-A latency is a `Latency { count, sum, max }`: the number of samples, their
-total and the largest one. `mean()` is `sum / count`, or `None` without
-samples. There are no percentiles; a histogram belongs to the metrics backend
-the snapshot is exported to.
+A latency is a `Latency`: `count`, `sum`, the lifetime `max`, the
+`recent_max` of the current and previous 30-second window, and `buckets`, the
+samples per bucket of the fixed table `LATENCY_BUCKETS` (0.5 ms to 10 s, plus
+one bucket above). `mean()` is `sum / count`, or `None` without samples.
+Recording is a few atomic operations: no lock and no allocation.
 
 `Kafka::metrics()` adds up the producer and consumer counters of every live
 client built from the handle and counts the shared pool's connections once.
@@ -129,14 +132,83 @@ of one handle into one scrape produces duplicate series. Scrape
 The snapshot's fields are public, so any other format — StatsD, JSON, an
 OpenTelemetry meter — is a function of the snapshot in the application.
 
-Latencies are summaries (`_seconds_sum`, `_seconds_count`) with a `_max_seconds`
-gauge beside each:
+Latencies are histograms (`_seconds_bucket{le}`, `_seconds_sum`,
+`_seconds_count`) over the same bucket table in every client, so they add up
+across instances. A `_max_seconds` gauge beside each is the largest sample of
+the last 30 to 60 seconds: a spike leaves it within a minute.
 
 ```text
-# Mean send latency over 5 minutes
-rate(krafka_producer_send_latency_seconds_sum[5m])
-  / rate(krafka_producer_send_latency_seconds_count[5m])
+# p99 send latency across every instance
+histogram_quantile(0.99,
+  sum by (le) (rate(krafka_producer_send_latency_seconds_bucket[5m])))
+# p99 round trip per API
+histogram_quantile(0.99,
+  sum by (api, le) (rate(krafka_request_latency_seconds_bucket[5m])))
 ```
+
+`krafka_request_latency_seconds{api}` is the round trip of every request, from
+the moment it is written to its response, labelled with the protocol's API
+name (`Produce`, `Fetch`, `OffsetCommit`, …).
+
+### Alerting on a consumer
+
+A stuck partition hides in a lag sum. Turn on per-partition series with a cap:
+
+```rust,compile
+use krafka::Kafka;
+
+let kafka = Kafka::builder("localhost:9092").connect().await?;
+let consumer = kafka
+    .consumer("orders")
+    .partition_lag_series(100)
+    .build()
+    .await?;
+```
+
+`krafka_consumer_partition_lag{topic,partition}` then names the 100 assigned
+partitions with the highest lag, highest first, ties by topic then
+partition. `krafka_consumer_lag_series_omitted` counts the rest. A revoked
+partition leaves at the next snapshot. The cap is 1 to 10 000, and the series
+are off by default: each one is a stored series in the metrics backend.
+
+A handler that takes too long between polls loses the group's partitions
+when it passes `max_poll_interval`. Alert before it does:
+
+```text
+# A partition more than 10 000 records behind
+max by (topic, partition) (krafka_consumer_partition_lag) > 10000
+# A consumer at 80 % of its poll interval
+krafka_consumer_last_poll_age_seconds
+  / krafka_consumer_max_poll_interval_seconds > 0.8
+```
+
+`krafka_consumer_last_poll_age_seconds` is the time since a `poll` or `recv`
+round last started or returned. An idle `recv` starts a round every second, so
+waiting on an empty topic does not count as drift. The age is measured from
+the build before the first poll.
+
+### OpenTelemetry names
+
+`prometheus_text_with(Naming::OpenTelemetry)` renders the OpenTelemetry
+messaging client metrics from the same snapshot instead:
+`messaging_client_operation_duration_seconds` (a histogram whose
+`messaging_operation_name` is `send`, `poll` or `commit`),
+`messaging_client_sent_messages_total` and
+`messaging_client_consumed_messages_total`, labelled
+`messaging_system_name="kafka"` and `messaging_client_id`. These conventions
+are in Development status as of 2026-12-16 and may change, so the default
+names stay `krafka_*`. Append both renderings when a dashboard needs both:
+
+```rust,compile
+use krafka::Kafka;
+use krafka::metrics::Naming;
+
+let kafka = Kafka::builder("localhost:9092").connect().await?;
+let metrics = kafka.metrics();
+let body = metrics.prometheus_text() + &metrics.prometheus_text_with(Naming::OpenTelemetry);
+```
+
+No OpenTelemetry crate is involved.
 
 ### Producer
 
@@ -151,7 +223,7 @@ rate(krafka_producer_send_latency_seconds_sum[5m])
 | `krafka_producer_compressed_bytes_total` | `batch.compressed.byte.total` | counter | Estimated encoded bytes of compressed batches |
 | `krafka_producer_uncompressed_bytes_total` | `batch.uncompressed.byte.total` | counter | The same batches before compression |
 | `krafka_producer_buffered_records` | `buffered.records` | gauge | Records held under `buffer_memory` |
-| `krafka_producer_send_latency_seconds` | `record.send.latency.avg`/`.max` (ms) | summary | First record of a batch to its acknowledgement |
+| `krafka_producer_send_latency_seconds` | `record.send.latency.avg`/`.max` (ms) | histogram | First record of a batch to its acknowledgement |
 | `krafka_producer_topic_records_sent_total{topic}` | — | counter | Per topic |
 | `krafka_producer_topic_bytes_sent_total{topic}` | — | counter | Per topic |
 | `krafka_producer_topic_errors_total{topic}` | — | counter | Per topic |
@@ -179,8 +251,13 @@ At most 1000 topics get their own series; the rest are folded into
 | `krafka_consumer_assigned_partitions` | `coordinator.assigned.partitions` | gauge | Assigned partitions |
 | `krafka_consumer_paused_partitions` | `paused.partitions` | gauge | Paused partitions |
 | `krafka_consumer_buffered_records` | `buffered.records` | gauge | Fetched, not yet handed out |
-| `krafka_consumer_poll_latency_seconds` | `poll.latency.avg`/`.max` (ms) | summary | `poll` rounds |
-| `krafka_consumer_fetch_latency_seconds` | `fetch.manager.fetch.latency.avg`/`.max` (ms) | summary | Fetch round trips |
+| `krafka_consumer_poll_latency_seconds` | `poll.latency.avg`/`.max` (ms) | histogram | `poll` rounds |
+| `krafka_consumer_fetch_latency_seconds` | `fetch.manager.fetch.latency.avg`/`.max` (ms) | histogram | Fetch round trips |
+| `krafka_consumer_commit_latency_seconds` | `commit.latency.avg`/`.max` (ms) | histogram | Successful offset or acknowledgement commits |
+| `krafka_consumer_last_poll_age_seconds` | `last.poll.seconds.ago` | gauge | Since a `poll`/`recv` round last started or returned |
+| `krafka_consumer_max_poll_interval_seconds` | — | gauge | The configured `max_poll_interval`; `0` without a group |
+| `krafka_consumer_partition_lag{topic,partition}` | — | gauge | Highest-lag assigned partitions, with `partition_lag_series` |
+| `krafka_consumer_lag_series_omitted` | `partition.lag.series.omitted` | gauge | Assigned partitions left out of the lag series; `0` while off |
 
 **Alert on `krafka_consumer_batch_decode_errors_total`.** It counts batches
 whose bytes are corrupt — not batches cut short by the fetch size, which are
@@ -202,11 +279,12 @@ Under `read_committed`, lag is measured against the last stable offset.
 | `krafka_throttle_delay_ms_total` | `throttle.delay.ms.total` | counter | Milliseconds held back |
 | `krafka_connections_stalled_total` | `connection.stalled.total` | counter | Connections closed on a request timeout |
 | `krafka_coordination_fallbacks_total` | `coordination.fallback.total` | counter | Coordination requests sent on the data connection at the connection cap |
-| `krafka_tls_handshake_latency_seconds` | `tls.handshake.latency.avg`/`.max` (ms) | summary | TLS handshakes |
+| `krafka_tls_handshake_latency_seconds` | `tls.handshake.latency.avg`/`.max` (ms) | histogram | TLS handshakes |
 | `krafka_oauth_token_fetches_total` | `oauth.token.fetch.total` | counter | OAUTHBEARER token fetches |
 | `krafka_oauth_token_fetch_failures_total` | `oauth.token.fetch.failure.total` | counter | Fetches that failed |
-| `krafka_oauth_token_fetch_latency_seconds` | `oauth.token.fetch.latency.avg`/`.max` (ms) | summary | Successful fetches |
+| `krafka_oauth_token_fetch_latency_seconds` | `oauth.token.fetch.latency.avg`/`.max` (ms) | histogram | Successful fetches |
 | `krafka_oauth_token_expiry_epoch_ms` | `oauth.token.expiry.epoch.ms` | gauge | Cached token expiry; `0` when unknown |
+| `krafka_request_latency_seconds{api}` | — | histogram | Request round trip per API |
 
 The `oauth_*` metrics are populated only with an OAUTHBEARER token
 **provider**. They make a misconfigured `token_endpoint` visible: without them
@@ -217,6 +295,59 @@ the expiry alone.
 ```text
 rate(krafka_oauth_token_fetch_failures_total[5m]) > 0
 (krafka_oauth_token_expiry_epoch_ms / 1000) - time()
+```
+
+## Health probes
+
+`health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
+`ShareConsumer` returns an owned `Health` snapshot without I/O: brokers
+connected and known, the group state, the poll and commit ages, the
+configured `max_poll_interval`, and whether the client is closed or hit a
+fatal error. `Kafka::health()` folds every live client of the handle: the
+worst group state, the consumer closest to its poll interval, any closed or
+fatal client.
+
+| Rule | False when |
+|---|---|
+| `is_live()` | The client is closed or hit a fatal error, the group state is `Lost` or `Closed`, or the poll age exceeds `max_poll_interval` |
+| `is_ready()` | Not live, no broker connected, or a group member that is not `Stable` |
+
+A rebalancing or `Fenced` member is live and not ready: its next poll
+rejoins, and a member that stops polling trips the poll-age rule. `Lost`
+means the member missed `max_poll_interval`. A fatal error is a producer whose
+every later send fails, a share consumer that can receive nothing more, or a
+member whose `group_instance_id` another process holds. The snapshot holds
+counts, durations, a state and flags, never error text, records or member
+ids. Idle connections close after `connections_max_idle`, so a client that
+sends nothing for longer reads not ready until its next request.
+
+krafka serves nothing; the handler is a few lines in the application:
+
+```rust,compile
+use krafka::Kafka;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn serve_probes(kafka: Kafka, addr: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0u8; 1024];
+        let n = socket.read(&mut request).await?;
+        let health = kafka.health();
+        let ok = if request[..n].starts_with(b"GET /ready") {
+            health.is_ready()
+        } else {
+            health.is_live()
+        };
+        let status = if ok { "200 OK" } else { "503 Service Unavailable" };
+        let response = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        socket.write_all(response.as_bytes()).await?;
+    }
+}
+
+// livenessProbe: GET /live, readinessProbe: GET /ready on port 8080.
+tokio::spawn(serve_probes(kafka.clone(), "0.0.0.0:8080"));
 ```
 
 ## Spans
@@ -334,7 +465,9 @@ Pushed names are `org.apache.kafka.<client type>.<metric>` with
 `producer`, `consumer` (the share consumer too) or `admin` as the client type —
 the KIP-714 names in the tables above, Java's where Java has the same metric.
 A subscription prefix such as `org.apache.kafka.producer.` selects them.
-Latencies are pushed as `.avg` and `.max` in milliseconds.
+Latencies are pushed as `.avg` and `.max` in milliseconds; `.max` is the
+recent maximum of the last 30 to 60 seconds, as in Java. A consumer also
+pushes `last.poll.seconds.ago`, as Java does.
 
 The broker-assigned client instance id lets an operator find a client's
 metrics:

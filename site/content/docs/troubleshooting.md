@@ -54,6 +54,9 @@ with `enable_auto_commit(false)` and commit after processing
   does not poll within it leaves the group and reports its partitions to
   `on_partitions_lost`. Lower `max_poll_records`, speed up the handler, or
   process concurrently ([Poll interval](@/docs/consumer.md#poll-interval-max-poll-interval)).
+  `krafka_consumer_last_poll_age_seconds / krafka_consumer_max_poll_interval_seconds`
+  approaching 1 shows it before the member leaves, and `health().group` reads
+  `Lost` after ([Metrics](@/docs/metrics.md#alerting-on-a-consumer)).
 - **Pods restart.** Each new member triggers a rebalance. A
   [static member](@/docs/consumer.md#static-group-membership-kip-345) that
   rejoins within `session_timeout` keeps its partitions.
@@ -75,6 +78,9 @@ with `enable_auto_commit(false)` and commit after processing
 - **The partition is paused** and was never resumed.
 
 `lag()` reports position, watermarks and lag per partition without a request.
+`partition_lag_series(cap)` puts the highest-lag partitions in the metrics as
+`krafka_consumer_partition_lag{topic,partition}`, so the stuck one is named
+([Metrics](@/docs/metrics.md#alerting-on-a-consumer)).
 
 ## A commit fails with `REBALANCE_IN_PROGRESS`
 

@@ -1,0 +1,16 @@
+diff -ruN a/src/metrics.rs b/src/metrics.rs
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -382,12 +382,8 @@
+ ) -> (Vec<LaggingPartition>, u64) {
+     let mut ranked: Vec<(u64, &str, i32)> = known.map(|(t, p, lag)| (lag, t, p)).collect();
+     if ranked.len() > cap {
+-        if cap > 0 {
+-            ranked.select_nth_unstable_by(cap - 1, lag_rank);
+-        }
+         ranked.truncate(cap);
+     }
+-    ranked.sort_unstable_by(lag_rank);
+     let kept: Vec<LaggingPartition> = ranked
+         .into_iter()
+         .map(|(lag, topic, partition)| LaggingPartition {

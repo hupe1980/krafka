@@ -26,7 +26,7 @@ fn test_consumer() -> Consumer {
         pool,
         state: Arc::new(SyncMutex::new(SubscriptionState::default())),
         commit_gate: Arc::new(tokio::sync::Mutex::new(())),
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
         wakeup_flag: AtomicBool::new(false),
         wakeup_notify: tokio::sync::Notify::new(),
         group_coordinator: None,

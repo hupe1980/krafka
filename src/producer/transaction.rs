@@ -2261,6 +2261,12 @@ impl TransactionalProducer {
         self.producer.metrics()
     }
 
+    /// Producer health; see [`Producer::health`].
+    #[inline]
+    pub fn health(&self) -> crate::metrics::Health {
+        self.producer.health()
+    }
+
     /// The KIP-714 client instance id; see [`Producer::client_instance_id`].
     ///
     /// # Errors

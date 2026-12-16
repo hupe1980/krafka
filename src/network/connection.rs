@@ -872,6 +872,8 @@ struct PendingRequest {
     api_version: i16,
     /// The request's budget, for the timeout error.
     timeout: Duration,
+    /// When the request finished writing; its round trip starts here.
+    sent_at: Instant,
     /// In-flight slot held for the lifetime of this request.
     ///
     /// Dropped when the entry leaves the pending map (response dispatched,
@@ -1825,6 +1827,7 @@ impl BrokerConnection {
                                 &mut delay_queue,
                                 &mut delay_keys,
                                 &throttle_until,
+                                &metrics,
                                 frame,
                                 &broker_address,
                             ) {
@@ -2049,6 +2052,7 @@ impl BrokerConnection {
                         api_key,
                         api_version,
                         timeout: budget,
+                        sent_at: Instant::now(),
                         _permit: permit,
                     },
                 );
@@ -2097,6 +2101,7 @@ impl BrokerConnection {
         delay_queue: &mut DelayQueue<i32>,
         delay_keys: &mut AHashMap<i32, delay_queue::Key>,
         throttle_until: &parking_lot::Mutex<Instant>,
+        metrics: &ConnectionRecorder,
         response: Bytes,
         broker_address: &str,
     ) -> Result<()> {
@@ -2134,6 +2139,12 @@ impl BrokerConnection {
         let mut response_buf = response.slice(..);
         match ResponseHeader::decode(&mut response_buf, req.api_key, req.api_version) {
             Ok(_header) => {
+                let now = Instant::now();
+                metrics.request_latency.record_at(
+                    req.api_key,
+                    now.saturating_duration_since(req.sent_at),
+                    now,
+                );
                 let header_size = response.len() - response_buf.len();
                 let body = response.slice(header_size..);
                 if let Some(throttle_time_ms) =
@@ -2972,6 +2983,7 @@ mod tests {
             &mut delay_queue,
             &mut delay_keys,
             &throttle_until,
+            &ConnectionRecorder::default(),
             Bytes::copy_from_slice(&42i32.to_be_bytes()),
             "broker-1:9092",
         );
@@ -2990,6 +3002,7 @@ mod tests {
                 api_key: ApiKey::Metadata,
                 api_version: 9,
                 timeout: Duration::from_secs(30),
+                sent_at: Instant::now(),
                 _permit: test_permit(),
             },
         );
@@ -3002,6 +3015,7 @@ mod tests {
             &mut delay_queue,
             &mut delay_keys,
             &throttle_until,
+            &ConnectionRecorder::default(),
             Bytes::copy_from_slice(&correlation_id.to_be_bytes()),
             "broker-1:9092",
         )

@@ -1011,6 +1011,24 @@ impl SubscriptionState {
         (total, max)
     }
 
+    /// The `cap` assigned partitions with the highest known lag, and how
+    /// many assigned partitions were left out.
+    pub(super) fn top_lagging(
+        &self,
+        isolation_level: IsolationLevel,
+        cap: usize,
+    ) -> (Vec<crate::metrics::LaggingPartition>, u64) {
+        crate::metrics::top_lagging(
+            self.partitions
+                .iter()
+                .filter_map(|((topic, partition), r)| {
+                    Some((topic.as_str(), *partition, r.lag(isolation_level)?))
+                }),
+            self.partitions.len(),
+            cap,
+        )
+    }
+
     /// Per-partition lag and the partitions whose watermark is older than
     /// `threshold`.
     pub(super) fn lag_report(

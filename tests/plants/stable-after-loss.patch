@@ -1,0 +1,13 @@
+diff -ruN a/src/consumer/group/mod.rs b/src/consumer/group/mod.rs
+--- a/src/consumer/group/mod.rs
++++ b/src/consumer/group/mod.rs
+@@ -599,9 +599,6 @@
+     /// only; consumes none.
+     pub(crate) fn health(&self) -> (crate::metrics::GroupHealth, bool) {
+         use crate::metrics::GroupHealth;
+-        if self.poll_interval_exceeded() {
+-            return (GroupHealth::Lost, false);
+-        }
+         let state = self.state();
+         if state == GroupState::Dead {
+             return (GroupHealth::Fenced, true);

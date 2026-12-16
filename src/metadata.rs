@@ -1037,6 +1037,11 @@ impl ClusterMetadata {
         self.inner.cache.load().brokers.get(&broker_id).cloned()
     }
 
+    /// Number of brokers in the cached metadata.
+    pub(crate) fn broker_count(&self) -> usize {
+        self.inner.cache.load().brokers.len()
+    }
+
     /// Get all brokers.
     pub fn brokers(&self) -> Vec<BrokerInfo> {
         let mut brokers: Vec<BrokerInfo> =

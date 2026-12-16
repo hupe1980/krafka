@@ -181,6 +181,7 @@ pub(crate) async fn commit(
     if inner.closed.load(Ordering::Acquire) {
         return Err(KrafkaError::closed("share consumer is closed"));
     }
+    let started = tokio::time::Instant::now();
     inner.accept_delivered();
     let waiter = CommitWaiter::new();
     {
@@ -219,6 +220,7 @@ pub(crate) async fn commit(
     let results = waiter.finish(&unresolved);
     if results.values().all(Result::is_ok) {
         inner.metrics.record_commit();
+        inner.metrics.record_commit_success(started.elapsed());
     }
     Ok(results)
 }

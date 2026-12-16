@@ -594,6 +594,42 @@ impl GroupCoordinator {
                 && (self.rejoin_in_flight() || self.pending_rebalance.lock().is_some()))
     }
 
+    /// The membership as a health probe reports it, and whether the member
+    /// can never rejoin (another process holds its instance id). Reads flags
+    /// only; consumes none.
+    pub(crate) fn health(&self) -> (crate::metrics::GroupHealth, bool) {
+        use crate::metrics::GroupHealth;
+        if self.poll_interval_exceeded() {
+            return (GroupHealth::Lost, false);
+        }
+        let state = self.state();
+        if state == GroupState::Dead {
+            return (GroupHealth::Fenced, true);
+        }
+        if self.membership_lost.load(Ordering::Acquire) || self.heartbeat.member_invalidated() {
+            return (GroupHealth::Fenced, false);
+        }
+        let health = match state {
+            GroupState::Stable
+                if self.heartbeat.rebalance_pending()
+                    || self.assignment_changed.load(Ordering::Acquire) =>
+            {
+                GroupHealth::Rebalancing
+            }
+            GroupState::Stable => GroupHealth::Stable,
+            GroupState::Joining | GroupState::AwaitingSync | GroupState::PreparingRebalance => {
+                GroupHealth::Rebalancing
+            }
+            GroupState::Unjoined | GroupState::Leaving | GroupState::Dead
+                if self.rejoin_in_flight() =>
+            {
+                GroupHealth::Rebalancing
+            }
+            GroupState::Unjoined | GroupState::Leaving | GroupState::Dead => GroupHealth::Unjoined,
+        };
+        (health, false)
+    }
+
     pub(crate) async fn ownership_changed(&self) {
         let changed = self.heartbeat.changed.notified();
         if !self.delivery_interrupted() {

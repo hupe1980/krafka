@@ -237,6 +237,25 @@ impl ConsumerBuilder {
         self
     }
 
+    /// Report the lag of the `cap` assigned partitions with the highest lag
+    /// in [`Metrics`](crate::metrics::Metrics), rendered as
+    /// `krafka_consumer_partition_lag{topic,partition}`, so a stuck
+    /// partition is named. The rest are counted in
+    /// `krafka_consumer_lag_series_omitted`. Ties rank by topic, then
+    /// partition; a revoked partition leaves at the next snapshot. The lag
+    /// comes from the watermark the last fetch returned: no request is sent.
+    ///
+    /// Each series is one per partition in the metrics backend; 100 is a
+    /// good start. `cap` must be between 1 and
+    /// [`MAX_PARTITION_LAG_SERIES`](super::MAX_PARTITION_LAG_SERIES), or
+    /// `build()` fails.
+    ///
+    /// Default: off.
+    pub fn partition_lag_series(mut self, cap: usize) -> Self {
+        self.config.partition_lag_series = Some(cap);
+        self
+    }
+
     /// Set the client rack ID for closest-replica fetching (KIP-392).
     ///
     /// When configured, the consumer includes its rack in fetch requests.

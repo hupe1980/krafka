@@ -22,6 +22,10 @@
 //!
 //! Counters are monotonic for a client's lifetime. A snapshot carries every
 //! section; the sections a client does not use read zero.
+//!
+//! Timed operations are histograms over [`LATENCY_BUCKETS`] with a lifetime
+//! and a recent maximum. `health()` on the same clients returns a [`Health`]
+//! snapshot for liveness and readiness probes.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -32,6 +36,9 @@ use tokio::time::Instant;
 use ahash::AHashMap;
 
 use crate::network::ConnectionPool;
+
+mod health;
+pub use health::{GroupHealth, Health};
 
 /// Default maximum number of distinct topics a producer tracks in
 /// [`ProducerMetrics::topics`].
@@ -122,7 +129,44 @@ impl Drop for ActivityGuard<'_> {
     }
 }
 
-/// Count, total and maximum of a timed operation.
+/// Upper bounds of the latency histogram buckets, shared by every timed
+/// operation. [`Latency::buckets`] has one more bucket, for samples above the
+/// last bound. The table is fixed, so histograms of different clients add up.
+pub const LATENCY_BUCKETS: [Duration; 14] = [
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_micros(2_500),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_millis(2_500),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// Number of histogram buckets: one per bound plus the overflow bucket.
+const BUCKETS: usize = LATENCY_BUCKETS.len() + 1;
+
+/// [`LATENCY_BUCKETS`] in nanoseconds, for the record path.
+const BUCKET_NANOS: [u64; LATENCY_BUCKETS.len()] = {
+    let mut out = [0u64; LATENCY_BUCKETS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = LATENCY_BUCKETS[i].as_nanos() as u64;
+        i += 1;
+    }
+    out
+};
+
+/// The window [`Latency::recent_max`] rotates over.
+pub const RECENT_MAX_WINDOW: Duration = Duration::from_secs(30);
+
+/// Histogram, total and maxima of a timed operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Latency {
@@ -130,8 +174,15 @@ pub struct Latency {
     pub count: u64,
     /// Sum of every sample.
     pub sum: Duration,
-    /// Largest sample.
+    /// Largest sample since the client was built.
     pub max: Duration,
+    /// Largest sample of the current and the previous
+    /// [`RECENT_MAX_WINDOW`]: a spike leaves it within two windows.
+    pub recent_max: Duration,
+    /// Samples per bucket: `buckets[i]` counts samples above
+    /// `LATENCY_BUCKETS[i - 1]` and at most `LATENCY_BUCKETS[i]`; the last
+    /// entry counts samples above the last bound. Not cumulative.
+    pub buckets: [u64; BUCKETS],
 }
 
 impl Latency {
@@ -148,6 +199,10 @@ impl Latency {
         self.count += other.count;
         self.sum += other.sum;
         self.max = self.max.max(other.max);
+        self.recent_max = self.recent_max.max(other.recent_max);
+        for (ours, theirs) in self.buckets.iter_mut().zip(other.buckets) {
+            *ours += theirs;
+        }
     }
 }
 
@@ -283,6 +338,81 @@ pub struct ConsumerMetrics {
     pub poll_latency: Latency,
     /// Duration of fetch round trips.
     pub fetch_latency: Latency,
+    /// Duration of successful offset or acknowledgement commits.
+    pub commit_latency: Latency,
+    /// Time since a `poll`/`recv` round last started or returned, measured
+    /// from the build before the first one (a gauge). An idle `recv` starts a
+    /// round every second.
+    pub last_poll_age: Duration,
+    /// The configured `max_poll_interval`; zero without a consumer group.
+    /// Alert on `last_poll_age / max_poll_interval` approaching one.
+    pub max_poll_interval: Duration,
+    /// The assigned partitions with the highest lag, highest first, ties by
+    /// topic then partition, when
+    /// [`partition_lag_series`](crate::consumer::ConsumerBuilder::partition_lag_series)
+    /// is on; empty otherwise. At most the configured cap.
+    pub lagging_partitions: Vec<LaggingPartition>,
+    /// Assigned partitions left out of [`lagging_partitions`](Self::lagging_partitions):
+    /// beyond the cap, or without a known lag yet. Zero while the series are
+    /// off.
+    pub lag_series_omitted: u64,
+}
+
+/// One partition of [`ConsumerMetrics::lagging_partitions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LaggingPartition {
+    /// Topic name.
+    pub topic: String,
+    /// Partition number.
+    pub partition: crate::PartitionId,
+    /// Records between the position and the readable end of the log, from
+    /// the watermark the last fetch returned.
+    pub lag: u64,
+}
+
+/// Rank by lag, highest first, then topic, then partition.
+fn lag_rank(a: &(u64, &str, i32), b: &(u64, &str, i32)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| a.2.cmp(&b.2))
+}
+
+/// The `cap` partitions with the highest lag of `assigned` partitions whose
+/// lag is known, and how many of the `assigned` were left out. Selection is
+/// linear; only the kept entries are sorted and copied.
+pub(crate) fn top_lagging<'a>(
+    known: impl Iterator<Item = (&'a str, i32, u64)>,
+    assigned: usize,
+    cap: usize,
+) -> (Vec<LaggingPartition>, u64) {
+    let mut ranked: Vec<(u64, &str, i32)> = known.map(|(t, p, lag)| (lag, t, p)).collect();
+    if ranked.len() > cap {
+        if cap > 0 {
+            ranked.select_nth_unstable_by(cap - 1, lag_rank);
+        }
+        ranked.truncate(cap);
+    }
+    ranked.sort_unstable_by(lag_rank);
+    let kept: Vec<LaggingPartition> = ranked
+        .into_iter()
+        .map(|(lag, topic, partition)| LaggingPartition {
+            topic: topic.to_string(),
+            partition,
+            lag,
+        })
+        .collect();
+    let omitted = assigned.saturating_sub(kept.len()) as u64;
+    (kept, omitted)
+}
+
+/// How close a consumer is to its poll interval; zero without one.
+fn poll_pressure(age: Duration, interval: Duration) -> f64 {
+    if interval.is_zero() {
+        0.0
+    } else {
+        age.as_secs_f64() / interval.as_secs_f64()
+    }
 }
 
 impl ConsumerMetrics {
@@ -307,6 +437,29 @@ impl ConsumerMetrics {
         self.decoding.add(other.decoding);
         self.poll_latency.add(&other.poll_latency);
         self.fetch_latency.add(&other.fetch_latency);
+        self.commit_latency.add(&other.commit_latency);
+        // The pair of the consumer closest to its poll interval.
+        let ours = poll_pressure(self.last_poll_age, self.max_poll_interval);
+        let theirs = poll_pressure(other.last_poll_age, other.max_poll_interval);
+        if theirs > ours || (theirs == ours && other.last_poll_age > self.last_poll_age) {
+            self.last_poll_age = other.last_poll_age;
+            self.max_poll_interval = other.max_poll_interval;
+        }
+        self.lag_series_omitted += other.lag_series_omitted;
+        if !other.lagging_partitions.is_empty() {
+            let mut all = std::mem::take(&mut self.lagging_partitions);
+            all.extend(other.lagging_partitions.iter().cloned());
+            all.sort_by(|a, b| {
+                lag_rank(
+                    &(a.lag, a.topic.as_str(), a.partition),
+                    &(b.lag, b.topic.as_str(), b.partition),
+                )
+            });
+            // One series per partition: two consumers of one handle can
+            // hold the same partition in different groups.
+            all.dedup_by(|b, a| a.topic == b.topic && a.partition == b.partition);
+            self.lagging_partitions = all;
+        }
     }
 }
 
@@ -346,6 +499,19 @@ pub struct ConnectionMetrics {
     /// Expiry of the cached OAUTHBEARER token, in milliseconds since the Unix
     /// epoch; `0` when unknown (a gauge).
     pub oauth_token_expiry_epoch_ms: u64,
+    /// Round-trip time per API, from the request leaving to its response
+    /// arriving, for every API that was answered, in API key order.
+    pub request_latency: Vec<RequestLatency>,
+}
+
+/// One API's entry of [`ConnectionMetrics::request_latency`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestLatency {
+    /// The API name as the Kafka protocol spells it, such as `"Fetch"`.
+    pub api: &'static str,
+    /// Round-trip times of its requests.
+    pub latency: Latency,
 }
 
 impl Metrics {
@@ -358,28 +524,46 @@ impl Metrics {
     }
 
     /// The snapshot in the Prometheus text exposition format, under
-    /// `krafka_*` names.
+    /// `krafka_*` names: [`prometheus_text_with`](Self::prometheus_text_with)
+    /// and [`Naming::Krafka`].
+    #[must_use]
+    pub fn prometheus_text(&self) -> String {
+        self.prometheus_text_with(Naming::Krafka)
+    }
+
+    /// The snapshot in the Prometheus text exposition format, under the names
+    /// `naming` chooses.
     ///
-    /// A client's snapshot labels every series with `client_id`; the
+    /// Timed operations are histograms over [`LATENCY_BUCKETS`], so
+    /// `histogram_quantile` works across instances:
+    ///
+    /// ```text
+    /// histogram_quantile(0.99, sum by (le) (rate(krafka_producer_send_latency_seconds_bucket[5m])))
+    /// ```
+    ///
+    /// A client's snapshot labels every series with its `client_id`; the
     /// [`Kafka::metrics`](crate::Kafka::metrics) sum has no client label.
     /// Two clients with the same `client_id` rendered into one scrape
     /// collide: scrape the `Kafka` sum, or give the handles distinct ids.
+    /// Label values come only from the `client_id`, topic names, partition
+    /// numbers and API names, never from record data.
     #[must_use]
-    pub fn prometheus_text(&self) -> String {
+    pub fn prometheus_text_with(&self, naming: Naming) -> String {
+        let mut out = String::with_capacity(16 * 1024);
+        match naming {
+            Naming::Krafka => self.render_krafka(&mut out),
+            Naming::OpenTelemetry => self.render_otel(&mut out),
+        }
+        out
+    }
+
+    fn render_krafka(&self, out: &mut String) {
         let client = self
             .client_id
             .as_deref()
             .map(|id| format!("client_id=\"{}\"", escape_label(id)));
-        let labels = |extra: Option<String>| -> String {
-            let parts: Vec<String> = client.iter().cloned().chain(extra).collect();
-            if parts.is_empty() {
-                String::new()
-            } else {
-                format!("{{{}}}", parts.join(","))
-            }
-        };
-        let plain = labels(None);
-        let mut out = String::with_capacity(8 * 1024);
+        let base: Vec<&str> = client.as_deref().into_iter().collect();
+        let plain = braces(&base);
 
         for m in self.scalars() {
             let kind = match m.kind {
@@ -390,23 +574,64 @@ impl Metrics {
             let _ = writeln!(out, "# TYPE {} {kind}", m.prometheus);
             let _ = writeln!(out, "{}{plain} {}", m.prometheus, m.value);
         }
+        let c = &self.consumer;
+        for (name, help, value) in [
+            (
+                "krafka_consumer_last_poll_age_seconds",
+                "Time since a poll or recv round last started or returned.",
+                c.last_poll_age,
+            ),
+            (
+                "krafka_consumer_max_poll_interval_seconds",
+                "The configured max_poll_interval; 0 without a consumer group.",
+                c.max_poll_interval,
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(out, "{name}{plain} {}", value.as_secs_f64());
+        }
         for m in self.latencies() {
             let name = m.prometheus;
-            let _ = writeln!(out, "# HELP {name}_seconds {}", m.help);
-            let _ = writeln!(out, "# TYPE {name}_seconds summary");
+            write_histogram_header(out, &format!("{name}_seconds"), m.help);
+            write_histogram(out, &format!("{name}_seconds"), &base, &m.value);
             let _ = writeln!(
                 out,
-                "{name}_seconds_sum{plain} {}",
-                m.value.sum.as_secs_f64()
+                "# HELP {name}_max_seconds Largest sample of the last 30 to 60 seconds: {}",
+                m.help
             );
-            let _ = writeln!(out, "{name}_seconds_count{plain} {}", m.value.count);
-            let _ = writeln!(out, "# HELP {name}_max_seconds Largest sample: {}", m.help);
             let _ = writeln!(out, "# TYPE {name}_max_seconds gauge");
             let _ = writeln!(
                 out,
                 "{name}_max_seconds{plain} {}",
-                m.value.max.as_secs_f64()
+                m.value.recent_max.as_secs_f64()
             );
+        }
+        let requests = &self.connections.request_latency;
+        if !requests.is_empty() {
+            let name = "krafka_request_latency_seconds";
+            write_histogram_header(out, name, "Request round-trip time per API.");
+            for r in requests {
+                let api = format!("api=\"{}\"", r.api);
+                let labels: Vec<&str> = base.iter().copied().chain([api.as_str()]).collect();
+                write_histogram(out, name, &labels, &r.latency);
+            }
+            let name = "krafka_request_latency_max_seconds";
+            let _ = writeln!(
+                out,
+                "# HELP {name} Largest round-trip time of the last 30 to 60 seconds, per API."
+            );
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for r in requests {
+                let api = format!("api=\"{}\"", r.api);
+                let labels: Vec<&str> = base.iter().copied().chain([api.as_str()]).collect();
+                let _ = writeln!(
+                    out,
+                    "{name}{} {}",
+                    braces(&labels),
+                    r.latency.recent_max.as_secs_f64()
+                );
+            }
         }
         if !self.producer.topics.is_empty() {
             type Field = fn(&TopicMetrics) -> u64;
@@ -431,13 +656,77 @@ impl Metrics {
                 let _ = writeln!(out, "# HELP {name} {help}");
                 let _ = writeln!(out, "# TYPE {name} counter");
                 for topic in &self.producer.topics {
-                    let topic_labels =
-                        labels(Some(format!("topic=\"{}\"", escape_label(&topic.topic))));
-                    let _ = writeln!(out, "{name}{topic_labels} {}", field(topic));
+                    let topic_label = format!("topic=\"{}\"", escape_label(&topic.topic));
+                    let labels: Vec<&str> =
+                        base.iter().copied().chain([topic_label.as_str()]).collect();
+                    let _ = writeln!(out, "{name}{} {}", braces(&labels), field(topic));
                 }
             }
         }
-        out
+        if !c.lagging_partitions.is_empty() {
+            let name = "krafka_consumer_partition_lag";
+            let _ = writeln!(
+                out,
+                "# HELP {name} Records behind the end of the log, for the assigned partitions with the highest lag."
+            );
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for p in &c.lagging_partitions {
+                let tp = format!(
+                    "topic=\"{}\",partition=\"{}\"",
+                    escape_label(&p.topic),
+                    p.partition
+                );
+                let labels: Vec<&str> = base.iter().copied().chain([tp.as_str()]).collect();
+                let _ = writeln!(out, "{name}{} {}", braces(&labels), p.lag);
+            }
+        }
+    }
+
+    /// The OpenTelemetry messaging metrics, as Prometheus names them.
+    fn render_otel(&self, out: &mut String) {
+        let client = self
+            .client_id
+            .as_deref()
+            .map(|id| format!("messaging_client_id=\"{}\"", escape_label(id)));
+        let mut base: Vec<&str> = vec!["messaging_system_name=\"kafka\""];
+        base.extend(client.as_deref());
+        let with_op = |op: &'static str| -> String { format!("messaging_operation_name=\"{op}\"") };
+
+        let name = "messaging_client_operation_duration_seconds";
+        write_histogram_header(
+            out,
+            name,
+            "Duration of messaging operation initiated by a producer or consumer client.",
+        );
+        for (op, latency) in [
+            ("send", &self.producer.send_latency),
+            ("poll", &self.consumer.poll_latency),
+            ("commit", &self.consumer.commit_latency),
+        ] {
+            let op = with_op(op);
+            let labels: Vec<&str> = base.iter().copied().chain([op.as_str()]).collect();
+            write_histogram(out, name, &labels, latency);
+        }
+        for (name, help, op, value) in [
+            (
+                "messaging_client_sent_messages_total",
+                "Number of messages producer attempted to send to the broker.",
+                "send",
+                self.producer.records_sent,
+            ),
+            (
+                "messaging_client_consumed_messages_total",
+                "Number of messages that were delivered to the application.",
+                "poll",
+                self.consumer.records_received,
+            ),
+        ] {
+            let op = with_op(op);
+            let labels: Vec<&str> = base.iter().copied().chain([op.as_str()]).collect();
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            let _ = writeln!(out, "{name}{} {value}", braces(&labels));
+        }
     }
 
     /// Every counter and gauge, with its Prometheus name and its KIP-714 name.
@@ -707,6 +996,14 @@ impl Metrics {
             s(
                 Consumer,
                 Gauge,
+                "krafka_consumer_lag_series_omitted",
+                "partition.lag.series.omitted",
+                "Assigned partitions left out of krafka_consumer_partition_lag.",
+                c.lag_series_omitted,
+            ),
+            s(
+                Consumer,
+                Gauge,
                 "krafka_consumer_assigned_partitions",
                 "coordinator.assigned.partitions",
                 "Assigned partitions.",
@@ -869,6 +1166,13 @@ impl Metrics {
                 self.consumer.fetch_latency,
             ),
             t(
+                Consumer,
+                "krafka_consumer_commit_latency",
+                "commit.latency",
+                "Duration of successful offset or acknowledgement commits.",
+                self.consumer.commit_latency,
+            ),
+            t(
                 Connection,
                 "krafka_tls_handshake_latency",
                 "tls.handshake.latency",
@@ -939,6 +1243,57 @@ fn escape_label(value: &str) -> String {
     out
 }
 
+/// `{a,b}`, or nothing without labels.
+fn braces(labels: &[&str]) -> String {
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!("{{{}}}", labels.join(","))
+    }
+}
+
+fn write_histogram_header(out: &mut String, name: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+}
+
+/// One histogram's cumulative `_bucket` series, `_sum` and `_count`. The
+/// `+Inf` bucket and `_count` are the same number.
+fn write_histogram(out: &mut String, name: &str, labels: &[&str], latency: &Latency) {
+    let mut cumulative = 0u64;
+    for (i, count) in latency.buckets.iter().enumerate() {
+        cumulative += count;
+        let le = LATENCY_BUCKETS
+            .get(i)
+            .map_or_else(|| "+Inf".to_string(), |b| b.as_secs_f64().to_string());
+        let le = format!("le=\"{le}\"");
+        let with_le: Vec<&str> = labels.iter().copied().chain([le.as_str()]).collect();
+        let _ = writeln!(out, "{name}_bucket{} {cumulative}", braces(&with_le));
+    }
+    let plain = braces(labels);
+    let _ = writeln!(out, "{name}_sum{plain} {}", latency.sum.as_secs_f64());
+    let _ = writeln!(out, "{name}_count{plain} {cumulative}");
+}
+
+/// Which metric names [`Metrics::prometheus_text_with`] renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Naming {
+    /// Every metric, under `krafka_*` names. The default.
+    #[default]
+    Krafka,
+    /// Only the OpenTelemetry messaging client metrics, as Prometheus names
+    /// them: `messaging_client_operation_duration_seconds` (a histogram over
+    /// the send, poll and commit operations),
+    /// `messaging_client_sent_messages_total` and
+    /// `messaging_client_consumed_messages_total`, labelled
+    /// `messaging_system_name="kafka"`, `messaging_operation_name` and
+    /// `messaging_client_id`. These conventions are in Development status as
+    /// of 2026-12-16 and may change; append this rendering to
+    /// [`Naming::Krafka`] when a dashboard needs both.
+    OpenTelemetry,
+}
+
 /// The id a broker assigns a client for KIP-714 telemetry, as Java's
 /// `clientInstanceId(Duration)` returns it. Operators find a client's pushed
 /// metrics by it.
@@ -977,8 +1332,23 @@ impl std::fmt::Display for ClientInstanceId {
 pub(crate) struct MetricsSource {
     client_id: String,
     pool: Arc<ConnectionPool>,
+    metadata: Arc<crate::metadata::ClusterMetadata>,
     producer: Option<Arc<ProducerRecorder>>,
     consumer: Option<Arc<ConsumerRecorder>>,
+    /// The client's own state, read at snapshot time; set once after build.
+    probe: std::sync::OnceLock<Box<dyn Probe>>,
+}
+
+/// What a snapshot reads from a client's state rather than from its
+/// recorders. Called without any client lock held; must do no I/O.
+pub(crate) trait Probe: Send + Sync {
+    /// The lag series, when the client keeps them.
+    fn lagging_partitions(&self) -> Option<(Vec<LaggingPartition>, u64)> {
+        None
+    }
+
+    /// Fill the client's part of `health`: closed, fatal and group state.
+    fn health(&self, health: &mut Health);
 }
 
 impl MetricsSource {
@@ -998,8 +1368,10 @@ impl MetricsSource {
         Arc::new(Self {
             client_id: kafka.client_id().to_string(),
             pool: Arc::clone(kafka.pool()),
+            metadata: Arc::clone(kafka.metadata()),
             producer: None,
             consumer: None,
+            probe: std::sync::OnceLock::new(),
         })
     }
 
@@ -1011,8 +1383,10 @@ impl MetricsSource {
         let source = Arc::new(Self {
             client_id: kafka.client_id().to_string(),
             pool: Arc::clone(kafka.pool()),
+            metadata: Arc::clone(kafka.metadata()),
             producer,
             consumer,
+            probe: std::sync::OnceLock::new(),
         });
         kafka.register_metrics(&source);
         source
@@ -1027,8 +1401,38 @@ impl MetricsSource {
         self.pool.cluster_id()
     }
 
+    /// Attach the client's state. Later calls are ignored.
+    pub(crate) fn set_probe(&self, probe: impl Probe + 'static) {
+        let _ = self.probe.set(Box::new(probe));
+    }
+
+    /// The client's [`Health`]. Reads atomics and short-lived locks only.
+    pub(crate) fn health(&self) -> Health {
+        let mut health = Health::connectivity(&self.pool, &self.metadata);
+        if let Some(consumer) = &self.consumer {
+            let now = Instant::now();
+            health.last_poll_age = Some(consumer.last_poll_age(now));
+            health.last_commit_age = consumer.last_commit_age(now);
+            let interval = consumer.max_poll_interval();
+            health.max_poll_interval = (!interval.is_zero()).then_some(interval);
+        }
+        if let Some(probe) = self.probe.get() {
+            probe.health(&mut health);
+        }
+        health
+    }
+
     /// The client's own counters: no connections, no client id.
     pub(crate) fn client_counters(&self) -> Metrics {
+        let mut consumer = self
+            .consumer
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        if let Some((series, omitted)) = self.probe.get().and_then(|p| p.lagging_partitions()) {
+            consumer.lagging_partitions = series;
+            consumer.lag_series_omitted = omitted;
+        }
         Metrics {
             client_id: None,
             producer: self
@@ -1036,11 +1440,7 @@ impl MetricsSource {
                 .as_ref()
                 .map(|p| p.snapshot())
                 .unwrap_or_default(),
-            consumer: self
-                .consumer
-                .as_ref()
-                .map(|c| c.snapshot())
-                .unwrap_or_default(),
+            consumer,
             connections: ConnectionMetrics::default(),
         }
     }
@@ -1130,21 +1530,70 @@ impl Gauge {
     }
 }
 
-/// Count, total and maximum of a timed operation.
-#[derive(Debug, Default)]
+/// Bits of a window slot that hold the maximum, in nanoseconds (about 18
+/// minutes; longer samples saturate). The bits above hold the window epoch.
+const SLOT_MAX_BITS: u32 = 40;
+const SLOT_MAX_MASK: u64 = (1 << SLOT_MAX_BITS) - 1;
+const SLOT_EPOCH_MASK: u64 = (1 << (64 - SLOT_MAX_BITS)) - 1;
+
+/// Histogram, sum and maxima of a timed operation. Recording is a binary
+/// search over a fixed table and a few `Relaxed` atomic operations: no lock,
+/// no allocation.
+#[derive(Debug)]
 pub(crate) struct LatencyRecorder {
-    count: AtomicU64,
+    buckets: [AtomicU64; BUCKETS],
     sum_nanos: AtomicU64,
     max_nanos: AtomicU64,
+    /// Two window slots, by epoch parity, each `epoch << 40 | max`.
+    window: [AtomicU64; 2],
+    /// Where window epochs are counted from.
+    origin: Instant,
+}
+
+impl Default for LatencyRecorder {
+    fn default() -> Self {
+        Self {
+            buckets: Default::default(),
+            sum_nanos: AtomicU64::new(0),
+            max_nanos: AtomicU64::new(0),
+            window: Default::default(),
+            origin: Instant::now(),
+        }
+    }
 }
 
 impl LatencyRecorder {
     #[inline]
     pub(crate) fn record(&self, duration: Duration) {
+        self.record_at(duration, Instant::now());
+    }
+
+    /// Record a sample that ended at `now`.
+    #[inline]
+    pub(crate) fn record_at(&self, duration: Duration, now: Instant) {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        let bucket = BUCKET_NANOS.partition_point(|&bound| bound < nanos);
+        if let Some(b) = self.buckets.get(bucket) {
+            b.fetch_add(1, Ordering::Relaxed);
+        }
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
         self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+
+        let epoch = self.epoch(now);
+        let packed = (epoch << SLOT_MAX_BITS) | nanos.min(SLOT_MAX_MASK);
+        let slot = &self.window[(epoch & 1) as usize];
+        // A slot still holding an older epoch starts over.
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            (current >> SLOT_MAX_BITS != epoch
+                || current & SLOT_MAX_MASK < nanos.min(SLOT_MAX_MASK))
+            .then_some(packed)
+        });
+    }
+
+    #[inline]
+    fn epoch(&self, now: Instant) -> u64 {
+        (now.saturating_duration_since(self.origin).as_secs() / RECENT_MAX_WINDOW.as_secs())
+            & SLOT_EPOCH_MASK
     }
 
     /// Time from now until the returned guard is dropped.
@@ -1156,11 +1605,37 @@ impl LatencyRecorder {
         }
     }
 
+    /// The largest sample of the current and the previous window at `now`.
+    fn recent_max(&self, now: Instant) -> Duration {
+        let epoch = self.epoch(now);
+        let previous = epoch.wrapping_sub(1) & SLOT_EPOCH_MASK;
+        let max = self
+            .window
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .filter(|v| {
+                let e = v >> SLOT_MAX_BITS;
+                e == epoch || e == previous
+            })
+            .map(|v| v & SLOT_MAX_MASK)
+            .max()
+            .unwrap_or(0);
+        Duration::from_nanos(max)
+    }
+
     pub(crate) fn snapshot(&self) -> Latency {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub(crate) fn snapshot_at(&self, now: Instant) -> Latency {
+        let buckets: [u64; BUCKETS] =
+            std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed));
         Latency {
-            count: self.count.load(Ordering::Relaxed),
+            count: buckets.iter().sum(),
             sum: Duration::from_nanos(self.sum_nanos.load(Ordering::Relaxed)),
             max: Duration::from_nanos(self.max_nanos.load(Ordering::Relaxed)),
+            recent_max: self.recent_max(now),
+            buckets,
         }
     }
 }
@@ -1173,7 +1648,111 @@ pub(crate) struct LatencyTimer<'a> {
 
 impl Drop for LatencyTimer<'_> {
     fn drop(&mut self) {
-        self.recorder.record(self.started.elapsed());
+        let now = Instant::now();
+        self.recorder
+            .record_at(now.saturating_duration_since(self.started), now);
+    }
+}
+
+/// One latency histogram per API the client speaks, indexed by API key.
+#[derive(Debug)]
+pub(crate) struct RequestLatencies {
+    /// One recorder per entry of the supported-API table.
+    slots: Box<[LatencyRecorder]>,
+    /// API key to slot; `u8::MAX` for an API without one.
+    index: [u8; 128],
+}
+
+impl Default for RequestLatencies {
+    fn default() -> Self {
+        let apis = crate::protocol::versions::SUPPORTED_API_VERSIONS;
+        let mut index = [u8::MAX; 128];
+        for (slot, api) in apis.iter().enumerate() {
+            if let (Some(i), Ok(slot)) = (
+                usize::try_from(api.api_key)
+                    .ok()
+                    .filter(|i| *i < index.len()),
+                u8::try_from(slot),
+            ) {
+                index[i] = slot;
+            }
+        }
+        Self {
+            slots: apis.iter().map(|_| LatencyRecorder::default()).collect(),
+            index,
+        }
+    }
+}
+
+impl RequestLatencies {
+    #[inline]
+    pub(crate) fn record_at(&self, api: crate::protocol::ApiKey, rtt: Duration, now: Instant) {
+        let slot = usize::try_from(api.to_i16())
+            .ok()
+            .and_then(|key| self.index.get(key))
+            .and_then(|slot| self.slots.get(usize::from(*slot)));
+        if let Some(slot) = slot {
+            slot.record_at(rtt, now);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<RequestLatency> {
+        let now = Instant::now();
+        let mut out: Vec<RequestLatency> = crate::protocol::versions::SUPPORTED_API_VERSIONS
+            .iter()
+            .zip(self.slots.iter())
+            .map(|(api, slot)| (api, slot.snapshot_at(now)))
+            .filter(|(_, latency)| latency.count > 0)
+            .map(|(api, latency)| RequestLatency {
+                api: api.api,
+                latency,
+            })
+            .collect();
+        out.sort_by_key(|r| r.api);
+        out
+    }
+}
+
+/// An instant stored in one atomic, as nanoseconds since the recorder was
+/// built; zero until first marked.
+#[derive(Debug)]
+pub(crate) struct Stamp {
+    origin: Instant,
+    at: AtomicU64,
+}
+
+impl Default for Stamp {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            at: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Stamp {
+    #[inline]
+    pub(crate) fn mark(&self) {
+        let since = Instant::now().saturating_duration_since(self.origin);
+        let nanos = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX - 1);
+        self.at.store(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Time since the last mark, or `None` before the first.
+    pub(crate) fn age(&self, now: Instant) -> Option<Duration> {
+        match self.at.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(
+                now.saturating_duration_since(self.origin)
+                    .saturating_sub(Duration::from_nanos(at - 1)),
+            ),
+        }
+    }
+
+    /// Time since the last mark, or since the recorder was built.
+    pub(crate) fn age_or_since_built(&self, now: Instant) -> Duration {
+        self.age(now)
+            .unwrap_or_else(|| now.saturating_duration_since(self.origin))
     }
 }
 
@@ -1368,9 +1947,61 @@ pub(crate) struct ConsumerRecorder {
     pub(crate) decoding: ActivityRecorder,
     pub(crate) poll_latency: LatencyRecorder,
     pub(crate) fetch_latency: LatencyRecorder,
+    pub(crate) commit_latency: LatencyRecorder,
+    /// When a poll or recv round last started or returned.
+    last_poll: Stamp,
+    /// When a commit last succeeded.
+    last_commit: Stamp,
+    /// The configured `max_poll_interval`; zero without a group.
+    max_poll_interval: Duration,
+}
+
+/// Marks a poll round's start when made and its return when dropped.
+#[must_use]
+pub(crate) struct PollRound<'a>(&'a Stamp);
+
+impl Drop for PollRound<'_> {
+    fn drop(&mut self) {
+        self.0.mark();
+    }
 }
 
 impl ConsumerRecorder {
+    /// A recorder for a consumer whose group expects a poll at least every
+    /// `max_poll_interval`; zero without a group.
+    pub(crate) fn new(max_poll_interval: Duration) -> Self {
+        Self {
+            max_poll_interval,
+            ..Self::default()
+        }
+    }
+
+    /// A poll or recv round: marked now and when the guard drops.
+    #[inline]
+    pub(crate) fn poll_round(&self) -> PollRound<'_> {
+        self.last_poll.mark();
+        PollRound(&self.last_poll)
+    }
+
+    /// A commit that succeeded after `elapsed`.
+    #[inline]
+    pub(crate) fn record_commit_success(&self, elapsed: Duration) {
+        self.commit_latency.record(elapsed);
+        self.last_commit.mark();
+    }
+
+    pub(crate) fn last_poll_age(&self, now: Instant) -> Duration {
+        self.last_poll.age_or_since_built(now)
+    }
+
+    pub(crate) fn last_commit_age(&self, now: Instant) -> Option<Duration> {
+        self.last_commit.age(now)
+    }
+
+    pub(crate) fn max_poll_interval(&self) -> Duration {
+        self.max_poll_interval
+    }
+
     /// `n` partitions repositioned.
     #[inline]
     pub(crate) fn record_seek(&self, n: u64) {
@@ -1426,6 +2057,11 @@ impl ConsumerRecorder {
             decoding: self.decoding.snapshot(),
             poll_latency: self.poll_latency.snapshot(),
             fetch_latency: self.fetch_latency.snapshot(),
+            commit_latency: self.commit_latency.snapshot(),
+            last_poll_age: self.last_poll_age(Instant::now()),
+            max_poll_interval: self.max_poll_interval,
+            lagging_partitions: Vec::new(),
+            lag_series_omitted: 0,
         }
     }
 }
@@ -1447,6 +2083,7 @@ pub(crate) struct ConnectionRecorder {
     pub(crate) oauth_token_fetch_failures: Counter,
     pub(crate) oauth_token_fetch_latency: LatencyRecorder,
     pub(crate) oauth_token_expiry_epoch_ms: Gauge,
+    pub(crate) request_latency: RequestLatencies,
 }
 
 impl ConnectionRecorder {
@@ -1527,6 +2164,7 @@ impl ConnectionRecorder {
             oauth_token_fetch_failures: self.oauth_token_fetch_failures.get(),
             oauth_token_fetch_latency: self.oauth_token_fetch_latency.snapshot(),
             oauth_token_expiry_epoch_ms: self.oauth_token_expiry_epoch_ms.get(),
+            request_latency: self.request_latency.snapshot(),
         }
     }
 }
@@ -1607,7 +2245,470 @@ mod tests {
             "krafka_producer_topic_records_sent_total{client_id=\"orders-service\",topic=\"orders\"} 100"
         ));
         assert!(text.contains("# TYPE krafka_producer_records_sent_total counter"));
-        assert!(text.contains("# TYPE krafka_producer_send_latency_seconds summary"));
+        assert!(text.contains("# TYPE krafka_producer_send_latency_seconds histogram"));
+        parse(&text).unwrap();
+    }
+
+    // ── A minimal Prometheus text-format parser ──────────────────────────
+
+    #[derive(Debug)]
+    struct Sample {
+        name: String,
+        labels: Vec<(String, String)>,
+        value: f64,
+    }
+
+    impl Sample {
+        fn label(&self, key: &str) -> Option<&str> {
+            self.labels
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    fn valid_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == ':')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    }
+
+    fn parse_labels(body: &str) -> Result<Vec<(String, String)>, String> {
+        let mut labels = Vec::new();
+        let mut rest = body;
+        while !rest.is_empty() {
+            let (key, after) = rest
+                .split_once("=\"")
+                .ok_or(format!("label without value: {rest}"))?;
+            if !valid_name(key) {
+                return Err(format!("bad label name {key}"));
+            }
+            let mut value = String::new();
+            let mut chars = after.char_indices();
+            let end = loop {
+                match chars.next() {
+                    Some((_, '\\')) => match chars.next() {
+                        Some((_, 'n')) => value.push('\n'),
+                        Some((_, c @ ('\\' | '"'))) => value.push(c),
+                        other => return Err(format!("bad escape {other:?}")),
+                    },
+                    Some((i, '"')) => break i,
+                    Some((_, '\n')) | None => return Err("unterminated label value".into()),
+                    Some((_, c)) => value.push(c),
+                }
+            };
+            labels.push((key.to_string(), value));
+            rest = &after[end + 1..];
+            rest = rest.strip_prefix(',').unwrap_or(rest);
+        }
+        Ok(labels)
+    }
+
+    /// Parse the text format: names, labels, values, one `TYPE` per family
+    /// before its samples, and for every histogram series cumulative
+    /// buckets ending in `+Inf` equal to `_count`.
+    fn parse(text: &str) -> Result<Vec<Sample>, String> {
+        let mut types: std::collections::HashMap<String, String> = Default::default();
+        let mut samples = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest.split_once(' ').ok_or("bad TYPE")?;
+                if !["counter", "gauge", "histogram", "summary", "untyped"].contains(&kind) {
+                    return Err(format!("unknown type {kind}"));
+                }
+                if types.insert(name.to_string(), kind.to_string()).is_some() {
+                    return Err(format!("{name} typed twice"));
+                }
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (series, value) = line.rsplit_once(' ').ok_or(format!("no value: {line}"))?;
+            let value: f64 = match value {
+                "+Inf" => f64::INFINITY,
+                v => v.parse().map_err(|_| format!("bad value: {line}"))?,
+            };
+            let (name, labels) = match series.split_once('{') {
+                Some((name, body)) => (
+                    name,
+                    parse_labels(body.strip_suffix('}').ok_or(format!("unclosed: {line}"))?)?,
+                ),
+                None => (series, Vec::new()),
+            };
+            if !valid_name(name) {
+                return Err(format!("bad name {name}"));
+            }
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|suffix| {
+                    name.strip_suffix(suffix)
+                        .filter(|base| types.get(*base).is_some_and(|t| t == "histogram"))
+                })
+                .unwrap_or(name);
+            if !types.contains_key(family) {
+                return Err(format!("{name} has no TYPE"));
+            }
+            if name.ends_with("_bucket") && family != name && !labels.iter().any(|(k, _)| k == "le")
+            {
+                return Err(format!("bucket without le: {line}"));
+            }
+            samples.push(Sample {
+                name: name.to_string(),
+                labels,
+                value,
+            });
+        }
+        // Histogram invariants, per series (labels without `le`).
+        for (family, _) in types.iter().filter(|(_, t)| *t == "histogram") {
+            let bucket = format!("{family}_bucket");
+            let count = format!("{family}_count");
+            let key = |s: &Sample| -> Vec<(String, String)> {
+                s.labels
+                    .iter()
+                    .filter(|(k, _)| k != "le")
+                    .cloned()
+                    .collect()
+            };
+            for c in samples.iter().filter(|s| s.name == count) {
+                let buckets: Vec<&Sample> = samples
+                    .iter()
+                    .filter(|s| s.name == bucket && key(s) == key(c))
+                    .collect();
+                let mut last = (f64::NEG_INFINITY, 0.0);
+                for b in &buckets {
+                    let le = match b.label("le").unwrap_or_default() {
+                        "+Inf" => f64::INFINITY,
+                        v => v.parse().map_err(|_| format!("bad le {v}"))?,
+                    };
+                    if le <= last.0 || b.value < last.1 {
+                        return Err(format!("{family}: buckets not cumulative at le={le}"));
+                    }
+                    last = (le, b.value);
+                }
+                if last.0 != f64::INFINITY || last.1 != c.value {
+                    return Err(format!("{family}: +Inf bucket differs from _count"));
+                }
+            }
+        }
+        Ok(samples)
+    }
+
+    #[test]
+    fn the_parser_rejects_a_malformed_bucket() {
+        let good = "# TYPE x_seconds histogram\nx_seconds_bucket{le=\"1\"} 1\nx_seconds_bucket{le=\"+Inf\"} 2\nx_seconds_sum 1.5\nx_seconds_count 2\n";
+        parse(good).unwrap();
+        for bad in [
+            good.replace("{le=\"1\"} 1", "{le=\"1\"} 3"),
+            good.replace("{le=\"1\"}", "{lx=\"1\"}"),
+            good.replace("x_seconds_count 2", "x_seconds_count 1"),
+            good.replace("{le=\"1\"} 1", "{le=\"1} 1"),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    // ── Histograms and the windowed maximum ──────────────────────────────
+
+    #[test]
+    fn samples_land_in_their_buckets() {
+        let recorder = LatencyRecorder::default();
+        for ms in [0.3, 0.5, 4.0, 90.0, 12_000.0] {
+            recorder.record(Duration::from_secs_f64(ms / 1000.0));
+        }
+        let latency = recorder.snapshot();
+        let mut expected = [0u64; BUCKETS];
+        // le 0.5 ms holds 0.3 ms and exactly 0.5 ms; 4 ms is in (2.5, 5];
+        // 90 ms in (50, 100]; 12 s above the last bound.
+        expected[0] = 2;
+        expected[3] = 1;
+        expected[7] = 1;
+        expected[14] = 1;
+        assert_eq!(latency.buckets, expected, "samples in the wrong bucket");
+        assert_eq!(latency.count, 5);
+        assert_eq!(latency.max, Duration::from_secs(12));
+
+        let metrics = Metrics {
+            producer: ProducerMetrics {
+                send_latency: latency,
+                ..ProducerMetrics::default()
+            },
+            ..Metrics::default()
+        };
+        let samples = parse(&metrics.prometheus_text()).unwrap();
+        let bucket = |le: &str| {
+            samples
+                .iter()
+                .find(|s| {
+                    s.name == "krafka_producer_send_latency_seconds_bucket"
+                        && s.label("le") == Some(le)
+                })
+                .map(|s| s.value)
+        };
+        assert_eq!(bucket("0.0005"), Some(2.0));
+        assert_eq!(bucket("0.0025"), Some(2.0));
+        assert_eq!(bucket("0.005"), Some(3.0));
+        assert_eq!(bucket("0.1"), Some(4.0));
+        assert_eq!(bucket("10"), Some(4.0));
+        assert_eq!(bucket("+Inf"), Some(5.0));
+    }
+
+    #[test]
+    fn the_recent_max_decays_within_two_windows() {
+        let recorder = LatencyRecorder::default();
+        let at = |secs: u64| recorder.origin + Duration::from_secs(secs);
+        recorder.record_at(Duration::from_secs(2), at(1));
+        recorder.record_at(Duration::from_millis(5), at(40));
+        assert_eq!(
+            recorder.snapshot_at(at(5)).recent_max,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            recorder.snapshot_at(at(45)).recent_max,
+            Duration::from_secs(2)
+        );
+        // The spike's window is two windows old: only the 5 ms remains.
+        let later = recorder.snapshot_at(at(61));
+        assert_eq!(
+            later.recent_max,
+            Duration::from_millis(5),
+            "the spike did not decay"
+        );
+        assert_eq!(later.max, Duration::from_secs(2), "the lifetime max stays");
+        assert_eq!(recorder.snapshot_at(at(95)).recent_max, Duration::ZERO);
+        // A new window's first sample replaces the stale slot, even when
+        // smaller.
+        recorder.record_at(Duration::from_millis(1), at(121));
+        assert_eq!(
+            recorder.snapshot_at(at(121)).recent_max,
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn histograms_add_across_clients() {
+        let a = LatencyRecorder::default();
+        let b = LatencyRecorder::default();
+        a.record(Duration::from_millis(3));
+        b.record(Duration::from_millis(3));
+        b.record(Duration::from_secs(3));
+        let mut sum = a.snapshot();
+        sum.add(&b.snapshot());
+        assert_eq!(sum.count, 3);
+        assert_eq!(sum.buckets[3], 2);
+        assert_eq!(sum.buckets[12], 1);
+        assert_eq!(sum.recent_max, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn request_latency_is_labelled_by_api_name() {
+        let recorder = ConnectionRecorder::default();
+        let now = Instant::now();
+        recorder.request_latency.record_at(
+            crate::protocol::ApiKey::Fetch,
+            Duration::from_millis(7),
+            now,
+        );
+        recorder.request_latency.record_at(
+            crate::protocol::ApiKey::Unknown(999),
+            Duration::from_millis(7),
+            now,
+        );
+        let metrics = Metrics {
+            connections: recorder.snapshot(),
+            ..Metrics::default()
+        };
+        assert_eq!(metrics.connections.request_latency.len(), 1);
+        let samples = parse(&metrics.prometheus_text()).unwrap();
+        let fetch: Vec<&Sample> = samples
+            .iter()
+            .filter(|s| s.name.starts_with("krafka_request_latency"))
+            .collect();
+        assert!(!fetch.is_empty());
+        assert!(fetch.iter().all(|s| s.label("api") == Some("Fetch")));
+        assert!(
+            fetch
+                .iter()
+                .all(|s| s.labels.iter().all(|(k, _)| k == "api" || k == "le"))
+        );
+    }
+
+    // ── Lag series ────────────────────────────────────────────────────────
+
+    fn partitions(n: i32, stalled: i32) -> Vec<(String, i32, u64)> {
+        (0..n)
+            .map(|p| {
+                (
+                    "events".to_string(),
+                    p,
+                    if p == stalled { 1_000_000 } else { 3 },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_stalled_partition_is_named_under_the_cap() {
+        let all = partitions(500, 377);
+        let (kept, omitted) = top_lagging(
+            all.iter().map(|(t, p, l)| (t.as_str(), *p, *l)),
+            all.len(),
+            10,
+        );
+        assert_eq!(kept.len(), 10, "more series than the cap");
+        assert_eq!(omitted, 490);
+        assert_eq!(
+            (kept[0].partition, kept[0].lag),
+            (377, 1_000_000),
+            "the stalled partition is not named"
+        );
+        // Ties rank by topic, then partition.
+        let ties: Vec<i32> = kept[1..].iter().map(|p| p.partition).collect();
+        assert_eq!(ties, (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn twenty_thousand_partitions_render_at_most_the_cap() {
+        let all = partitions(20_000, 19_999);
+        let (kept, omitted) = top_lagging(
+            all.iter().map(|(t, p, l)| (t.as_str(), *p, *l)),
+            all.len(),
+            100,
+        );
+        let metrics = Metrics {
+            consumer: ConsumerMetrics {
+                lagging_partitions: kept,
+                lag_series_omitted: omitted,
+                ..ConsumerMetrics::default()
+            },
+            ..Metrics::default()
+        };
+        let samples = parse(&metrics.prometheus_text()).unwrap();
+        let lag = samples
+            .iter()
+            .filter(|s| s.name == "krafka_consumer_partition_lag")
+            .count();
+        assert_eq!(lag, 100);
+        let omitted: Vec<f64> = samples
+            .iter()
+            .filter(|s| s.name == "krafka_consumer_lag_series_omitted")
+            .map(|s| s.value)
+            .collect();
+        assert_eq!(omitted, vec![19_900.0]);
+        assert_eq!(metrics.consumer.lagging_partitions[0].partition, 19_999);
+    }
+
+    #[test]
+    fn a_partition_without_a_known_lag_is_omitted() {
+        let (kept, omitted) = top_lagging([("t", 0, 5)].into_iter(), 3, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(omitted, 2);
+    }
+
+    // ── OpenTelemetry names ───────────────────────────────────────────────
+
+    fn busy_snapshot() -> Metrics {
+        let producer = ProducerRecorder::default();
+        producer.record_batch_for_topic("orders", 4, 40);
+        producer.send_latency.record(Duration::from_millis(3));
+        let consumer = ConsumerRecorder::new(Duration::from_secs(300));
+        consumer.record_receive(2, 20);
+        consumer.poll_latency.record(Duration::from_millis(30));
+        consumer.record_commit_success(Duration::from_millis(8));
+        let connections = ConnectionRecorder::default();
+        connections.request_latency.record_at(
+            crate::protocol::ApiKey::Produce,
+            Duration::from_millis(2),
+            Instant::now(),
+        );
+        Metrics {
+            client_id: Some("svc".into()),
+            producer: producer.snapshot(),
+            consumer: consumer.snapshot(),
+            connections: connections.snapshot(),
+        }
+    }
+
+    #[test]
+    fn the_opentelemetry_rendering_uses_the_messaging_names() {
+        let metrics = busy_snapshot();
+        let samples = parse(&metrics.prometheus_text_with(Naming::OpenTelemetry)).unwrap();
+        let mut names: Vec<&str> = samples.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names,
+            vec![
+                "messaging_client_consumed_messages_total",
+                "messaging_client_operation_duration_seconds_bucket",
+                "messaging_client_operation_duration_seconds_count",
+                "messaging_client_operation_duration_seconds_sum",
+                "messaging_client_sent_messages_total",
+            ]
+        );
+        for s in &samples {
+            assert_eq!(s.label("messaging_system_name"), Some("kafka"), "{s:?}");
+            assert_eq!(s.label("messaging_client_id"), Some("svc"), "{s:?}");
+            assert!(
+                matches!(
+                    s.label("messaging_operation_name"),
+                    Some("send" | "poll" | "commit")
+                ),
+                "{s:?}"
+            );
+        }
+        let count = |op: &str| {
+            samples
+                .iter()
+                .find(|s| {
+                    s.name == "messaging_client_operation_duration_seconds_count"
+                        && s.label("messaging_operation_name") == Some(op)
+                })
+                .map(|s| s.value)
+        };
+        assert_eq!(count("send"), Some(1.0));
+        assert_eq!(count("poll"), Some(1.0));
+        assert_eq!(count("commit"), Some(1.0));
+    }
+
+    #[test]
+    fn the_default_rendering_has_no_opentelemetry_name() {
+        let text = busy_snapshot().prometheus_text();
+        let samples = parse(&text).unwrap();
+        assert!(
+            !text.contains("messaging_"),
+            "an OpenTelemetry name in the default rendering:\n{text}"
+        );
+        assert!(samples.iter().all(|s| s.name.starts_with("krafka_")));
+        assert!(text.contains("krafka_consumer_commit_latency_seconds_count{client_id=\"svc\"} 1"));
+    }
+
+    #[test]
+    fn every_label_comes_from_a_fixed_set() {
+        let metrics = busy_snapshot();
+        for naming in [Naming::Krafka, Naming::OpenTelemetry] {
+            for s in parse(&metrics.prometheus_text_with(naming)).unwrap() {
+                for (key, _) in &s.labels {
+                    assert!(
+                        [
+                            "client_id",
+                            "topic",
+                            "partition",
+                            "api",
+                            "le",
+                            "messaging_system_name",
+                            "messaging_operation_name",
+                            "messaging_client_id",
+                        ]
+                        .contains(&key.as_str()),
+                        "{} carries label {key}",
+                        s.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

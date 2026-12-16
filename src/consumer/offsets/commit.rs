@@ -110,12 +110,14 @@ impl Committer {
             topics.dedup();
             crate::tracing_ext::record_destination(&span, "commit", topics);
         }
+        let started = tokio::time::Instant::now();
         let result = self
             .send_to_coordinator(offsets)
             .instrument(span.clone())
             .await;
-        if let Err(error) = &result {
-            crate::tracing_ext::record_error(&span, error);
+        match &result {
+            Ok(()) => self.metrics.record_commit_success(started.elapsed()),
+            Err(error) => crate::tracing_ext::record_error(&span, error),
         }
         result
     }

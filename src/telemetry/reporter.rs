@@ -128,9 +128,17 @@ pub(super) fn points(metrics: &Metrics, client_type: ClientType) -> Vec<Point> {
             out.push(Point {
                 name: name(&format!("{}.max", m.push)),
                 help: m.help,
-                value: Value::GaugeF64(ms(m.value.max)),
+                value: Value::GaugeF64(ms(m.value.recent_max)),
             });
         }
+    }
+    if client_type == ClientType::Consumer {
+        // Java's `last-poll-seconds-ago`.
+        out.push(Point {
+            name: name("last.poll.seconds.ago"),
+            help: "Time since a poll or recv round last started or returned, in seconds.",
+            value: Value::GaugeF64(metrics.consumer.last_poll_age.as_secs_f64()),
+        });
     }
     out
 }

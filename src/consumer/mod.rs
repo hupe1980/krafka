@@ -50,7 +50,10 @@ pub use compacted::{
     CompactedTopicConsumer, TableChange,
 };
 pub(crate) use config::ConsumerConfig;
-pub use config::{AutoOffsetReset, GroupProtocol, IsolationLevel, PartitionAssignmentStrategy};
+pub use config::{
+    AutoOffsetReset, GroupProtocol, IsolationLevel, MAX_PARTITION_LAG_SERIES,
+    PartitionAssignmentStrategy,
+};
 pub(crate) use group::{COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, is_coordinator_retriable};
 pub use group_metadata::ConsumerGroupMetadata;
 pub use offset::OffsetAndMetadata;
@@ -77,7 +80,9 @@ use tracing::{Instrument, debug, info, warn};
 use crate::client::{CloseOptions, GroupMembershipOperation, Kafka};
 use crate::error::{KrafkaError, Result};
 use crate::metadata::{BrokerInfo, ClusterMetadata, TopicInfo};
-use crate::metrics::{ClientInstanceId, ConsumerRecorder, Metrics, MetricsSource};
+use crate::metrics::{
+    ClientInstanceId, ConsumerRecorder, GroupHealth, Health, Metrics, MetricsSource,
+};
 use crate::network::ConnectionPool;
 use crate::protocol::{validate_topic_name, validate_topic_names};
 use crate::telemetry::{ClientType, Telemetry};
@@ -181,7 +186,7 @@ pub struct Consumer {
     /// Serialises offset commits, retries included, so they leave in call
     /// order. The one lock held across an `.await`; it guards no state.
     commit_gate: Arc<tokio::sync::Mutex<()>>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     /// Set by [`Consumer::wakeup`], cleared by the `poll()` that observes it.
     /// A flag as well as a `Notify`, so a `wakeup()` that lands before
     /// `poll()` is called still takes effect.
@@ -232,8 +237,21 @@ impl Consumer {
         });
 
         info!(group_id = ?config.group_id, "consumer created");
-        let metrics = Arc::new(ConsumerRecorder::default());
+        let metrics = Arc::new(ConsumerRecorder::new(if group_coordinator.is_some() {
+            config.max_poll_interval
+        } else {
+            Duration::ZERO
+        }));
         let metrics_source = MetricsSource::consumer(kafka, Arc::clone(&metrics));
+        let state = Arc::new(SyncMutex::new(SubscriptionState::default()));
+        let closed = Arc::new(AtomicBool::new(false));
+        metrics_source.set_probe(ConsumerProbe {
+            state: Arc::clone(&state),
+            group: group_coordinator.clone(),
+            closed: Arc::clone(&closed),
+            isolation_level: config.isolation_level,
+            lag_series: config.partition_lag_series,
+        });
         let telemetry = Telemetry::start(
             config.metrics_push,
             kafka,
@@ -245,9 +263,9 @@ impl Consumer {
             config,
             metadata,
             pool,
-            state: Arc::new(SyncMutex::new(SubscriptionState::default())),
+            state,
             commit_gate: Arc::new(tokio::sync::Mutex::new(())),
-            closed: AtomicBool::new(false),
+            closed,
             wakeup_flag: AtomicBool::new(false),
             wakeup_notify: tokio::sync::Notify::new(),
             group_coordinator,
@@ -767,6 +785,7 @@ impl Consumer {
             return Err(KrafkaError::Wakeup);
         }
         let _polling = self.metrics.polling.enter();
+        let _round = self.metrics.poll_round();
         let _poll_timer = self.metrics.poll_latency.start();
         self.metrics.polls.inc();
         let deadline = Instant::now() + timeout;
@@ -1452,6 +1471,12 @@ impl Consumer {
         self.metrics_source.snapshot()
     }
 
+    /// This consumer's [`Health`] for liveness and readiness probes: an
+    /// owned snapshot, read without I/O.
+    pub fn health(&self) -> Health {
+        self.metrics_source.health()
+    }
+
     /// The id the cluster assigned this consumer for KIP-714 telemetry,
     /// waiting at most `timeout` for it (Java `clientInstanceId`). `None`
     /// when the cluster does not support client telemetry.
@@ -1481,6 +1506,35 @@ impl Consumer {
         self.metrics.paused_partitions.set(paused as u64);
         self.metrics.lag.set(lag);
         self.metrics.lag_max.set(lag_max);
+    }
+}
+
+/// What a consumer's snapshot and health read from its state.
+struct ConsumerProbe {
+    state: Arc<SyncMutex<SubscriptionState>>,
+    group: Option<Arc<GroupCoordinator>>,
+    closed: Arc<AtomicBool>,
+    isolation_level: IsolationLevel,
+    lag_series: Option<usize>,
+}
+
+impl crate::metrics::Probe for ConsumerProbe {
+    fn lagging_partitions(&self) -> Option<(Vec<crate::metrics::LaggingPartition>, u64)> {
+        let cap = self.lag_series?;
+        Some(self.state.lock().top_lagging(self.isolation_level, cap))
+    }
+
+    fn health(&self, health: &mut Health) {
+        health.closed = self.closed.load(Ordering::SeqCst);
+        if let Some(group) = &self.group {
+            let (state, fatal) = if health.closed {
+                (GroupHealth::Closed, false)
+            } else {
+                group.health()
+            };
+            health.group = Some(state);
+            health.fatal |= fatal;
+        }
     }
 }
 

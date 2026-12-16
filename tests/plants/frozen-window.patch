@@ -1,0 +1,12 @@
+diff -ruN a/src/metrics.rs b/src/metrics.rs
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -1582,7 +1582,7 @@
+     #[inline]
+     fn epoch(&self, now: Instant) -> u64 {
+         (now.saturating_duration_since(self.origin).as_secs() / RECENT_MAX_WINDOW.as_secs())
+-            & SLOT_EPOCH_MASK
++            & 0
+     }
+ 
+     /// Time from now until the returned guard is dropped.

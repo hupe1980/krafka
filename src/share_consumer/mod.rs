@@ -104,6 +104,33 @@ impl std::fmt::Debug for ShareConsumer {
 }
 
 /// Clears the fetch demand a waiting `poll()` raised, however it ends.
+/// What a share consumer's health reads from its state. Weak: the state
+/// owns the metrics source that holds this.
+struct ShareProbe(std::sync::Weak<Inner>);
+
+impl crate::metrics::Probe for ShareProbe {
+    fn health(&self, health: &mut crate::metrics::Health) {
+        use crate::metrics::GroupHealth;
+        let Some(inner) = self.0.upgrade() else {
+            health.closed = true;
+            health.group = Some(GroupHealth::Closed);
+            return;
+        };
+        health.closed = inner.closed.load(Ordering::Acquire);
+        health.fatal = inner.state.lock().fatal.is_some();
+        let member = inner.member.lock();
+        health.group = Some(if health.closed {
+            GroupHealth::Closed
+        } else if member.member_epoch > 0 {
+            GroupHealth::Stable
+        } else if member.subscription.is_empty() {
+            GroupHealth::Unjoined
+        } else {
+            GroupHealth::Rebalancing
+        });
+    }
+}
+
 struct Demand<'a>(&'a Inner);
 
 impl Drop for Demand<'_> {
@@ -218,6 +245,7 @@ impl ShareConsumer {
 
     async fn poll_records(&self, timeout: Duration) -> Result<Vec<ConsumerRecord>> {
         let _polling = self.0.metrics.polling.enter();
+        let _round = self.0.metrics.poll_round();
         let _timer = self.0.metrics.poll_latency.start();
         self.0.metrics.polls.inc();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -249,6 +277,7 @@ impl ShareConsumer {
     pub async fn recv(&self) -> Result<Option<ConsumerRecord>> {
         let span = self.span(crate::tracing_ext::poll_span, "poll");
         let _polling = self.0.metrics.polling.enter();
+        let _round = self.0.metrics.poll_round();
         let result = match self.next_records(None, 1).instrument(span.clone()).await {
             Ok(records) => Ok(records.and_then(|mut r| r.pop())),
             Err(KrafkaError::Closed { .. }) => Ok(None),
@@ -559,6 +588,14 @@ impl ShareConsumer {
     /// of the pool it shares. An owned snapshot, read without blocking.
     pub fn metrics(&self) -> crate::metrics::Metrics {
         self.0.metrics_source.snapshot()
+    }
+
+    /// This consumer's [`Health`](crate::metrics::Health) for liveness and
+    /// readiness probes: an owned snapshot, read without I/O. Its group is
+    /// [`Stable`](crate::metrics::GroupHealth::Stable) once the coordinator
+    /// gave it a member epoch.
+    pub fn health(&self) -> crate::metrics::Health {
+        self.0.metrics_source.health()
     }
 
     /// The id the cluster assigned this consumer for KIP-714 telemetry,

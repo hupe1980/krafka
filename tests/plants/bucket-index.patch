@@ -1,0 +1,12 @@
+diff -ruN a/src/metrics.rs b/src/metrics.rs
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -1563,7 +1563,7 @@
+     pub(crate) fn record_at(&self, duration: Duration, now: Instant) {
+         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+         let bucket = BUCKET_NANOS.partition_point(|&bound| bound < nanos);
+-        if let Some(b) = self.buckets.get(bucket) {
++        if let Some(b) = self.buckets.get(bucket + 1) {
+             b.fetch_add(1, Ordering::Relaxed);
+         }
+         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
