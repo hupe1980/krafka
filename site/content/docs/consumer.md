@@ -256,7 +256,7 @@ let consumer = krafka::Kafka::builder("localhost:9092")
     .fetch_max_bytes(52428800)           // default 50 MiB per fetch
     .max_partition_fetch_bytes(1048576)  // default 1 MiB per partition
     .max_poll_records(500)               // default 500 per poll
-    .max_buffered_records(500)           // default 500; 0 = unlimited
+    .max_buffered_records(Some(500))     // default; None = unlimited
     .fetch_max_wait(Duration::from_millis(500))
     .build()
     .await?;

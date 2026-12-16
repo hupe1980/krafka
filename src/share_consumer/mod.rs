@@ -221,7 +221,7 @@ impl ShareConsumer {
         let _timer = self.0.metrics.poll_latency.start();
         self.0.metrics.polls.inc();
         let deadline = tokio::time::Instant::now() + timeout;
-        let max = self.0.config.max_poll_records.max(1) as usize;
+        let max = self.0.config.max_poll_records.max(1);
         let result = self.next_records(Some(deadline), max).await;
         match result {
             Ok(Some(records)) => Ok(records),

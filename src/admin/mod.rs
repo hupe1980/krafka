@@ -276,6 +276,36 @@ impl AdminClient {
         }
     }
 
+    /// Apply one setting by its Kafka property name, such as
+    /// `("default.api.timeout.ms", "30000")`; durations are milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`](crate::KrafkaError::Config) for an unknown key
+    /// (naming the closest supported one), an unsupported key (naming the
+    /// reason), a key of another builder, or an invalid value. No error
+    /// contains the value.
+    pub fn set(self, key: &str, value: &str) -> crate::Result<Self> {
+        crate::properties::set(self, key, value)
+    }
+
+    /// Apply every admin key in `props` and skip the keys of the handle,
+    /// the other clients and the application, so one file serves every
+    /// client.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Self::set), for the first key that fails.
+    pub fn properties(self, props: &crate::Properties) -> crate::Result<Self> {
+        crate::properties::apply(self, props)
+    }
+
+    /// Every setting, for tests that read a setter's effect back.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> String {
+        format!("{:?}", self.config)
+    }
+
     /// Bound every call whose options set no `timeout`: lookups, attempts
     /// and backoff together (Java `default.api.timeout.ms`). Default: 60 s.
     pub fn default_api_timeout(mut self, timeout: Duration) -> Self {

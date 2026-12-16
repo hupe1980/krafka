@@ -192,7 +192,7 @@ pub(crate) struct ConsumerConfig {
     /// Auto commit interval.
     pub(crate) auto_commit_interval: Duration,
     /// Minimum bytes to fetch.
-    pub(crate) fetch_min_bytes: i32,
+    pub(crate) fetch_min_bytes: usize,
     /// Maximum time the **broker** will hold a fetch request open waiting for
     /// [`fetch_min_bytes`](Self::fetch_min_bytes) to accumulate.
     ///
@@ -215,24 +215,23 @@ pub(crate) struct ConsumerConfig {
     /// Default: 500 ms, matching the Java client's `fetch.max.wait.ms`.
     pub(crate) fetch_max_wait: Duration,
     /// Maximum bytes to fetch.
-    pub(crate) fetch_max_bytes: i32,
+    pub(crate) fetch_max_bytes: usize,
     /// Maximum bytes per partition.
-    pub(crate) max_partition_fetch_bytes: i32,
+    pub(crate) max_partition_fetch_bytes: usize,
     /// Per-topic override for the per-partition fetch byte limit.
     ///
     /// When a topic is present in this map, its partitions use the specified
     /// limit instead of [`max_partition_fetch_bytes`](Self::max_partition_fetch_bytes).
     /// Useful for mixing high-throughput and low-throughput topics in one consumer.
-    pub(crate) topic_fetch_max_bytes: HashMap<String, i32>,
+    pub(crate) topic_fetch_max_bytes: HashMap<String, usize>,
     /// Maximum records returned by a single [`poll()`](super::Consumer::poll) call.
     ///
-    /// `-1` means unlimited (no truncation); any positive value caps the
-    /// batch. `0` and values below `-1` are rejected by the builder — `0`
-    /// would produce a consumer that fetches records and then truncates every
-    /// batch to nothing, silently returning no data forever.
+    /// `0` is rejected by the builder: it would produce a consumer that
+    /// fetches records and then truncates every batch to nothing, silently
+    /// returning no data forever.
     ///
     /// Defaults to 500.
-    pub(crate) max_poll_records: i32,
+    pub(crate) max_poll_records: usize,
     /// Maximum fetched records held before they are handed out.
     ///
     /// A poll decodes up to `max_poll_records` plus the room left under this
@@ -241,10 +240,10 @@ pub(crate) struct ConsumerConfig {
     /// buffer is full — in practice, records of paused partitions —
     /// [`poll()`](super::Consumer::poll) skips fetching.
     ///
-    /// Set to 0 to disable the buffer cap (unlimited). Defaults to 500.
+    /// `None` disables the cap. Defaults to 500.
     /// Comparable to librdkafka's `queued.max.messages.kbytes` (count-based
     /// rather than size-based).
-    pub(crate) max_buffered_records: i32,
+    pub(crate) max_buffered_records: Option<usize>,
     /// Maximum poll interval.
     pub(crate) max_poll_interval: Duration,
     /// Session timeout for consumer groups.
@@ -345,7 +344,7 @@ impl Default for ConsumerConfig {
             max_partition_fetch_bytes: 1048576, // 1 MB
             topic_fetch_max_bytes: HashMap::new(),
             max_poll_records: 500,
-            max_buffered_records: 500,
+            max_buffered_records: Some(500),
             max_poll_interval: Duration::from_secs(300),
             session_timeout: Duration::from_secs(45),
             heartbeat_interval: Duration::from_secs(3),
@@ -370,6 +369,28 @@ impl Default for ConsumerConfig {
     }
 }
 
+/// Check a byte size the broker reads as an `i32`: at most `i32::MAX`, and
+/// positive when `nonzero` (a zero limit would stall the fetch).
+pub(crate) fn wire_size(setting: &str, bytes: usize, nonzero: bool) -> crate::Result<()> {
+    if nonzero && bytes == 0 {
+        return Err(crate::error::KrafkaError::config(format!(
+            "{setting} must be positive"
+        )));
+    }
+    if i32::try_from(bytes).is_err() {
+        return Err(crate::error::KrafkaError::config(format!(
+            "{setting} ({bytes}) exceeds the Kafka wire limit of {}",
+            i32::MAX
+        )));
+    }
+    Ok(())
+}
+
+/// `bytes` as the wire's `i32`; [`validate`] has bounded it.
+pub(crate) fn wire_i32(bytes: usize) -> i32 {
+    i32::try_from(bytes).unwrap_or(i32::MAX)
+}
+
 /// Validate a [`ConsumerConfig`]; `request_timeout` is the handle's.
 ///
 /// # Errors
@@ -377,9 +398,12 @@ impl Default for ConsumerConfig {
 /// Returns an error if any of the following is violated:
 /// - `group_id`, when provided, must be non-empty
 /// - `heartbeat_interval` must be less than `session_timeout`
-/// - `max_buffered_records` must be >= 0 (0 disables the cap)
+/// - `max_buffered_records`, when set, must be positive
+/// - `fetch_max_bytes`, `max_partition_fetch_bytes` and every
+///   `topic_fetch_max_bytes` must be positive, and every byte size at most
+///   `i32::MAX`, the largest the Fetch request carries
 /// - `fetch_min_bytes` must be <= `fetch_max_bytes`
-/// - `max_poll_records` must be -1 (unlimited) or positive
+/// - `max_poll_records` must be positive
 /// - `partition_assignment_strategies` must be non-empty
 /// - `group_remote_assignor`, when set, must be non-empty and needs
 ///   [`GroupProtocol::Consumer`]
@@ -414,11 +438,20 @@ pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> cr
              requests may be aborted client-side"
         );
     }
-    if config.max_buffered_records < 0 {
-        return Err(crate::error::KrafkaError::config(format!(
-            "max_buffered_records ({}) must be >= 0",
-            config.max_buffered_records,
-        )));
+    if config.max_buffered_records == Some(0) {
+        return Err(crate::error::KrafkaError::config(
+            "max_buffered_records must be positive; None disables the cap",
+        ));
+    }
+    wire_size("fetch_min_bytes", config.fetch_min_bytes, false)?;
+    wire_size("fetch_max_bytes", config.fetch_max_bytes, true)?;
+    wire_size(
+        "max_partition_fetch_bytes",
+        config.max_partition_fetch_bytes,
+        true,
+    )?;
+    for &bytes in config.topic_fetch_max_bytes.values() {
+        wire_size("topic_fetch_max_bytes", bytes, true)?;
     }
     if config.fetch_min_bytes > config.fetch_max_bytes {
         return Err(crate::error::KrafkaError::config(format!(
@@ -428,11 +461,10 @@ pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> cr
     }
     // 0 would truncate every fetched batch to nothing, producing a consumer
     // that reads from the broker and returns no records forever.
-    if config.max_poll_records == 0 || config.max_poll_records < -1 {
-        return Err(crate::error::KrafkaError::config(format!(
-            "max_poll_records ({}) must be -1 (unlimited) or a positive integer",
-            config.max_poll_records,
-        )));
+    if config.max_poll_records == 0 {
+        return Err(crate::error::KrafkaError::config(
+            "max_poll_records must be positive",
+        ));
     }
     if config.partition_assignment_strategies.is_empty() {
         return Err(crate::error::KrafkaError::config(
@@ -527,34 +559,59 @@ mod tests {
         );
     }
 
+    /// Zero where it would stall, and above `i32::MAX` where the
+    /// broker reads the value, fail at build time.
     #[tokio::test]
-    async fn buffer_and_poll_limits_are_validated() {
+    async fn sizes_reject_zero_and_values_beyond_the_wire() {
         let consumer = || Kafka::detached().consumer("g");
-        assert_eq!(
-            consumer()
-                .max_buffered_records(0)
-                .build_config()
-                .unwrap()
-                .max_buffered_records,
-            0
-        );
-        assert_eq!(
-            consumer()
-                .max_poll_records(-1)
-                .build_config()
-                .unwrap()
-                .max_poll_records,
-            -1,
-            "-1 means unlimited"
-        );
-        for bad in [0, -2] {
-            let err = consumer().max_poll_records(bad).build_config().unwrap_err();
-            assert!(err.to_string().contains("max_poll_records"), "{err}");
-        }
-        let err = consumer()
-            .max_buffered_records(-1)
+        let config = consumer()
+            .max_buffered_records(None)
+            .max_poll_records(usize::MAX)
+            .fetch_min_bytes(0)
             .build_config()
-            .unwrap_err();
-        assert!(err.to_string().contains("max_buffered_records"), "{err}");
+            .unwrap();
+        assert_eq!(config.max_buffered_records, None, "None is unlimited");
+        assert_eq!(
+            config.max_poll_records,
+            usize::MAX,
+            "not sent to the broker"
+        );
+
+        let over = i32::MAX as usize + 1;
+        let three_gib = 3 * 1024 * 1024 * 1024;
+        for (builder, setting) in [
+            (consumer().max_poll_records(0), "max_poll_records"),
+            (
+                consumer().max_buffered_records(Some(0)),
+                "max_buffered_records",
+            ),
+            (consumer().fetch_max_bytes(0), "fetch_max_bytes"),
+            (
+                consumer().max_partition_fetch_bytes(0),
+                "max_partition_fetch_bytes",
+            ),
+            (
+                consumer().topic_fetch_max_bytes("t", 0),
+                "topic_fetch_max_bytes",
+            ),
+            (consumer().fetch_max_bytes(three_gib), "fetch_max_bytes"),
+            (consumer().fetch_min_bytes(over), "fetch_min_bytes"),
+            (
+                consumer().max_partition_fetch_bytes(over),
+                "max_partition_fetch_bytes",
+            ),
+            (
+                consumer().topic_fetch_max_bytes("t", over),
+                "topic_fetch_max_bytes",
+            ),
+        ] {
+            let err = builder.build_config().unwrap_err();
+            assert!(err.to_string().contains(setting), "{setting}: {err}");
+        }
+        let largest = consumer()
+            .fetch_max_bytes(i32::MAX as usize)
+            .build_config()
+            .unwrap();
+        assert_eq!(wire_i32(largest.fetch_max_bytes), i32::MAX);
     }
 }

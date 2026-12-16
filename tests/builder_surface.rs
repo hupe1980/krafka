@@ -163,10 +163,12 @@ fn the_consumer_builder_carries_consumer_settings() {
         let _ = |b: bool| make().enable_auto_commit(b);
         let _ = |d: Duration| make().auto_commit_interval(d);
         let _ = |d: Duration| make().fetch_max_wait(d);
-        let _ = |n: i32| make().fetch_min_bytes(n);
-        let _ = |n: i32| make().fetch_max_bytes(n);
-        let _ = |n: i32| make().max_poll_records(n);
-        let _ = |n: i32| make().max_buffered_records(n);
+        let _ = |n: usize| make().fetch_min_bytes(n);
+        let _ = |n: usize| make().fetch_max_bytes(n);
+        let _ = |n: usize| make().max_partition_fetch_bytes(n);
+        let _ = |t: &str, n: usize| make().topic_fetch_max_bytes(t, n);
+        let _ = |n: usize| make().max_poll_records(n);
+        let _ = |n: Option<usize>| make().max_buffered_records(n);
         let _ = |d: Duration| make().max_poll_interval(d);
         let _ = |d: Duration| make().session_timeout(d);
         let _ = |d: Duration| make().heartbeat_interval(d);
@@ -191,10 +193,10 @@ fn the_share_consumer_builder_carries_share_settings() {
         let _ = |m: AcknowledgementMode| make().acknowledgement_mode(m);
         let _ = |m: AcquireMode| make().acquire_mode(m);
         let _ = |d: Duration| make().fetch_max_wait(d);
-        let _ = |n: i32| make().fetch_min_bytes(n);
-        let _ = |n: i32| make().fetch_max_bytes(n);
-        let _ = |n: i32| make().max_poll_records(n);
-        let _ = |n: i32| make().batch_size(n);
+        let _ = |n: usize| make().fetch_min_bytes(n);
+        let _ = |n: usize| make().fetch_max_bytes(n);
+        let _ = |n: usize| make().max_poll_records(n);
+        let _ = |n: usize| make().batch_size(n);
         let _ = |d: Arc<dyn krafka::serdes::Deserializer>| make().key_deserializer(d);
     }
 }
@@ -443,4 +445,40 @@ fn tls_types_keep_their_auto_traits() {
     fn auto_traits<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
     auto_traits::<krafka::auth::TlsConfig>();
     auto_traits::<krafka::auth::TlsIdentity>();
+}
+
+/// Every builder takes settings by Kafka property name, one at a time or from
+/// a `Properties` set read from a file, text or the environment.
+#[test]
+fn every_builder_takes_kafka_properties() {
+    use krafka::Properties;
+
+    let _ = |path: &str| -> krafka::Result<Properties> { Properties::from_file(path) };
+    let _ = |text: &str| -> krafka::Result<Properties> { Properties::parse(text) };
+    let _: fn() -> Properties = Properties::from_env;
+    let mut props: Properties = [("linger.ms", "5")].into_iter().collect();
+    props.insert("acks", "all");
+    let _: Option<&str> = props.get("acks");
+    let _ = Properties::new();
+
+    let _ = |p: &Properties| -> krafka::Result<KafkaBuilder> { Kafka::builder_from_properties(p) };
+    let _ = || -> krafka::Result<KafkaBuilder> { Kafka::builder_from_env() };
+    let _ = |p: &Properties| Kafka::builder("b:9092").properties(p);
+    let _ = |k: &str, v: &str| Kafka::builder("b:9092").set(k, v);
+    fn _roles(kafka: &Kafka, p: &Properties) -> krafka::Result<()> {
+        let _ = kafka.producer().properties(p)?.set("linger.ms", "5")?;
+        let _ = kafka
+            .consumer("g")
+            .properties(p)?
+            .set("max.poll.records", "10")?;
+        let _ = kafka
+            .share_consumer("g")
+            .properties(p)?
+            .set("max.poll.records", "10")?;
+        let _ = kafka
+            .admin()
+            .properties(p)?
+            .set("default.api.timeout.ms", "1000")?;
+        Ok(())
+    }
 }

@@ -287,3 +287,79 @@ async fn a_record_round_trips_field_by_field() {
     assert_eq!(record.headers, expected);
     consumer.close().await.unwrap();
 }
+
+/// A Java client.properties file — SASL/PLAIN in `sasl.jaas.config`,
+/// serializer keys and role settings — connects unchanged, and each client
+/// takes its own keys from the same file. The wrong password is refused, so
+/// the credentials in the JAAS line are the ones sent.
+#[tokio::test]
+async fn a_client_properties_file_connects_unchanged() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.require_sasl_plain("alice", "secret");
+    broker.create_topic("orders", 1);
+
+    let file = |password: &str| {
+        krafka::Properties::parse(&format!(
+            "# Java client.properties\n\
+             bootstrap.servers={}\n\
+             client.id=Orders.EU_01-prod\n\
+             security.protocol=SASL_PLAINTEXT\n\
+             sasl.mechanism=PLAIN\n\
+             sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required \\\n\
+             \x20   username='alice' password='{password}';\n\
+             client.dns.lookup=use_all_dns_ips\n\
+             request.timeout.ms=2000\n\
+             socket.connection.setup.timeout.ms=2000\n\
+             acks=all\n\
+             linger.ms=1\n\
+             key.serializer=org.apache.kafka.common.serialization.StringSerializer\n\
+             group.id=orders-app\n\
+             auto.offset.reset=earliest\n\
+             max.poll.records=10\n",
+            broker.bootstrap_servers()
+        ))
+        .unwrap()
+    };
+
+    let wrong = Kafka::builder_from_properties(&file("wrong"))
+        .unwrap()
+        .connect()
+        .await;
+    assert!(wrong.is_err(), "the JAAS password must be the one sent");
+
+    let props = file("secret");
+    let kafka = Kafka::builder_from_properties(&props)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let producer = kafka
+        .producer()
+        .properties(&props)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let _ = producer.send(Record::new("orders", "v")).await.unwrap();
+
+    let consumer = kafka
+        .consumer(props.get("group.id").unwrap())
+        .properties(&props)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(["orders"]).await.unwrap();
+    let record = tokio::time::timeout(Duration::from_secs(10), consumer.recv())
+        .await
+        .expect("a record arrives")
+        .unwrap()
+        .expect("the consumer is open");
+    assert_eq!(record.value_str(), Some("v"));
+    assert!(
+        broker
+            .requests()
+            .iter()
+            .all(|r| r.client_id.as_deref() == Some("Orders.EU_01-prod"))
+    );
+}

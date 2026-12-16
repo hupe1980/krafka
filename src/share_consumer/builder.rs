@@ -54,6 +54,36 @@ impl ShareConsumerBuilder {
         }
     }
 
+    /// Apply one setting by its Kafka property name, such as
+    /// `("max.poll.records", "100")`; durations are milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] for an unknown key
+    /// (naming the closest supported one), an unsupported key (naming the
+    /// reason), a key of another builder, or an invalid value. No error
+    /// contains the value.
+    pub fn set(self, key: &str, value: &str) -> crate::Result<Self> {
+        crate::properties::set(self, key, value)
+    }
+
+    /// Apply every share-consumer key in `props` and skip the keys of the handle,
+    /// the other clients and the application, so one file serves every
+    /// client.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Self::set), for the first key that fails.
+    pub fn properties(self, props: &crate::Properties) -> crate::Result<Self> {
+        crate::properties::apply(self, props)
+    }
+
+    /// Every setting, for tests that read a setter's effect back.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> String {
+        format!("{:?}", self.config)
+    }
+
     /// Decode every record key before it is returned; see
     /// [`ConsumerBuilder::key_deserializer`](crate::consumer::ConsumerBuilder::key_deserializer).
     /// A record that fails to decode is released for redelivery, after the
@@ -85,9 +115,9 @@ impl ShareConsumerBuilder {
     /// Set the maximum number of records returned per `poll()` call.
     ///
     /// Also the `MaxRecords` of every `ShareFetch`, so it bounds how many
-    /// records this member holds acquisition locks on from one fetch. Must be
-    /// >= 1. Defaults to 500.
-    pub fn max_poll_records(mut self, max: i32) -> Self {
+    /// records this member holds acquisition locks on from one fetch.
+    /// Positive and at most `i32::MAX`. Defaults to 500.
+    pub fn max_poll_records(mut self, max: usize) -> Self {
         self.config.max_poll_records = max;
         self
     }
@@ -134,15 +164,16 @@ impl ShareConsumerBuilder {
     /// Raising it trades latency for fewer, fuller responses; the broker still
     /// answers after [`fetch_max_wait`](Self::fetch_max_wait) regardless.
     /// Defaults to 1 (answer as soon as anything is available).
-    pub fn fetch_min_bytes(mut self, bytes: i32) -> Self {
+    pub fn fetch_min_bytes(mut self, bytes: usize) -> Self {
         self.config.fetch_min_bytes = bytes;
         self
     }
 
     /// Set the maximum bytes one `ShareFetch` response may carry.
     ///
-    /// Defaults to 50 MiB, matching the regular consumer's `fetch_max_bytes`.
-    pub fn fetch_max_bytes(mut self, bytes: i32) -> Self {
+    /// Positive and at most `i32::MAX`. Defaults to 50 MiB, matching the
+    /// regular consumer's `fetch_max_bytes`.
+    pub fn fetch_max_bytes(mut self, bytes: usize) -> Self {
         self.config.fetch_max_bytes = bytes;
         self
     }
@@ -150,8 +181,9 @@ impl ShareConsumerBuilder {
     /// Set the batch size the broker should aim for when acquiring records
     /// (KIP-932 `BatchSize`).
     ///
-    /// A hint, not a limit, capped at `max_poll_records`. Defaults to 500.
-    pub fn batch_size(mut self, size: i32) -> Self {
+    /// A hint, not a limit, capped at `max_poll_records`; positive.
+    /// Defaults to 500.
+    pub fn batch_size(mut self, size: usize) -> Self {
         self.config.batch_size = size;
         self
     }
@@ -194,12 +226,11 @@ impl ShareConsumerBuilder {
                 "group_id is required for share consumers",
             ));
         }
-        if self.config.max_poll_records < 1 {
-            return Err(KrafkaError::config(format!(
-                "max_poll_records ({}) must be >= 1",
-                self.config.max_poll_records,
-            )));
-        }
+        use crate::consumer::wire_size;
+        wire_size("max_poll_records", self.config.max_poll_records, true)?;
+        wire_size("batch_size", self.config.batch_size, true)?;
+        wire_size("fetch_min_bytes", self.config.fetch_min_bytes, false)?;
+        wire_size("fetch_max_bytes", self.config.fetch_max_bytes, true)?;
         let ShareConsumerBuilder {
             kafka,
             config,

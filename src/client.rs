@@ -85,22 +85,52 @@ impl Kafka {
             metadata_topic_cache_ttl: Some(Duration::from_secs(300)),
             allow_auto_create_topics: false,
             transport: TransportConfig::builder(),
+            security_properties: crate::Properties::new(),
             #[cfg(feature = "test-broker")]
             connector: None,
         }
     }
 
-    /// Start configuring a connection from the environment.
+    /// Start configuring a connection from Kafka properties, such as a
+    /// `client.properties` file: `bootstrap.servers` is required, and the
+    /// other connection and security keys are applied as by
+    /// [`KafkaBuilder::properties`].
     ///
-    /// | Variable | Effect |
-    /// |---|---|
-    /// | `KAFKA_BOOTSTRAP_SERVERS` | the bootstrap list, as for [`builder`](Self::builder); required |
-    /// | `KAFKA_CLIENT_ID` | [`client_id`](KafkaBuilder::client_id); default `"krafka"` |
+    /// ```rust,no_run
+    /// use krafka::{Kafka, Properties};
     ///
-    /// An empty `KAFKA_BOOTSTRAP_SERVERS` or `KAFKA_CLIENT_ID` counts as unset.
+    /// # async fn example() -> krafka::Result<()> {
+    /// let props = Properties::parse(
+    ///     "bootstrap.servers=broker1:9092,broker2:9092\n\
+    ///      client.id=orders\n\
+    ///      linger.ms=5\n",
+    /// )?;
+    /// let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
+    /// // Role keys such as `linger.ms` go to the role builder.
+    /// let producer = kafka.producer().properties(&props)?.build().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
-    /// Security comes from [`AuthConfig::from_env`] and its
-    /// `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_*` and `KAFKA_SSL_*` variables.
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] when `bootstrap.servers` is missing, plus
+    /// every error of [`KafkaBuilder::properties`].
+    pub fn builder_from_properties(props: &crate::Properties) -> Result<KafkaBuilder> {
+        let servers = props
+            .get("bootstrap.servers")
+            .or_else(|| props.get("metadata.broker.list"))
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| KrafkaError::config("bootstrap.servers is required"))?;
+        Self::builder(servers.trim()).properties(props)
+    }
+
+    /// Start configuring a connection from `KAFKA_*` environment variables:
+    /// [`builder_from_properties`](Self::builder_from_properties) over
+    /// [`Properties::from_env`](crate::Properties::from_env), so
+    /// `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SECURITY_PROTOCOL`,
+    /// `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME` or
+    /// `KAFKA_SSL_CA_LOCATION` set the property of the same name.
     ///
     /// The result is an ordinary builder, so any setting can still be
     /// overridden in code before [`connect`](KafkaBuilder::connect).
@@ -114,29 +144,19 @@ impl Kafka {
     ///
     /// # Errors
     ///
-    /// [`KrafkaError::Config`] when `KAFKA_BOOTSTRAP_SERVERS` is unset, plus
-    /// every error of [`AuthConfig::from_env`].
+    /// [`KrafkaError::Config`] when `KAFKA_BOOTSTRAP_SERVERS` is unset or
+    /// empty, plus every error of
+    /// [`builder_from_properties`](Self::builder_from_properties).
     pub fn builder_from_env() -> Result<KafkaBuilder> {
-        let var = |name| std::env::var(name).ok();
-        let builder =
-            Self::builder_from_env_parts(var("KAFKA_BOOTSTRAP_SERVERS"), var("KAFKA_CLIENT_ID"))?;
-        Ok(builder.security(AuthConfig::from_env()?))
+        Self::builder_from_env_props(&crate::Properties::from_env())
     }
 
-    /// [`builder_from_env`](Self::builder_from_env) without the environment
-    /// reads or the security settings.
-    fn builder_from_env_parts(
-        bootstrap_servers: Option<String>,
-        client_id: Option<String>,
-    ) -> Result<KafkaBuilder> {
-        let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
-        let builder = set(bootstrap_servers)
-            .map(Self::builder)
-            .ok_or_else(|| KrafkaError::config("KAFKA_BOOTSTRAP_SERVERS not set"))?;
-        Ok(match set(client_id) {
-            Some(client_id) => builder.client_id(client_id),
-            None => builder,
-        })
+    /// [`builder_from_env`](Self::builder_from_env) over given properties.
+    fn builder_from_env_props(props: &crate::Properties) -> Result<KafkaBuilder> {
+        if props.get("bootstrap.servers").is_none() {
+            return Err(KrafkaError::config("KAFKA_BOOTSTRAP_SERVERS not set"));
+        }
+        Self::builder_from_properties(props)
     }
 
     /// Start a producer.
@@ -346,6 +366,9 @@ pub struct KafkaBuilder {
     metadata_topic_cache_ttl: Option<Duration>,
     allow_auto_create_topics: bool,
     transport: TransportConfigBuilder,
+    /// `security.protocol`, `sasl.*` and `ssl.*` properties, assembled into
+    /// the security settings by `connect`.
+    security_properties: crate::Properties,
     #[cfg(feature = "test-broker")]
     connector: Option<crate::network::connector::Connector>,
 }
@@ -360,6 +383,42 @@ impl std::fmt::Debug for KafkaBuilder {
 }
 
 impl KafkaBuilder {
+    /// Apply one setting by its Kafka property name, such as
+    /// `("request.timeout.ms", "15000")` or `("security.protocol",
+    /// "SASL_SSL")`; durations are milliseconds. Security keys are checked
+    /// together at [`connect`](Self::connect).
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] for an unknown key (naming the closest
+    /// supported one), an unsupported key (naming the reason), a key of a
+    /// role builder, or an invalid value. No error contains the value.
+    pub fn set(self, key: &str, value: &str) -> Result<Self> {
+        crate::properties::set(self, key, value)
+    }
+
+    /// Apply every connection and security key in `props` and skip the keys
+    /// of the role builders and of the application (`group.id`,
+    /// serializers, …), so one file serves the handle and every client.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Self::set), for the first key that fails; nothing is
+    /// applied then.
+    pub fn properties(self, props: &crate::Properties) -> Result<Self> {
+        crate::properties::apply(self, props)
+    }
+
+    pub(crate) fn bootstrap_servers(mut self, servers: String) -> Self {
+        self.bootstrap_servers = servers;
+        self
+    }
+
+    pub(crate) fn security_property(mut self, key: &str, value: &str) -> Self {
+        self.security_properties.insert(key, value);
+        self
+    }
+
     /// The client id sent in every request header. Default: `"krafka"`.
     ///
     /// Shared by every client of the handle; build a second handle for a
@@ -509,6 +568,32 @@ impl KafkaBuilder {
         self
     }
 
+    /// The security properties `connect` will assemble.
+    #[cfg(test)]
+    pub(crate) fn pending_security(&self) -> &crate::Properties {
+        &self.security_properties
+    }
+
+    /// Every setting, for tests that read a setter's effect back.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> String {
+        format!(
+            "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            self.bootstrap_servers,
+            self.client_id,
+            self.security.is_some(),
+            self.request_timeout,
+            self.connect_timeout,
+            self.metadata_max_age,
+            self.metadata_recovery_strategy,
+            self.metadata_recovery_rebootstrap_trigger,
+            self.metadata_topic_cache_ttl,
+            self.allow_auto_create_topics,
+            self.transport,
+            self.security_properties,
+        )
+    }
+
     /// Dial every broker through `connector` instead of the network.
     #[cfg(feature = "test-broker")]
     pub(crate) fn connector(mut self, connector: crate::network::connector::Connector) -> Self {
@@ -536,7 +621,19 @@ impl KafkaBuilder {
                 i16::MAX
             )));
         }
-        if let Some(security) = &self.security {
+        let security = match (
+            self.security,
+            crate::properties::security(&self.security_properties)?,
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(KrafkaError::config(
+                    "security is set both with KafkaBuilder::security and by security \
+                     properties; use one",
+                ));
+            }
+            (code, properties) => code.or(properties),
+        };
+        if let Some(security) = &security {
             security.validate()?;
         }
         let transport = self.transport.build()?;
@@ -548,7 +645,7 @@ impl KafkaBuilder {
                 .request_timeout(self.request_timeout)
                 .connect_timeout(self.connect_timeout),
         );
-        if let Some(security) = self.security {
+        if let Some(security) = security {
             pool_config = pool_config.auth(security);
         }
         let mut pool_config = pool_config.build()?;
@@ -599,28 +696,64 @@ mod tests {
 
     // Environment mutation is `unsafe` in the 2024 edition, so these drive
     // the pure helper `builder_from_env` delegates to.
+    fn env(vars: &[(&str, &str)]) -> Result<KafkaBuilder> {
+        Kafka::builder_from_env_props(&crate::Properties::from_vars(
+            vars.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        ))
+    }
+
     #[test]
     fn builder_from_env_requires_bootstrap_servers() {
-        for unset in [None, Some(String::new()), Some("  ".to_string())] {
-            let err = Kafka::builder_from_env_parts(unset, None).unwrap_err();
+        for vars in [&[][..], &[("KAFKA_BOOTSTRAP_SERVERS", "  ")][..]] {
+            let err = env(vars).unwrap_err();
             assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
             assert!(err.to_string().contains("KAFKA_BOOTSTRAP_SERVERS"), "{err}");
         }
     }
 
     #[test]
-    fn builder_from_env_takes_bootstrap_servers_and_client_id() {
-        let bootstrap = || Some("b1:9092,b2:9092".to_string());
-
-        let builder =
-            Kafka::builder_from_env_parts(bootstrap(), Some("orders".to_string())).unwrap();
+    fn builder_from_env_reads_connection_and_security_keys() {
+        let builder = env(&[
+            ("KAFKA_BOOTSTRAP_SERVERS", "b1:9092,b2:9092"),
+            ("KAFKA_CLIENT_ID", "orders"),
+            ("KAFKA_REQUEST_TIMEOUT_MS", "15000"),
+            ("KAFKA_SECURITY_PROTOCOL", "SASL_SSL"),
+            ("KAFKA_SASL_USERNAME", "alice"),
+            ("KAFKA_LINGER_MS", "5"),
+            ("KAFKA_HOME", "/opt/kafka"),
+        ])
+        .unwrap();
         assert_eq!(builder.bootstrap_servers, "b1:9092,b2:9092");
         assert_eq!(builder.client_id, "orders");
+        assert_eq!(builder.request_timeout, Duration::from_secs(15));
+        assert_eq!(
+            builder.security_properties.get("sasl.username"),
+            Some("alice")
+        );
+        assert_eq!(
+            builder.security_properties.get("security.protocol"),
+            Some("SASL_SSL")
+        );
 
-        for unset in [None, Some(String::new())] {
-            let builder = Kafka::builder_from_env_parts(bootstrap(), unset).unwrap();
-            assert_eq!(builder.client_id, "krafka");
-        }
+        let builder = env(&[
+            ("KAFKA_BOOTSTRAP_SERVERS", "b1:9092"),
+            ("KAFKA_CLIENT_ID", ""),
+        ])
+        .unwrap();
+        assert_eq!(builder.client_id, "krafka");
+    }
+
+    #[tokio::test]
+    async fn security_in_code_and_in_properties_is_a_config_error() {
+        let err = Kafka::builder("127.0.0.1:1")
+            .security(AuthConfig::plaintext())
+            .set("security.protocol", "SSL")
+            .unwrap()
+            .connect()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("security is set both"), "{err}");
     }
 
     #[tokio::test]

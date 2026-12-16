@@ -47,6 +47,36 @@ impl ConsumerBuilder {
         }
     }
 
+    /// Apply one setting by its Kafka property name, such as
+    /// `("max.poll.records", "100")`; durations are milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`](crate::KrafkaError::Config) for an unknown key
+    /// (naming the closest supported one), an unsupported key (naming the
+    /// reason), a key of another builder, or an invalid value. No error
+    /// contains the value.
+    pub fn set(self, key: &str, value: &str) -> crate::Result<Self> {
+        crate::properties::set(self, key, value)
+    }
+
+    /// Apply every consumer key in `props` and skip the keys of the handle,
+    /// the other clients and the application, so one file serves every
+    /// client.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Self::set), for the first key that fails.
+    pub fn properties(self, props: &crate::Properties) -> crate::Result<Self> {
+        crate::properties::apply(self, props)
+    }
+
+    /// Every setting, for tests that read a setter's effect back.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> String {
+        format!("{:?}", self.config)
+    }
+
     /// Set auto offset reset behavior.
     pub fn auto_offset_reset(mut self, reset: AutoOffsetReset) -> Self {
         self.config.auto_offset_reset = reset;
@@ -65,34 +95,37 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Set fetch minimum bytes.
-    pub fn fetch_min_bytes(mut self, bytes: i32) -> Self {
+    /// Bytes the broker should gather before answering a fetch. Default: 1.
+    pub fn fetch_min_bytes(mut self, bytes: usize) -> Self {
         self.config.fetch_min_bytes = bytes;
         self
     }
 
-    /// Set fetch maximum bytes.
-    pub fn fetch_max_bytes(mut self, bytes: i32) -> Self {
+    /// Bytes one fetch response may carry; positive and at most
+    /// `i32::MAX`. Default: 50 MiB.
+    pub fn fetch_max_bytes(mut self, bytes: usize) -> Self {
         self.config.fetch_max_bytes = bytes;
         self
     }
 
-    /// Set max partition fetch bytes.
-    pub fn max_partition_fetch_bytes(mut self, bytes: i32) -> Self {
+    /// Bytes one partition may contribute to a fetch response; positive and
+    /// at most `i32::MAX`. Default: 1 MiB.
+    pub fn max_partition_fetch_bytes(mut self, bytes: usize) -> Self {
         self.config.max_partition_fetch_bytes = bytes;
         self
     }
 
-    /// Override the per-partition fetch byte limit for a specific topic.
-    pub fn topic_fetch_max_bytes(mut self, topic: impl Into<String>, bytes: i32) -> Self {
+    /// Override [`max_partition_fetch_bytes`](Self::max_partition_fetch_bytes)
+    /// for the partitions of `topic`.
+    pub fn topic_fetch_max_bytes(mut self, topic: impl Into<String>, bytes: usize) -> Self {
         self.config
             .topic_fetch_max_bytes
             .insert(topic.into(), bytes);
         self
     }
 
-    /// Set maximum poll records per poll() call.
-    pub fn max_poll_records(mut self, max: i32) -> Self {
+    /// Most records one `poll()` returns; positive. Default: 500.
+    pub fn max_poll_records(mut self, max: usize) -> Self {
         self.config.max_poll_records = max;
         self
     }
@@ -104,9 +137,9 @@ impl ConsumerBuilder {
     /// drains. This bounds the decoded records only: what a fetch response
     /// holds beyond them is kept as the bytes the broker sent, up to
     /// [`max_partition_fetch_bytes`](Self::max_partition_fetch_bytes) per
-    /// partition, and decoded as the application reads on. `0` disables the
-    /// cap. Defaults to 500.
-    pub fn max_buffered_records(mut self, max: i32) -> Self {
+    /// partition, and decoded as the application reads on. `None` disables
+    /// the cap; a limit must be positive. Defaults to `Some(500)`.
+    pub fn max_buffered_records(mut self, max: Option<usize>) -> Self {
         self.config.max_buffered_records = max;
         self
     }
@@ -464,8 +497,10 @@ mod tests {
     async fn invalid_settings_are_rejected_naming_the_setting() {
         for (builder, setting) in [
             (consumer().max_poll_records(0), "max_poll_records"),
-            (consumer().max_poll_records(-2), "max_poll_records"),
-            (consumer().max_buffered_records(-1), "max_buffered_records"),
+            (
+                consumer().max_buffered_records(Some(0)),
+                "max_buffered_records",
+            ),
             (
                 consumer().fetch_min_bytes(1000).fetch_max_bytes(100),
                 "fetch_min_bytes",

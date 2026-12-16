@@ -386,6 +386,32 @@ async fn the_builder_validates() {
     let missing_group = kafka.share_consumer("").build().await;
     assert!(matches!(missing_group, Err(KrafkaError::Config { .. })));
 
-    let zero_poll = kafka.share_consumer("g").max_poll_records(0).build().await;
-    assert!(matches!(zero_poll, Err(KrafkaError::Config { .. })));
+    let over = i32::MAX as usize + 1;
+    for (builder, setting) in [
+        (
+            kafka.share_consumer("g").max_poll_records(0),
+            "max_poll_records",
+        ),
+        (
+            kafka.share_consumer("g").max_poll_records(over),
+            "max_poll_records",
+        ),
+        (kafka.share_consumer("g").batch_size(0), "batch_size"),
+        (
+            kafka.share_consumer("g").fetch_max_bytes(0),
+            "fetch_max_bytes",
+        ),
+        (
+            kafka.share_consumer("g").fetch_max_bytes(over),
+            "fetch_max_bytes",
+        ),
+        (
+            kafka.share_consumer("g").fetch_min_bytes(over),
+            "fetch_min_bytes",
+        ),
+    ] {
+        let err = builder.build().await.expect_err("must be rejected");
+        assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains(setting), "{setting}: {err}");
+    }
 }
