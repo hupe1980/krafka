@@ -69,3 +69,6 @@ __pycache__/
 
 # Local reports for upstream maintainers.
 /FEEDBACK_*.md
+
+# SBOMs written by `just release-package`
+*.cdx.json
