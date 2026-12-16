@@ -15,201 +15,74 @@ not a complete record.
 
 ### Breaking
 
-- Prometheus latencies (`krafka_*_seconds`) are histograms over a fixed bucket
-  table instead of summaries; `_sum` and `_count` keep their names.
-  `_max_seconds` and the KIP-714 `.max` are the largest sample of the last 30
-  to 60 seconds; `Latency::max` stays the lifetime maximum.
-
-- A missing AWS region now reads "no AWS region: set AWS_REGION or a region
-  in the AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects
-  `assertion`, and assertion file errors say "assertion file".
-
-- `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
+- Consumer groups default to `GroupProtocol::Auto`: KIP-848 where the
+  coordinator serves it (Kafka 4.0+), classic otherwise. Keep classic with
+  `.group_protocol(GroupProtocol::Classic)`.
+- `Headers` is a type with `append`, `remove`, `get`, `get_str` and `get_all`;
+  `get`/`get_str` return the last value for a key. `ConsumerRecord::header`,
+  `header_str` and `headers_by_key` are removed; `Record::header` takes
+  `impl Into<HeaderKey>`.
+- Prometheus latencies (`krafka_*_seconds`) are histograms, not summaries.
+  `_max_seconds` and KIP-714 `.max` cover the last 30–60 s.
+- `create_topics` returns a `CreatedTopic` per topic (KIP-525).
+- `TypedProducer::send`/`enqueue(topic, key, value)` become
+  `typed.record("t").key(k).value(&v).send()` (or `.enqueue()`).
+- `serdes::BytesSerializer` is `serdes::Raw`, `StringSerializer` is
+  `serdes::Utf8`; `ConsumerStream` takes an item type parameter.
+- Consumer sizes take `usize`; `max_buffered_records` takes `Option<usize>`.
+  Stalling zeros and byte sizes above `i32::MAX` fail at build time.
+- `AuthConfig::from_env` is removed: use `Kafka::builder_from_env()`.
+  `KAFKA_SASL_OAUTHBEARER_TOKEN` and `KAFKA_SSL_SNI_HOSTNAME` are not read.
+- `OidcTokenProviderBuilder::form_parameter` rejects `assertion`; AWS region
+  and assertion-file errors are reworded.
+- `poll` counters, latency and span skip a `recv` served from the buffer.
+- `FakeBroker::clear_hooks` is `clear_faults`; `on`, `on_once` and `on_times`
   return a `FaultHandle`.
-
-- Consumer and share-consumer sizes take `usize`; `max_buffered_records` takes
-  `Option<usize>`. Replace `max_poll_records(-1)` with
-  `max_poll_records(usize::MAX)` and `max_buffered_records(0)` with
-  `max_buffered_records(None)`. Zero, where it would stall, and byte sizes
-  above `i32::MAX` fail at build time.
-
-- `AuthConfig::from_env` is removed; `Kafka::builder_from_env()` reads the same
-  variables as properties. `KAFKA_SASL_OAUTHBEARER_TOKEN` and
-  `KAFKA_SSL_SNI_HOSTNAME` are no longer read.
-
-- `create_topics` returns `Result<CreatedTopic>` per topic, with the topic ID,
-  partition count, replication factor and effective configs (KIP-525).
-  Replace `Ok(())` with `Ok(_)` or read the fields. CreateTopics needs v5,
-  which every supported broker serves.
-
-- `TypedProducer::send(topic, key, value)` and `enqueue(topic, key, value)`
-  are replaced by a record builder:
-  `typed.record("t").key(k).value(&v).send().await?` (or `.enqueue()`).
-
-- `serdes::BytesSerializer` is `serdes::Raw` and `serdes::StringSerializer`
-  is `serdes::Utf8`. Both also decode.
-
-- `ConsumerStream` has a type parameter for the item:
-  `ConsumerStream<'a, T = ConsumerRecord>`.
-
-- Consumer groups default to `GroupProtocol::Auto`: the KIP-848 consumer
-  protocol where the coordinator serves it (Kafka 4.0+), classic otherwise.
-  Keep classic with `.group_protocol(GroupProtocol::Classic)`.
-
-- `Headers` is a type, no longer `Vec<(String, Option<Bytes>)>`. Its keys
-  are `HeaderKey`s that borrow the fetched bytes. `iter()` and `&headers`
-  yield `(&str, Option<&Bytes>)`. Use `append(key, value)` instead of
-  `push((key, value))`, `remove(key)` to drop a key, `get`, `get_str` and
-  `get_all` for lookups, and `Headers::from(vec)` or `collect()` to build
-  from pairs.
-  `Record::header`, `Record::null_header`, `TypedRecord::header` and
-  `TypedRecord::null_header` take `impl Into<HeaderKey>` (`&'static str` or
-  `String`). `ConsumerRecord::header`, `header_str` and `headers_by_key` are
-  removed: use `record.headers.get`, `get_str` and `get_all`. `get` and
-  `get_str` return the last header with the key, where `header` returned the
-  first.
-
-- The `polls` and `empty_polls` counters, the poll latency and the `poll`
-  span count `poll` calls and the `recv` calls that run the full poll path;
-  a `recv` served from the buffer adds none of them.
 
 ### Added
 
-- Python bindings: the `krafka` package on PyPI, an asyncio API over this
-  crate with `Producer` (`send`, `enqueue`, `send_many`),
-  `TransactionalProducer`, `Consumer` (`async for`, `poll`, `commit`),
-  `AdminClient` for topics, a `KafkaError` hierarchy, configuration by Kafka
-  property name and `krafka.testing.FakeBroker`. One abi3 wheel per platform
-  for CPython 3.11 and later.
-
-- `sasl.oauthbearer.assertion.file` configures a client assertion, or with
-  `JwtBearerJwtRetriever` the jwt-bearer grant; `bootstrap.resolve.timeout.ms`
-  maps to `KafkaBuilder::bootstrap_resolve_timeout`.
-
-- Exchange a workload JWT for an access token with the jwt-bearer grant
-  (KIP-1139): `OidcTokenProviderBuilder::jwt_bearer`.
-
-- Without `expires_in`, the `exp` claim of a JWT access token within the next
-  24 hours sets the token lifetime.
-
-- `FakeBroker::inject` installs a `Fault` scoped by API, topic, partition,
-  group, node or predicate; its `FaultHandle` reports hits, waits for them and
-  lists the matched requests. `RequestInfo` carries the request's topics,
-  partitions and group.
-
-- `FakeBroker::add_node`, `remove_node` and `shuffle_leaders` change the
-  cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
-  versions recorded from Kafka 3.9.0 or 4.0.0.
-
-- `KafkaBuilder::bootstrap_resolve_timeout` (KIP-909): `connect` waits for a
-  bootstrap name that does not resolve yet, then fails naming the seeds.
-
-- Configure every builder by Kafka property name: `Properties` (from a
-  `client.properties` file, text or `KAFKA_*` variables),
-  `Kafka::builder_from_properties`, and `set` and `properties` on
-  `KafkaBuilder`, `ProducerBuilder`, `ConsumerBuilder`, `ShareConsumerBuilder`
-  and `AdminClient`. Unknown keys name the closest supported key; no error
-  repeats a value.
-
-- Add and remove KRaft controller voters with `AdminClient::add_raft_voter`
-  and `AdminClient::remove_raft_voter` (KIP-853). A change is never re-sent
-  after a lost reply. `QuorumListener::new` builds an endpoint.
-
-- `OffsetTracker` commits, per partition, only up to the first record still
-  being processed. Ownership comes from the consumer: completions from before
-  a revocation, loss or seek are refused, with no listener to install.
-
-- `Consumer::into_stream` and `TypedConsumer::into_stream` return `'static`
-  streams over an `Arc`. `TypedConsumer::stream` borrows.
-
-- `TypedProducer::record` sets headers, partition and timestamp on a typed
-  send. Headers set on the record come before serializer headers.
-
-- `serdes::Json<T>` encodes and decodes JSON with `serde_json`.
-
-- Guides: Troubleshooting, Production Checklist, a concurrent-processing
-  recipe (`examples/concurrent`) and a Kubernetes shutdown recipe.
-
-- `Record::headers` and `TypedRecord::headers` set the whole header list,
-  such as one a schema-registry encoder filled.
-
-- `Consumer::group_protocol()` reports the protocol a consumer runs.
-
-- Classic `JoinGroup` and `LeaveGroup` tell the broker why (KIP-800).
-
-- `FakeBroker::set_node_api_versions` and `set_finalized_feature`.
-
-- The fake broker answers `DescribeCluster` v0–v2.
-
-- The fake broker answers every admin API the client sends, over every version
-  it speaks; `FakeBroker::truncate` cuts a log back under a new leader epoch.
-
-- `health()` on `Kafka`, `Producer`, `TransactionalProducer`, `Consumer` and
-  `ShareConsumer`: a `Health` snapshot with `is_live()` and `is_ready()` for
-  Kubernetes probes.
-
-- `ConsumerBuilder::partition_lag_series(cap)` names the highest-lag
-  partitions as `krafka_consumer_partition_lag{topic,partition}`, capped, with
-  `krafka_consumer_lag_series_omitted`.
-
-- Poll drift: `krafka_consumer_last_poll_age_seconds`,
-  `krafka_consumer_max_poll_interval_seconds` and the KIP-714
-  `last.poll.seconds.ago`.
-
-- `krafka_request_latency_seconds{api}`, the round trip per API, and
-  `krafka_consumer_commit_latency_seconds`.
-
-- `Metrics::prometheus_text_with(Naming::OpenTelemetry)` renders the
-  OpenTelemetry messaging client metrics.
+- Python bindings: `pip install krafka`, an asyncio producer, transactional
+  producer, consumer, admin client and fake broker. abi3 wheels for CPython
+  3.11+.
+- Configuration by Kafka property name: `Properties`,
+  `Kafka::builder_from_properties` and `set`/`properties` on every builder.
+- `health()` on `Kafka`, producers and consumers, for Kubernetes probes.
+- Metrics: per-API request latency, commit latency, poll drift, capped
+  per-partition lag series, and OpenTelemetry names via
+  `prometheus_text_with(Naming::OpenTelemetry)`.
+- OAuth: the jwt-bearer grant (KIP-1139), `sasl.oauthbearer.assertion.file`,
+  and token lifetime from a JWT's `exp` when `expires_in` is absent.
+- `KafkaBuilder::bootstrap_resolve_timeout` (KIP-909).
+- KRaft voter changes: `add_raft_voter` and `remove_raft_voter` (KIP-853).
+- `OffsetTracker` commits each partition up to the first unfinished record.
+- `into_stream` returns `'static` consumer streams; `TypedProducer::record`
+  sets headers, partition and timestamp; `serdes::Json<T>`;
+  `Consumer::group_protocol()`.
+- Classic `JoinGroup` and `LeaveGroup` send a reason (KIP-800).
+- Fake broker: scoped fault injection (`inject`, `Fault`), cluster changes at
+  runtime, recorded Kafka 3.9/4.0 API versions, and every API the client
+  sends.
 
 ### Changed
 
-- `recv`, a typed `recv` and the streams hand out an already fetched record
-  without a fetch, group maintenance or a `poll` span when no group work is
-  due, and the poll path decodes a full `max_poll_records` for them.
-  Consumed header keys are no longer copied: 16 headers cost one allocation
-  per record instead of 18.
-
-- Splitting a batch the broker rejects as too large moves its records
-  instead of copying them.
+- `recv` and streams serve buffered records without a fetch or group work
+  when none is due; consumed header keys are not copied.
+- Splitting an oversized batch moves records instead of copying them.
 
 ### Fixed
 
-- A consumer no longer validates a position that has no leader epoch (after a
-  seek or a reset), as the Java client: a seek past the log end now fails the
-  fetch with `OFFSET_OUT_OF_RANGE` and applies `auto.offset.reset` instead of
-  moving to the log end.
-
-- A failed token or AWS credential refresh no longer fails a connection while
-  the cached credential is still valid. The provider is retried at most once a
-  second.
-
-- `expires_in` sent as a string (`"3600"`) is accepted.
-
-- A consumer refreshes metadata when a partition leader cannot be reached, so
-  a decommissioned broker no longer stalls its partitions until metadata ages.
-
-- A broker that answers a new connection's `ApiVersions` with
-  `REBOOTSTRAP_REQUIRED` (KIP-1242) triggers a rate-limited rebootstrap, and
-  the request that dialed it is retried instead of failing.
-
-- Cluster and node IDs on `ApiVersions` are sent together or not at all, so
-  dials to seed names after discovery are no longer rejected by Kafka 4.4
-  with `INVALID_REQUEST`. Strategy `None` sends neither.
-
-- Connections to brokers that left the cluster metadata close once idle.
-
-- `ConfigEntry::is_default` is true for broker defaults on
-  DescribeConfigs v1 and later.
-
-- A classic group member keeps its member ID and generation when its
-  coordinator moves, as the group's state moves with it. It no longer
-  rejoins, so a coordinator failover no longer rebalances the group, and a
-  commit retried through the new coordinator is not refused.
-
-- A consumer-protocol member whose coordinator stops serving
-  `ConsumerGroupHeartbeat` now fails with its partitions released instead of
-  retrying forever.
+- A classic member keeps its membership when its coordinator moves: no
+  rebalance, and a retried commit is accepted.
+- A KIP-848 member whose coordinator stops serving the protocol fails with
+  its partitions released instead of retrying forever.
+- A seek past the log end applies `auto.offset.reset`, as the Java client does.
+- Cached tokens and AWS credentials survive a failed refresh while valid;
+  string `expires_in` values are accepted.
+- Unreachable partition leaders trigger a metadata refresh.
+- `REBOOTSTRAP_REQUIRED` on `ApiVersions` (KIP-1242) rebootstraps and retries.
+- Kafka 4.4 no longer rejects dials to seed names with `INVALID_REQUEST`.
+- Connections to brokers that left the cluster close once idle.
+- `ConfigEntry::is_default` is correct on DescribeConfigs v1+.
 
 ## [0.35.0] — 2026-12-16
 
