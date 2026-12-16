@@ -316,6 +316,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-1102 | Enable clients to rebootstrap based on timeout or error code | implemented | `Metadata` v13+, `KafkaBuilder::metadata_recovery_rebootstrap_trigger` |  |
 | KIP-1106 | Add duration based offset reset option for consumer clients | implemented | `AutoOffsetReset::ByDuration` |  |
 | KIP-1123 | Rack-aware partitioning for Kafka producer | implemented | `ProducerBuilder::partitioner_rack_aware` |  |
+| KIP-1139 | Add support for OAuth jwt-bearer grant type | implemented | feature `oauth-oidc`, `OidcTokenProviderBuilder::jwt_bearer` |  |
 | KIP-1142 | Allow to list non-existent group which has dynamic config | implemented | `ListConfigResources` v1+, `admin::ListedConfigResource`, `admin::ListConfigResourcesOptions` |  |
 | KIP-1152 | Add transactional ID pattern filter to ListTransactions API | implemented | `ListTransactions` v2+, `ListTransactionsOptions::transactional_id_pattern` |  |
 | KIP-1160 | Enable returning supported features from a specific broker | implemented | `DescribeFeaturesOptions::node_id` |  |

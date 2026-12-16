@@ -39,7 +39,7 @@ table.
 |---------|---------|--------------------|-------------|
 | `zstd` | no | — | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
 | `aws-msk` | no | — | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake (via `aws-lc-sys`). |
-| `oauth-oidc` | no | — | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions. |
+| `oauth-oidc` | no | — | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions, and the RFC 7523 jwt-bearer grant. |
 | `native-tls-roots` | no | — | Platform root certificates for rustls. |
 | `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys. |
 | `unstable-protocol` | no | `InitProducerId` v6 | Unstable Kafka API versions. Outside semver. |

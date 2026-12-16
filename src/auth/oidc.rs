@@ -3,7 +3,7 @@
 //! Implements the OAuth 2.0 `client_credentials` grant against an OIDC token
 //! endpoint — the flow Apache Kafka added in KIP-768 and `librdkafka` exposes
 //! as `sasl.oauthbearer.method=oidc` — plus the RFC 7523 **client assertion**
-//! variant that Kafka 4.3 added in KIP-1258.
+//! variant (KIP-1258) and the RFC 7523 **jwt-bearer grant** (KIP-1139).
 //!
 //! [`OidcTokenProvider`] is a [`CredentialProvider`]
 //! of OAUTHBEARER tokens: an HTTPS POST, form encoding, JSON parsing and
@@ -21,10 +21,31 @@
 //! With a client assertion the credential on the wire is a short-lived
 //! signature, and the private key never leaves the workload.
 //!
+//! # Token grant
+//!
+//! | Grant | Config | What is sent |
+//! |---|---|---|
+//! | Client credentials (default) | [`OidcTokenProviderBuilder::credentials`] | `grant_type=client_credentials` |
+//! | jwt-bearer (KIP-1139, RFC 7523 §2.1) | [`OidcTokenProviderBuilder::jwt_bearer`] | `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` + `assertion` |
+//!
+//! The jwt-bearer grant exchanges a JWT the workload already holds — a
+//! projected Kubernetes service-account token, a SPIFFE JWT-SVID, a CI OIDC
+//! token — for an access token, so no client secret is provisioned. Client
+//! authentication is optional with it.
+//!
+//! # Token lifetime
+//!
+//! `expires_in` is read as a JSON integer or a string of decimal digits.
+//! Without it, the `exp` claim of a JWT access token sets the lifetime when it
+//! lies within the next 24 hours. The claim is not verified: it only
+//! schedules the refresh, and the broker still validates the token. Otherwise
+//! the token is refreshed every five minutes.
+//!
 //! # No cryptography dependency
 //!
-//! krafka does **not** sign the assertion; the choice of RSA/ECDSA
-//! implementation stays with the application. The signed JWT is *sourced*:
+//! krafka does **not** sign an assertion; the choice of RSA/ECDSA
+//! implementation stays with the application. A signed JWT, for client
+//! authentication or for the jwt-bearer grant, is *sourced*:
 //!
 //! - [`AssertionSource::file`] — read from disk on every token request, so a
 //!   SPIFFE agent, a Vault sidecar or a projected Kubernetes service-account
@@ -55,6 +76,14 @@
 //!     .request_timeout(Duration::from_secs(10))
 //!     .build()?;
 //!
+//! // Or exchange the pod's service-account token (KIP-1139).
+//! let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token")
+//!     .jwt_bearer(AssertionSource::file(
+//!         "/var/run/secrets/tokens/kafka-token",
+//!     ))
+//!     .scope("kafka")
+//!     .build()?;
+//!
 //! let auth = AuthConfig::sasl_oauthbearer_provider(provider).with_tls(krafka::auth::TlsConfig::new());
 //! # let _ = auth;
 //! # Ok(())
@@ -78,6 +107,26 @@ use super::{CredentialProvider, ErasedCredentialProvider};
 /// RFC 7523 §2.2 client-assertion type, sent verbatim as a form parameter.
 const JWT_BEARER_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
+/// RFC 7523 §2.1 authorization grant type (KIP-1139).
+const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// Form keys the builder sets itself and a form parameter may not repeat.
+const RESERVED_FORM_KEYS: [&str; 7] = [
+    "grant_type",
+    "assertion",
+    "client_id",
+    "client_secret",
+    "client_assertion",
+    "client_assertion_type",
+    "scope",
+];
+
+/// Largest encoded JWT payload read for its `exp` claim, in bytes.
+const MAX_JWT_PAYLOAD_BYTES: usize = 8 * 1024;
+
+/// Latest `exp` accepted as a token lifetime, in seconds from now.
+const MAX_JWT_EXP_HORIZON_SECS: i64 = 24 * 60 * 60;
+
 /// Largest token-endpoint response body accepted, in bytes.
 ///
 /// A token response is a small JSON object; real ones run to a few kilobytes
@@ -93,7 +142,8 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 /// an arbitrary amount of data into memory on every token request.
 const MAX_ASSERTION_FILE_BYTES: u64 = 64 * 1024;
 
-/// Where the signed client-assertion JWT comes from (KIP-1258, RFC 7523).
+/// Where a signed JWT comes from: a client assertion (KIP-1258) or a
+/// jwt-bearer grant assertion (KIP-1139), both RFC 7523.
 ///
 /// krafka never signs the assertion itself — see the [module docs](self) for
 /// why.
@@ -147,13 +197,13 @@ impl AssertionSource {
             Source::File(path) => {
                 let metadata = tokio::fs::metadata(path).await.map_err(|e| {
                     KrafkaError::auth(format!(
-                        "cannot stat client-assertion file {}: {e}",
+                        "cannot stat assertion file {}: {e}",
                         path.display()
                     ))
                 })?;
                 if metadata.len() > MAX_ASSERTION_FILE_BYTES {
                     return Err(KrafkaError::auth(format!(
-                        "client-assertion file {} is {} bytes, above the {MAX_ASSERTION_FILE_BYTES} \
+                        "assertion file {} is {} bytes, above the {MAX_ASSERTION_FILE_BYTES} \
                          byte limit; a JWT is never this large, so this path is probably wrong",
                         path.display(),
                         metadata.len()
@@ -161,7 +211,7 @@ impl AssertionSource {
                 }
                 let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
                     KrafkaError::auth(format!(
-                        "cannot read client-assertion file {}: {e}",
+                        "cannot read assertion file {}: {e}",
                         path.display()
                     ))
                 })?;
@@ -171,7 +221,7 @@ impl AssertionSource {
                     // for a few milliseconds. Naming it beats a token endpoint
                     // answering `invalid_client` with no context.
                     return Err(KrafkaError::auth(format!(
-                        "client-assertion file {} is empty; if a sidecar rotates it, \
+                        "assertion file {} is empty; if a sidecar rotates it, \
                          this is the truncate-then-write window and the next attempt \
                          should succeed",
                         path.display()
@@ -257,7 +307,8 @@ impl ClientCredentials {
 }
 
 /// A [`CredentialProvider`] of OAUTHBEARER tokens, fetched from an OIDC
-/// token endpoint using the `client_credentials` grant.
+/// token endpoint using the `client_credentials` grant, or the jwt-bearer
+/// grant when [`OidcTokenProviderBuilder::jwt_bearer`] is set.
 ///
 /// Each direct [`CredentialProvider::credentials`] call performs one exchange.
 /// Use [`Self::into_cache`] for shared access or
@@ -265,7 +316,8 @@ impl ClientCredentials {
 /// for Kafka alone.
 pub struct OidcTokenProvider {
     token_endpoint: String,
-    credentials: ClientCredentials,
+    credentials: Option<ClientCredentials>,
+    jwt_bearer: Option<AssertionSource>,
     client_id: Option<String>,
     scope: Option<String>,
     form_parameters: Vec<(String, String)>,
@@ -277,6 +329,7 @@ impl std::fmt::Debug for OidcTokenProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OidcTokenProvider")
             .field("credentials", &self.credentials)
+            .field("jwt_bearer", &self.jwt_bearer)
             .field("client_id", &self.client_id)
             .field("form_parameters", &self.form_parameters.len())
             .field("sasl_extensions", &self.sasl_extensions.len())
@@ -290,6 +343,7 @@ impl OidcTokenProvider {
         OidcTokenProviderBuilder {
             token_endpoint: token_endpoint.into(),
             credentials: None,
+            jwt_bearer: None,
             client_id: None,
             scope: None,
             form_parameters: Vec::new(),
@@ -312,14 +366,24 @@ impl OidcTokenProvider {
     /// exactly before it is written, so no reallocation frees a copy, and is
     /// zeroized on drop.
     async fn build_request(&self) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>)> {
-        let mut pairs: Vec<(&str, &str)> = vec![("grant_type", "client_credentials")];
+        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(8);
+        let grant;
+        match &self.jwt_bearer {
+            None => pairs.push(("grant_type", "client_credentials")),
+            Some(source) => {
+                grant = source.resolve().await?;
+                pairs.push(("grant_type", JWT_BEARER_GRANT_TYPE));
+                pairs.push(("assertion", &grant));
+            }
+        }
 
         let jwt;
         let auth_header = match &self.credentials {
-            ClientCredentials::Secret {
+            None => None,
+            Some(ClientCredentials::Secret {
                 client_id,
                 client_secret,
-            } => {
+            }) => {
                 // RFC 6749 §2.3.1: the client id and secret are form-urlencoded
                 // *before* being joined and base64'd, so a secret containing
                 // `:` cannot be misread as a field separator.
@@ -336,11 +400,11 @@ impl OidcTokenProvider {
                 header.push_str(&encoded);
                 Some(header)
             }
-            ClientCredentials::SecretPost { client_secret } => {
+            Some(ClientCredentials::SecretPost { client_secret }) => {
                 pairs.push(("client_secret", client_secret));
                 None
             }
-            ClientCredentials::Assertion { source } => {
+            Some(ClientCredentials::Assertion { source }) => {
                 jwt = source.resolve().await?;
                 pairs.push(("client_assertion_type", JWT_BEARER_ASSERTION_TYPE));
                 pairs.push(("client_assertion", &jwt));
@@ -427,10 +491,19 @@ impl OidcTokenProvider {
                     "token endpoint returned a non-positive expires_in",
                 ));
             }
-            None => debug!(
-                "token endpoint returned no expires_in; the token will be re-fetched on \
-                 the provider store's unknown-expiry schedule"
-            ),
+            None => {
+                let now = requested_at
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok());
+                match now.and_then(|now| jwt_exp_hint(token.expose_token(), now)) {
+                    Some(exp) => token = token.with_lifetime_ms(exp.saturating_mul(1000)),
+                    None => debug!(
+                        "token endpoint returned no expires_in and no usable JWT exp; the \
+                         token will be re-fetched on the cache's unknown-expiry schedule"
+                    ),
+                }
+            }
         }
 
         // SASL extensions are deliberately *not* the same list as the form
@@ -470,6 +543,7 @@ impl CredentialProvider<OAuthBearerToken> for OidcTokenProvider {
 pub struct OidcTokenProviderBuilder {
     token_endpoint: String,
     credentials: Option<ClientCredentials>,
+    jwt_bearer: Option<AssertionSource>,
     client_id: Option<String>,
     scope: Option<String>,
     form_parameters: Vec<(String, String)>,
@@ -489,9 +563,35 @@ impl std::fmt::Debug for OidcTokenProviderBuilder {
 }
 
 impl OidcTokenProviderBuilder {
-    /// Set how the client authenticates to the token endpoint. Required.
+    /// Set how the client authenticates to the token endpoint. Required
+    /// unless [`jwt_bearer`](Self::jwt_bearer) is set.
     pub fn credentials(mut self, credentials: ClientCredentials) -> Self {
         self.credentials = Some(credentials);
+        self
+    }
+
+    /// Use the jwt-bearer grant (KIP-1139, RFC 7523 §2.1): exchange the JWT
+    /// from `assertion` for an access token instead of using
+    /// `client_credentials`.
+    ///
+    /// The identity provider must trust the JWT's issuer, for example through
+    /// workload identity federation. The JWT is resolved on every token
+    /// request, so a file source picks up each rotation. krafka never signs
+    /// it. [`credentials`](Self::credentials) becomes optional and, when set,
+    /// also authenticates the client.
+    ///
+    /// ```rust,no_run
+    /// # use krafka::auth::oidc::{AssertionSource, OidcTokenProvider};
+    /// # fn f() -> Result<(), krafka::error::KrafkaError> {
+    /// OidcTokenProvider::builder("https://idp.example.com/oauth2/token")
+    ///     .jwt_bearer(AssertionSource::file("/var/run/secrets/tokens/kafka-token"))
+    ///     .scope("kafka")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn jwt_bearer(mut self, assertion: AssertionSource) -> Self {
+        self.jwt_bearer = Some(assertion);
         self
     }
 
@@ -609,7 +709,8 @@ impl OidcTokenProviderBuilder {
     /// # Errors
     ///
     /// Returns [`KrafkaError::Config`] if the endpoint is empty, is not an
-    /// absolute HTTPS URL, if credentials are missing, if a form parameter
+    /// absolute HTTPS URL, if neither credentials nor a jwt-bearer grant is
+    /// set, if a form parameter
     /// overrides a reserved field, or if the
     /// trust store cannot be loaded (an unreadable [`ca_cert`](Self::ca_cert)
     /// bundle, or no usable native roots).
@@ -632,30 +733,25 @@ impl OidcTokenProviderBuilder {
             ));
         }
         for (key, _) in &self.form_parameters {
-            if matches!(
-                key.as_str(),
-                "grant_type"
-                    | "client_id"
-                    | "client_secret"
-                    | "client_assertion"
-                    | "client_assertion_type"
-                    | "scope"
-            ) {
+            if RESERVED_FORM_KEYS.contains(&key.as_str()) {
                 return Err(KrafkaError::config(format!(
-                    "Reserved OAuth form parameter {key}. Use the dedicated credentials, client_id or scope setting"
+                    "Reserved OAuth form parameter {key}. Use the dedicated credentials, \
+                     jwt_bearer, client_id or scope setting"
                 )));
             }
         }
-        let credentials = self.credentials.ok_or_else(|| {
-            KrafkaError::config(
-                "OIDC token provider needs credentials: use ClientCredentials::secret(..), \
-                 ClientCredentials::secret_post(..) or ClientCredentials::assertion(..)",
-            )
-        })?;
+        if self.credentials.is_none() && self.jwt_bearer.is_none() {
+            return Err(KrafkaError::config(
+                "OIDC token provider needs credentials or a grant: use \
+                 ClientCredentials::secret(..), ClientCredentials::secret_post(..), \
+                 ClientCredentials::assertion(..) or jwt_bearer(..)",
+            ));
+        }
 
         Ok(OidcTokenProvider {
             token_endpoint: self.token_endpoint,
-            credentials,
+            credentials: self.credentials,
+            jwt_bearer: self.jwt_bearer,
             client_id: self.client_id,
             scope: self.scope,
             form_parameters: self.form_parameters,
@@ -674,8 +770,74 @@ impl OidcTokenProviderBuilder {
 struct TokenResponse {
     #[serde(deserialize_with = "zeroizing_string")]
     access_token: Zeroizing<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_seconds")]
     expires_in: Option<i64>,
+}
+
+/// Read `expires_in` as a JSON integer or a string of ASCII digits, as some
+/// providers send it. A digit string beyond `i64` saturates, so the range
+/// check reports it like an oversized integer. Any other shape is an error.
+fn lenient_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Seconds {
+        Signed(i64),
+        Unsigned(u64),
+        Digits(String),
+    }
+    match <Option<Seconds> as serde::Deserialize>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Seconds::Signed(n)) => Ok(Some(n)),
+        Some(Seconds::Unsigned(n)) => Ok(Some(i64::try_from(n).unwrap_or(i64::MAX))),
+        Some(Seconds::Digits(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(Some(s.parse().unwrap_or(i64::MAX)))
+        }
+        Some(Seconds::Digits(_)) => Err(serde::de::Error::custom("expires_in is not an integer")),
+    }
+}
+
+/// The `exp` claim of a JWT access token, in seconds since the epoch, when it
+/// lies in `(now, now + 24 h]`.
+///
+/// The payload is decoded without verifying the signature: the value only
+/// schedules a refresh, and the broker validates the token. Anything else —
+/// an opaque token, a malformed or oversized payload, a non-numeric, past or
+/// distant `exp` — yields `None`. The input is never formatted.
+fn jwt_exp_hint(token: &str, now: i64) -> Option<i64> {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const URL_SAFE_ANY_PAD: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        exp: f64,
+    }
+
+    let mut segments = token.split('.');
+    let (Some(_), Some(payload), Some(_), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return None;
+    };
+    if payload.len() > MAX_JWT_PAYLOAD_BYTES {
+        return None;
+    }
+    let decoded = Zeroizing::new(URL_SAFE_ANY_PAD.decode(payload).ok()?);
+    let exp = serde_json::from_slice::<Claims>(&decoded).ok()?.exp;
+    if !exp.is_finite() {
+        return None;
+    }
+    // Truncation is the intent: a fractional NumericDate rounds down.
+    #[allow(clippy::cast_possible_truncation)]
+    let exp = exp as i64;
+    (exp > now && exp - now <= MAX_JWT_EXP_HORIZON_SECS).then_some(exp)
 }
 
 fn zeroizing_string<'de, D: serde::Deserializer<'de>>(
@@ -1107,6 +1269,206 @@ mod tests {
         assert_eq!(without.expires_in, None);
     }
 
+    #[test]
+    fn expires_in_accepts_an_integer_or_a_digit_string() {
+        for body in [
+            r#"{"access_token":"t","expires_in":3600}"#,
+            r#"{"access_token":"t","expires_in":"3600"}"#,
+        ] {
+            let parsed: TokenResponse = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed.expires_in, Some(3600), "{body}");
+        }
+        let null: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"t","expires_in":null}"#).unwrap();
+        assert_eq!(null.expires_in, None);
+        for shape in [
+            r#""3600s""#,
+            r#""-1""#,
+            r#""""#,
+            r#"" 3600""#,
+            "3600.5",
+            "true",
+            "[]",
+        ] {
+            let body = format!(r#"{{"access_token":"sentinel","expires_in":{shape}}}"#);
+            let Err(err) = serde_json::from_str::<TokenResponse>(&body) else {
+                panic!("{shape} must be rejected");
+            };
+            assert!(!err.to_string().contains("sentinel"), "{shape}: {err}");
+        }
+    }
+
+    /// Encode a JWT whose payload is `payload`, with a dummy header and
+    /// signature.
+    fn jwt(payload: &str) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}.sig",
+            b64.encode(br#"{"alg":"RS256"}"#),
+            b64.encode(payload)
+        )
+    }
+
+    #[test]
+    fn jwt_exp_hint_reads_only_a_bounded_future_exp() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            jwt_exp_hint(&jwt(&format!(r#"{{"exp":{}}}"#, now + 3600)), now),
+            Some(now + 3600)
+        );
+        assert_eq!(
+            jwt_exp_hint(&jwt(&format!(r#"{{"exp":{}.5,"sub":"x"}}"#, now + 60)), now),
+            Some(now + 60)
+        );
+        for token in [
+            "opaque-token".to_owned(),
+            "a.b".to_owned(),
+            "a.b.c.d".to_owned(),
+            "h.!!!.s".to_owned(),
+            jwt("not json"),
+            jwt(r#"{"sub":"x"}"#),
+            jwt(r#"{"exp":"1800003600"}"#),
+            jwt(&format!(r#"{{"exp":{now}}}"#)),
+            jwt(&format!(r#"{{"exp":{}}}"#, now - 1)),
+            jwt(&format!(r#"{{"exp":{}}}"#, now + 86_401)),
+            jwt(&format!(r#"{{"exp":{}}}"#, (now + 3600) * 1000)),
+            jwt(&format!(
+                r#"{{"exp":1e400,"pad":"{}"}}"#,
+                "x".repeat(10_000)
+            )),
+        ] {
+            assert_eq!(jwt_exp_hint(&token, now), None, "{token}");
+        }
+    }
+
+    // ── jwt-bearer grant ─────────────────────────────────────────────────
+
+    const GRANT_TYPE_ENCODED: &str =
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer";
+
+    #[tokio::test]
+    async fn jwt_bearer_sends_the_assertion_as_the_grant() {
+        let p = OidcTokenProvider::builder("https://idp.example.com/token")
+            .jwt_bearer(AssertionSource::fixed("sentinel.assertion.jwt"))
+            .build()
+            .unwrap();
+        let (form, auth) = p.build_request().await.unwrap();
+        assert!(auth.is_none(), "no client authentication was configured");
+        assert_eq!(
+            form.as_str(),
+            format!("{GRANT_TYPE_ENCODED}&assertion=sentinel.assertion.jwt")
+        );
+        assert!(!format!("{p:?}").contains("sentinel"), "{p:?}");
+
+        let with_client = OidcTokenProvider::builder("https://idp.example.com/token")
+            .jwt_bearer(AssertionSource::fixed("a.b.c"))
+            .credentials(ClientCredentials::secret("id", "secret"))
+            .client_id("cid")
+            .scope("kafka")
+            .form_parameter("audience", "kafka")
+            .build()
+            .unwrap();
+        let (form, auth) = with_client.build_request().await.unwrap();
+        assert_eq!(&*auth.unwrap(), "Basic aWQ6c2VjcmV0");
+        assert_eq!(
+            form.as_str(),
+            format!(
+                "{GRANT_TYPE_ENCODED}&assertion=a.b.c&client_id=cid&scope=kafka&audience=kafka"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_bearer_rereads_its_file_on_every_request() {
+        let dir = std::env::temp_dir().join(format!("krafka-oidc-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grant.jwt");
+        let p = OidcTokenProvider::builder("https://idp.example.com/token")
+            .jwt_bearer(AssertionSource::file(path.clone()))
+            .build()
+            .unwrap();
+        for jwt in ["one.a.b", "two.a.b"] {
+            std::fs::write(&path, jwt).unwrap();
+            let (form, _) = p.build_request().await.unwrap();
+            assert!(form.ends_with(&format!("&assertion={jwt}")), "{}", *form);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn jwt_bearer_reserves_the_assertion_parameter() {
+        let err = OidcTokenProvider::builder("https://idp.example/token")
+            .jwt_bearer(AssertionSource::fixed("a.b.c"))
+            .form_parameter("assertion", "sentinel-value")
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, KrafkaError::Config { .. }));
+        assert!(err.to_string().contains("assertion"), "{err}");
+        assert!(!format!("{err} {err:?}").contains("sentinel"), "{err}");
+
+        let err = OidcTokenProvider::builder("https://idp.example/token")
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("jwt_bearer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn jwt_bearer_exchanges_an_assertion_over_https() {
+        let endpoint =
+            token_endpoint(ok_response(r#"{"access_token":"tok-1","expires_in":"60"}"#)).await;
+        let token = OidcTokenProvider::builder(&endpoint)
+            .jwt_bearer(AssertionSource::fixed("a.b.c"))
+            .ca_cert(testdata("ca.pem"))
+            .build()
+            .unwrap()
+            .fetch_token()
+            .await
+            .unwrap();
+        assert_eq!(token.expose_token(), "tok-1");
+        assert!(
+            token.lifetime_ms().is_some(),
+            "string expires_in is a lifetime"
+        );
+    }
+
+    /// Without `expires_in` a JWT's `exp` sets the lifetime; with it, `exp`
+    /// is ignored.
+    #[tokio::test]
+    async fn a_jwt_exp_dates_a_token_only_without_expires_in() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let access = jwt(&format!(r#"{{"exp":{}}}"#, now + 3600));
+        for (body, expected) in [
+            (
+                format!(r#"{{"access_token":"{access}"}}"#),
+                Some((now + 3600) * 1000),
+            ),
+            (
+                format!(r#"{{"access_token":"{access}","expires_in":60}}"#),
+                None,
+            ),
+        ] {
+            let endpoint = token_endpoint(ok_response(&body)).await;
+            let token = OidcTokenProvider::builder(&endpoint)
+                .credentials(ClientCredentials::secret("id", "secret"))
+                .ca_cert(testdata("ca.pem"))
+                .build()
+                .unwrap()
+                .fetch_token()
+                .await
+                .unwrap();
+            let lifetime = token.lifetime_ms().unwrap();
+            match expected {
+                Some(ms) => assert_eq!(lifetime, ms),
+                None => assert!(lifetime <= (now + 61) * 1000, "expires_in wins: {lifetime}"),
+            }
+        }
+    }
+
     fn base64_decode_for_test(input: &str) -> String {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -1174,7 +1536,13 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_invalid_expiry_never_becomes_an_unknown_lifetime() {
-        for seconds in [0, -1, i64::MAX] {
+        for seconds in [
+            "0",
+            "-1",
+            &i64::MAX.to_string(),
+            r#""0""#,
+            r#""99999999999999999999""#,
+        ] {
             let body = format!(r#"{{"access_token":"sensitive","expires_in":{seconds}}}"#);
             let endpoint = token_endpoint(ok_response(&body)).await;
             let error = OidcTokenProvider::builder(&endpoint)

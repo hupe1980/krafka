@@ -3,16 +3,20 @@
 //! `OidcTokenProvider` runs the OAuth 2.0 `client_credentials` grant against
 //! a token endpoint (KIP-768). It authenticates to the endpoint with a client
 //! secret, or with a signed JWT client assertion (KIP-1258, RFC 7523) read
-//! from a file that a sidecar writes and rotates. krafka caches the token and
-//! fetches a new one before it expires.
+//! from a file that a sidecar writes and rotates. With the jwt-bearer grant
+//! (KIP-1139) it instead exchanges a JWT the workload already holds, such as a
+//! projected Kubernetes service-account token, and needs no client secret.
+//! krafka caches the token, fetches a new one before it expires, and keeps
+//! using a still-valid token while the identity provider is unreachable.
 //!
 //! | Variable | Meaning |
 //! |---|---|
 //! | `KAFKA_BOOTSTRAP_SERVERS` | the brokers' `SASL_SSL` listener |
 //! | `OIDC_TOKEN_ENDPOINT` | the identity provider's token URL |
+//! | `OIDC_GRANT_ASSERTION_FILE` | a JWT to exchange with the jwt-bearer grant; the client settings below become optional |
 //! | `OIDC_CLIENT_ID` | the client id |
 //! | `OIDC_CLIENT_SECRET` | the client secret, or unset to use an assertion |
-//! | `OIDC_ASSERTION_FILE` | the signed assertion's path, when no secret is set |
+//! | `OIDC_ASSERTION_FILE` | the signed client assertion's path, when no secret is set |
 //! | `OIDC_SCOPE` | an optional scope |
 //!
 //! Run with:
@@ -32,17 +36,23 @@ use krafka::auth::{AuthConfig, TlsConfig};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = env::var("KAFKA_BOOTSTRAP_SERVERS")?;
-    let client_id = env::var("OIDC_CLIENT_ID")?;
+    let mut provider = OidcTokenProvider::builder(env::var("OIDC_TOKEN_ENDPOINT")?);
 
-    let credentials = match env::var("OIDC_CLIENT_SECRET") {
-        Ok(secret) => ClientCredentials::secret(&client_id, secret),
-        Err(_) => {
-            ClientCredentials::assertion(AssertionSource::file(env::var("OIDC_ASSERTION_FILE")?))
+    if let Ok(path) = env::var("OIDC_GRANT_ASSERTION_FILE") {
+        provider = provider.jwt_bearer(AssertionSource::file(path));
+    }
+    if let Ok(client_id) = env::var("OIDC_CLIENT_ID") {
+        let credentials = match env::var("OIDC_CLIENT_SECRET") {
+            Ok(secret) => Some(ClientCredentials::secret(&client_id, secret)),
+            Err(_) => env::var("OIDC_ASSERTION_FILE")
+                .ok()
+                .map(|path| ClientCredentials::assertion(AssertionSource::file(path))),
+        };
+        if let Some(credentials) = credentials {
+            provider = provider.credentials(credentials);
         }
-    };
-    let mut provider = OidcTokenProvider::builder(env::var("OIDC_TOKEN_ENDPOINT")?)
-        .credentials(credentials)
-        .client_id(client_id);
+        provider = provider.client_id(client_id);
+    }
     if let Ok(scope) = env::var("OIDC_SCOPE") {
         provider = provider.scope(scope);
     }
