@@ -564,6 +564,6 @@ async fn an_unsupported_assignor_on_a_later_heartbeat_is_fatal() {
         "{error:?}"
     );
     assert!(error.to_string().contains("range"), "{error}");
-    broker.clear_hooks();
+    broker.clear_faults();
     let _ = consumer.close().await;
 }

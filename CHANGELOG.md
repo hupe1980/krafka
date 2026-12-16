@@ -13,6 +13,26 @@ not a complete record.
 
 ## [Unreleased]
 
+### Added
+
+- `FakeBroker::inject` installs a `Fault` scoped by API, topic, partition,
+  group, node or predicate; its `FaultHandle` reports hits, waits for them and
+  lists the matched requests. `RequestInfo` carries the request's topics,
+  partitions and group.
+- `FakeBroker::add_node`, `remove_node` and `shuffle_leaders` change the
+  cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
+  versions recorded from Kafka 3.9.0 or 4.0.0.
+
+### Fixed
+
+- A consumer refreshes metadata when a partition leader cannot be reached, so
+  a decommissioned broker no longer stalls its partitions until metadata ages.
+
+### Breaking
+
+- `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
+  return a `FaultHandle`.
+
 ## [0.35.0] — 2026-12-16
 
 ### Added

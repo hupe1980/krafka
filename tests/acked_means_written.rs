@@ -62,7 +62,7 @@ async fn appended_then_lost(fault: Control) -> History {
 
     // Let every late append land, then serve normally.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    broker.clear_hooks();
+    broker.clear_faults();
     send(&producer, &mut history, "t", "B").await;
     send(&producer, &mut history, "t", "C").await;
 
@@ -360,7 +360,7 @@ async fn only_a_written_batch_is_possibly_written() {
         ),
         "{second:?}"
     );
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 
@@ -405,4 +405,55 @@ async fn concurrent_failures_bump_once() {
         "the bump is local"
     );
     producer.close().await.unwrap();
+}
+
+/// Nodes join, leave and swap leadership while an `Acks::All` producer
+/// writes to every partition: each send is acknowledged and in the log once.
+#[tokio::test]
+async fn acknowledged_writes_survive_node_churn() {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.create_topic("t", 3);
+    let producer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(REQUEST_TIMEOUT)
+        .connect_timeout(REQUEST_TIMEOUT)
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .acks(krafka::producer::Acks::All)
+        .build()
+        .await
+        .unwrap();
+    let mut history = History::new();
+    let mut round = 0..;
+    send_round(&producer, &mut history, round.next().unwrap()).await;
+    let added = broker.add_node().await.unwrap();
+    assert!(broker.shuffle_leaders(1) > 0);
+    send_round(&producer, &mut history, round.next().unwrap()).await;
+    broker.set_leader("t", 0, added);
+    send_round(&producer, &mut history, round.next().unwrap()).await;
+    broker.remove_node(added).unwrap();
+    broker.remove_node(0).unwrap();
+    send_round(&producer, &mut history, round.next().unwrap()).await;
+    broker.shuffle_leaders(2);
+    send_round(&producer, &mut history, round.next().unwrap()).await;
+
+    assert!(
+        history.sends().iter().all(|s| s.result.is_ok()),
+        "{:?}",
+        history.sends()
+    );
+    history.assert_holds(&broker, "t");
+    producer.close().await.unwrap();
+}
+
+/// Send nine records, three to each partition of `t`, and record the answers.
+async fn send_round(producer: &Producer, history: &mut History, round: usize) {
+    for i in round * 9..round * 9 + 9 {
+        let value = format!("r{i}");
+        let result = producer
+            .send(Record::new("t", value.clone().into_bytes()).partition((i % 3) as i32))
+            .await;
+        history.record(value, result);
+    }
 }

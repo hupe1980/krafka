@@ -170,10 +170,58 @@ run.
 
 ## Injecting faults
 
-`on_once`, `on_times(api, n, hook)` and `on` (until `clear_hooks`) install a
-hook per API key. The hook receives a `RequestInfo` — the API, version, node
-and `api_call_index`, how many requests for that API came before — and returns
-a `Control` describing what the broker does instead of answering normally.
+A `Fault` says which requests to catch and what the broker does with them.
+`broker.inject(fault)` installs it and returns a `FaultHandle`:
+
+```rust,compile
+use std::time::Duration;
+use krafka::error::ErrorCode;
+use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
+
+let broker = FakeBroker::start_cluster(3).await?;
+broker.create_topic("orders", 3);
+
+let fault = broker.inject(
+    Fault::new(ApiKey::Fetch)
+        .topic("orders")
+        .partition(1)
+        .times(2)
+        .then(Control::Error(ErrorCode::NotLeaderForPartition)),
+);
+
+// ... run the code under test ...
+
+fault.wait(2, Duration::from_secs(5)).await?; // the 2nd hit, or KrafkaError::Timeout
+assert_eq!(fault.hits(), 2);
+let seen = fault.observe();                    // the matched requests, oldest first
+fault.remove();                                // stop matching now
+```
+
+| Filter | Matches requests that |
+|---|---|
+| `.topic(name)` | name the topic |
+| `.partition(p)` | name partition `p` of that topic, or of any topic without `.topic` |
+| `.group(id)` | are for the consumer or share group (group APIs, offset commits and fetches, `AddOffsetsToTxn`, `TxnOffsetCommit`, the group key of `FindCoordinator`) |
+| `.node(id)` | arrive at that broker |
+| `.when(\|req\| …)` | satisfy a predicate over the `RequestInfo`; it runs on the request path and must not block |
+
+Unset filters match everything. `.times(n)` caps the hits; a used-up fault
+stops matching and its handle keeps its hits and observations. `.then(control)`
+applies one `Control`; `.then_with(|req| …)` chooses per request. Without
+either, the fault answers normally and only counts, which makes it a probe.
+Faults are checked in the order they were injected, and the first match
+applies. `clear_faults()` removes them all.
+
+A fault's control applies to the **whole request**. One `Fetch` carries every
+partition its broker leads, so to fault one partition alone, give it a leader
+of its own with `set_leader` on a multi-node cluster.
+
+`RequestInfo` carries the API, version, node, `api_call_index` (how many
+requests for that API came before), and the `topics`, `partitions` and
+`group` the request names. A handle observes the latest 1024 matches.
+
+`on`, `on_once` and `on_times(api, n, hook)` are shorthand for an API-only
+fault with a per-request hook, and return the same handle:
 
 ```rust,compile
 use krafka::admin::{CreateTopicsOptions, NewTopic};
@@ -184,13 +232,14 @@ let broker = FakeBroker::start().await?;
 let admin = krafka::Kafka::builder(broker.bootstrap_servers()).connect().await?.admin();
 
 // Exactly one CreateTopics lands on a non-controller; the rest are served.
-broker.on_once(ApiKey::CreateTopics, |_| Control::Error(ErrorCode::NotController));
+let hook = broker.on_once(ApiKey::CreateTopics, |_| Control::Error(ErrorCode::NotController));
 
 let results = admin
     .create_topics([NewTopic::new("orders", 3, 1)?], CreateTopicsOptions::default())
     .await?;
 
 assert!(results["orders"].is_ok(), "the client should have retried");
+assert_eq!(hook.hits(), 1);
 assert_eq!(broker.request_count(ApiKey::CreateTopics), 2);
 ```
 
@@ -261,6 +310,18 @@ broker.set_broker_rack(1, Some("eu-west-1b"));
 // survive. Then it comes back.
 broker.crash(1);
 broker.restart(1);
+
+// A broker joins, leading nothing until leadership moves to it.
+let joined = broker.add_node().await?;
+
+// A seeded election: the same seed moves the same leaders. Returns how many
+// moved; each moved partition's leader epoch is bumped.
+broker.shuffle_leaders(7);
+
+// A broker is decommissioned: its leaderships, coordinators and the controller
+// move to the remaining brokers, its connections drop and Metadata stops
+// listing it. Removing the last broker is an error.
+broker.remove_node(joined)?;
 ```
 
 `set_txn_coordinator` does the same for a transactional ID, and `with_state`
@@ -426,6 +487,261 @@ assert_eq!(
 An override for an API the broker has no handler for is still advertised, so a
 test can observe where the client sends a request this broker cannot serve.
 
+`emulate(KafkaVersion::V3_9)` or `emulate(KafkaVersion::V4_0)` advertises what
+that release does. The ranges come from the `ApiVersions` answers of the
+`apache/kafka` 3.9.0 and 4.0.0 images. Each API is advertised over the
+versions both the release and the fake broker cover. Under 3.9 the client
+therefore runs TV1 transactions even with `transaction.version` 2 finalized.
+A KIP-848 consumer is refused with the classic protocol named as the fix.
+`TxnOffsetCommit` and `UpdateFeatures` are not advertised under 3.9, because
+the fake serves them only at newer versions. The recordings come from brokers
+without a telemetry plugin, so the telemetry APIs are hidden too.
+`set_api_versions` ranges are clipped the same way, and finalized features
+stay as the test sets them. From a checkout,
+`python3 xtask/record_api_versions.py 3.9.0 4.0.0` re-records the tables
+with Docker.
+
+## Recipes
+
+Each recipe is a complete test. It asserts on the fault's hits or on the
+cluster change it made, so it fails if its fault never fires.
+
+### Ownership loss
+
+The coordinator fences a KIP-848 member on one heartbeat. The member rejoins and keeps consuming.
+
+```rust,compile
+use std::time::Duration;
+use krafka::consumer::{AutoOffsetReset, GroupProtocol};
+use krafka::error::ErrorCode;
+use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn a_fenced_member_rejoins_and_keeps_consuming() -> krafka::Result<()> {
+    let broker = FakeBroker::start().await?;
+    broker.create_topic("orders", 1);
+    let kafka = Kafka::builder(broker.bootstrap_servers()).connect().await?;
+    let consumer = kafka
+        .consumer("billing")
+        .group_protocol(GroupProtocol::Consumer)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await?;
+    consumer.subscribe(&["orders"]).await?;
+    while consumer.assignment().await.is_empty() {
+        consumer.poll(Duration::from_millis(100)).await?;
+    }
+
+    // The coordinator fences the member on its next heartbeat.
+    let fenced = broker.inject(
+        Fault::new(ApiKey::ConsumerGroupHeartbeat)
+            .group("billing")
+            .times(1)
+            .then(Control::Error(ErrorCode::FencedMemberEpoch)),
+    );
+    fenced.wait(1, Duration::from_secs(10)).await?;
+
+    kafka.producer().build().await?.send(Record::new("orders", "order 1")).await?;
+    let mut records = Vec::new();
+    while records.is_empty() {
+        records = consumer.poll(Duration::from_millis(100)).await?;
+    }
+    assert_eq!(records[0].value_str(), Some("order 1"));
+    assert_eq!(fenced.hits(), 1);
+    Ok(())
+}
+```
+
+### Leader move
+
+The leader moves to another broker. The producer follows it, and a probe on the new leader proves where the write landed.
+
+```rust,compile
+use krafka::testing::{ApiKey, FakeBroker, Fault};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn a_moved_leader_is_followed() -> krafka::Result<()> {
+    let broker = FakeBroker::start_cluster(2).await?;
+    broker.create_topic("orders", 1);
+    let producer = Kafka::builder(broker.bootstrap_servers()).connect().await?.producer().build().await?;
+    producer.send(Record::new("orders", "order 1")).await?;
+
+    broker.set_leader("orders", 0, 1);
+    let on_new_leader = broker.inject(Fault::new(ApiKey::Produce).topic("orders").node(1));
+    producer.send(Record::new("orders", "order 2")).await?;
+
+    assert_eq!(on_new_leader.hits(), 1);
+    assert_eq!(broker.next_offset("orders", 0), Some(2));
+    Ok(())
+}
+```
+
+### Node churn
+
+A broker joins, leaders are reshuffled, and two brokers leave while the producer writes to every partition.
+
+```rust,compile
+use krafka::testing::FakeBroker;
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn writes_survive_node_churn() -> krafka::Result<()> {
+    let broker = FakeBroker::start_cluster(3).await?;
+    broker.create_topic("orders", 3);
+    let producer = Kafka::builder(broker.bootstrap_servers()).connect().await?.producer().build().await?;
+
+    let joined = broker.add_node().await?;
+    broker.shuffle_leaders(42);
+    for i in 0..3 {
+        producer.send(Record::new("orders", format!("order {i}")).partition(i)).await?;
+    }
+    broker.remove_node(0)?;
+    broker.remove_node(joined)?;
+    for i in 0..3 {
+        producer.send(Record::new("orders", format!("order {}", i + 3)).partition(i)).await?;
+    }
+
+    let written: i64 = (0..3).filter_map(|p| broker.next_offset("orders", p)).sum();
+    assert_eq!(written, 6);
+    Ok(())
+}
+```
+
+### Old broker
+
+Against Kafka 3.9, the client stays on TV1 even with `transaction.version` 2 finalized.
+
+```rust,compile
+use krafka::testing::{ApiKey, FakeBroker, Fault, KafkaVersion};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn kafka_3_9_runs_tv1_transactions() -> krafka::Result<()> {
+    let broker = FakeBroker::start().await?;
+    broker.create_topic("orders", 1);
+    broker.set_transaction_version(2);
+    broker.emulate(KafkaVersion::V3_9);
+    let registered = broker.inject(Fault::new(ApiKey::AddPartitionsToTxn).topic("orders"));
+
+    let producer = Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await?
+        .producer()
+        .build_transactional("checkout-0")
+        .await?;
+    producer.begin()?;
+    producer.send(Record::new("orders", "order 1")).await?;
+    producer.commit().await?;
+
+    assert_eq!(registered.hits(), 1, "3.9 has no Produce v12, so the client stays on TV1");
+    Ok(())
+}
+```
+
+### Coordinator move
+
+The group moves to another broker. The old one answers `NOT_COORDINATOR`, and the commit lands on the new one.
+
+```rust,compile
+use std::time::Duration;
+use krafka::consumer::AutoOffsetReset;
+use krafka::error::ErrorCode;
+use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn a_commit_follows_the_coordinator() -> krafka::Result<()> {
+    let broker = FakeBroker::start_cluster(2).await?;
+    broker.create_topic("orders", 1);
+    let kafka = Kafka::builder(broker.bootstrap_servers()).connect().await?;
+    kafka.producer().build().await?.send(Record::new("orders", "order 1")).await?;
+    let consumer = kafka
+        .consumer("billing")
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await?;
+    consumer.subscribe(&["orders"]).await?;
+    while consumer.poll(Duration::from_millis(100)).await?.is_empty() {}
+
+    // The group moves to broker 1; broker 0 says so on the next commit.
+    broker.set_group_coordinator("billing", 1);
+    let moved = broker.inject(
+        Fault::new(ApiKey::OffsetCommit)
+            .group("billing")
+            .node(0)
+            .times(1)
+            .then(Control::Error(ErrorCode::NotCoordinator)),
+    );
+    consumer.commit().await?;
+
+    assert_eq!(moved.hits(), 1);
+    assert_eq!(broker.committed_offset("billing", "orders", 0), Some(1));
+    Ok(())
+}
+```
+
+### Throttle
+
+The broker reports a 300 ms throttle on `Produce`. The client mutes the connection until the throttle has passed.
+
+```rust,compile
+use std::time::Duration;
+use krafka::testing::{ApiKey, FakeBroker, Fault};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn a_throttled_producer_waits() -> krafka::Result<()> {
+    let broker = FakeBroker::start().await?;
+    broker.create_topic("orders", 1);
+    broker.set_throttle(ApiKey::Produce, Duration::from_millis(300));
+    let produces = broker.inject(Fault::new(ApiKey::Produce));
+    let producer = Kafka::builder(broker.bootstrap_servers()).connect().await?.producer().build().await?;
+
+    producer.send(Record::new("orders", "order 1")).await?;
+    producer.send(Record::new("orders", "order 2")).await?;
+
+    assert_eq!(produces.hits(), 2);
+    let at: Vec<Duration> = broker
+        .requests()
+        .iter()
+        .filter(|r| r.api_key == ApiKey::Produce)
+        .map(|r| r.at)
+        .collect();
+    assert!(at[1] - at[0] >= Duration::from_millis(300), "the connection stayed muted");
+    Ok(())
+}
+```
+
+### Ambiguous produce
+
+The broker appends the batch and drops the connection before answering. The idempotent retry is acknowledged at the first offset and not written again.
+
+```rust,compile
+use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
+use krafka::{Kafka, Record};
+
+#[tokio::test]
+async fn a_lost_acknowledgement_is_not_a_duplicate() -> krafka::Result<()> {
+    let broker = FakeBroker::start().await?;
+    broker.create_topic("orders", 1);
+    let lost = broker.inject(
+        Fault::new(ApiKey::Produce)
+            .times(1)
+            .then(Control::ApplyThen(Box::new(Control::Disconnect))),
+    );
+    let producer = Kafka::builder(broker.bootstrap_servers()).connect().await?.producer().build().await?;
+
+    let metadata = producer.send(Record::new("orders", "order 1")).await?;
+
+    assert_eq!(lost.hits(), 1);
+    assert_eq!(metadata.offset, 0);
+    assert_eq!(broker.next_offset("orders", 0), Some(1), "written once");
+    Ok(())
+}
+```
+
 ## Asserting on what the client did
 
 
@@ -549,6 +865,12 @@ needs `StreamsGroupHeartbeat` and an application topology.
   producer ID at `i16::MAX`.
 - **Replication, retention, compaction and quotas.** There is one in-memory log
   per partition and no background machinery at all.
+- **Partition-scoped controls.** A fault's control applies to its whole
+  request, whatever partition the filter matched.
+- **Under-replication.** Logs are cluster-wide, so every broker acts as an
+  in-sync replica: `remove_node` never loses a record or leaves a partition
+  offline, and the removed broker leaves the replica sets instead of being
+  listed as an offline replica.
 - **Performance.** Benchmarks against it measure the fake; see
   [Performance](@/docs/performance.md#benchmarking).
 
@@ -622,7 +944,8 @@ which with this image means supplying the full KRaft configuration through
 Check a test by breaking the code under test on purpose and confirming the
 test fails. The fake broker supplies controls on its side: `set_idempotence(false)`
 for de-duplication, `set_transaction_version` for the transaction protocol,
-`set_api_versions` for version negotiation.
+`set_api_versions` and `emulate` for version negotiation, and a `Fault` whose
+filter no request matches for a recipe that must fail without its fault.
 
 ## How krafka itself is tested
 

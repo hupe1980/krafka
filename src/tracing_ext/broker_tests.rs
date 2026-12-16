@@ -245,7 +245,7 @@ async fn a_failed_send_carries_the_kafka_error_name() {
     assert_eq!(field(&spans[0], "error.type"), Some("INVALID_RECORD"));
     assert_eq!(field(&spans[0], "otel.status_code"), Some("error"));
     assert!(spans[0].closed);
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 

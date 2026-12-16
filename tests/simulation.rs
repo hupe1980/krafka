@@ -350,7 +350,7 @@ async fn transactional_workload(sim: &mut Sim, tv: i16) {
         }
     }
     let _ = producer.close().await;
-    sim.broker.clear_hooks();
+    sim.broker.clear_faults();
     read_committed(sim).await;
 }
 

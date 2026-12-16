@@ -187,7 +187,7 @@ async fn delivery_timeout() {
         ),
         "{error:?}"
     );
-    broker.clear_hooks();
+    broker.clear_faults();
     producer.close().await.unwrap();
 }
 

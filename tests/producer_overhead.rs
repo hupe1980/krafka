@@ -332,7 +332,7 @@ async fn settle_parked_sender_is_woken() {
     }
 
     // Nothing completes while the broker is silent: the parked send times out.
-    broker.clear_hooks();
+    broker.clear_faults();
     broker.on(ApiKey::Produce, |_| Control::Silence);
     let _a = p.enqueue(near_budget_record("t", half)).await.unwrap();
     let _b = p.enqueue(near_budget_record("t", half)).await.unwrap();
@@ -341,7 +341,7 @@ async fn settle_parked_sender_is_woken() {
         matches!(parked, Err(KrafkaError::Timeout { .. })),
         "{parked:?}"
     );
-    broker.clear_hooks();
+    broker.clear_faults();
 }
 
 /// After a batch ends on `path`, everything it held is back: gauge at zero,
@@ -394,7 +394,7 @@ async fn settle_on_every_failure_path() {
         for h in handles {
             assert!(h.await.is_err(), "queued: timed out");
         }
-        broker.clear_hooks();
+        broker.clear_faults();
         assert_all_released(&p, &capture, "queued timeout", budget).await;
         drop(p);
     }
@@ -577,7 +577,7 @@ async fn settle_two_generations_in_one_batch() {
         .await
         .expect("b has its outcome when its flush returns")
         .unwrap();
-    broker.clear_hooks();
+    broker.clear_faults();
     Arc::into_inner(p).unwrap().close().await.unwrap();
 }
 
@@ -670,7 +670,7 @@ async fn drop_warns_only_with_records_at_risk() {
     let _pending = at_risk.enqueue(rec("t", 0, "y")).await.unwrap();
     drop(at_risk);
     assert_eq!(warnings(&capture), 1, "a record without an outcome");
-    broker.clear_hooks();
+    broker.clear_faults();
 
     // The transactional producer drops through the same check.
     let txn = kafka

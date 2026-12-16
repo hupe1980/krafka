@@ -102,6 +102,19 @@ impl PartitionState {
         }
     }
 
+    /// Make `node_id` the leader, bump the leader epoch and keep it in the
+    /// replica and in-sync sets.
+    pub(crate) fn move_leader(&mut self, node_id: i32) {
+        self.leader = node_id;
+        self.leader_epoch += 1;
+        if !self.replicas.contains(&node_id) {
+            self.replicas.push(node_id);
+        }
+        if !self.isr.contains(&node_id) {
+            self.isr.push(node_id);
+        }
+    }
+
     /// The last stable offset: the first offset a `read_committed` consumer
     /// may not read past.
     ///
@@ -948,6 +961,9 @@ pub struct ClusterState {
     /// a real hazard, and each was covered only by a test that re-implemented
     /// the condition.
     pub api_version_overrides: HashMap<ApiKey, (i16, i16)>,
+    /// The release whose recorded API versions clip what `ApiVersions`
+    /// advertises ([`super::FakeBroker::emulate`]).
+    pub emulated: Option<super::KafkaVersion>,
     /// Share sessions closed with the final epoch, in arrival order.
     pub share_session_closes: Vec<ShareSessionClose>,
     /// Every `ListOffsets` partition lookup, in arrival order.
@@ -1054,6 +1070,7 @@ impl ClusterState {
             finalized_features: HashMap::new(),
             finalized_features_epoch: 0,
             api_version_overrides: HashMap::new(),
+            emulated: None,
             share_session_closes: Vec::new(),
             list_offsets_lookups: Vec::new(),
             leave_group_members: Vec::new(),
@@ -1101,6 +1118,75 @@ impl ClusterState {
             .get(transactional_id)
             .copied()
             .unwrap_or_else(|| self.default_coordinator())
+    }
+
+    /// Online brokers by ascending ID, or every broker if none is online.
+    fn live_brokers(&self) -> Vec<i32> {
+        let mut live: Vec<i32> = self
+            .brokers
+            .iter()
+            .filter(|b| b.online)
+            .map(|b| b.node_id)
+            .collect();
+        if live.is_empty() {
+            live = self.brokers.iter().map(|b| b.node_id).collect();
+        }
+        live.sort_unstable();
+        live
+    }
+
+    /// Decommission a broker: move what it led, coordinated or controlled to
+    /// the brokers that remain, and drop it from every replica set.
+    pub(crate) fn remove_broker(&mut self, node_id: i32) {
+        self.brokers.retain(|b| b.node_id != node_id);
+        let live = self.live_brokers();
+        for topic in self.topics.values_mut() {
+            for partition in &mut topic.partitions {
+                partition.replicas.retain(|&id| id != node_id);
+                partition.isr.retain(|&id| id != node_id);
+                if partition.leader == node_id {
+                    let next = live
+                        .iter()
+                        .copied()
+                        .find(|id| partition.isr.contains(id))
+                        .or_else(|| live.first().copied())
+                        .unwrap_or(-1);
+                    partition.move_leader(next);
+                }
+            }
+        }
+        self.group_coordinators.retain(|_, &mut id| id != node_id);
+        self.txn_coordinators.retain(|_, &mut id| id != node_id);
+        if self.controller_id == node_id {
+            self.controller_id = self.default_coordinator();
+        }
+    }
+
+    /// Give every partition a leader drawn from the online brokers with a
+    /// generator seeded by `seed`, bumping the epoch of each one that moves.
+    /// Returns how many moved.
+    pub(crate) fn shuffle_leaders(&mut self, seed: u64) -> usize {
+        let live = self.live_brokers();
+        if live.is_empty() {
+            return 0;
+        }
+        let mut names: Vec<String> = self.topics.keys().cloned().collect();
+        names.sort_unstable();
+        let mut rng = seed;
+        let mut moved = 0;
+        for name in names {
+            let Some(topic) = self.topics.get_mut(&name) else {
+                continue;
+            };
+            for partition in &mut topic.partitions {
+                let pick = live[(splitmix64(&mut rng) % live.len() as u64) as usize];
+                if pick != partition.leader {
+                    partition.move_leader(pick);
+                    moved += 1;
+                }
+            }
+        }
+        moved
     }
 
     /// Look up a broker by ID.
@@ -1326,6 +1412,15 @@ impl ClusterState {
         group.member_seq += 1;
         format!("krafka-fake-member-{}", group.member_seq)
     }
+}
+
+/// SplitMix64: a small, well-mixed generator for reproducible test choices.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 #[cfg(test)]

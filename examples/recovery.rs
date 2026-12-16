@@ -86,7 +86,7 @@ async fn main() -> krafka::Result<()> {
         )))
     });
     let result = producer.send(Record::new("events", "3")).await;
-    broker.clear_hooks();
+    broker.clear_faults();
     match result {
         Err(KrafkaError::DeliveryTimeout {
             possibly_written: true,

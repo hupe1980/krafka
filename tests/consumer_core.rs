@@ -835,7 +835,7 @@ async fn a_permanently_fenced_partition_backs_off() {
     );
     assert_eq!(healthy, 1_000, "the healthy partition is delivered in full");
     assert!(broker.request_count(ApiKey::ListOffsets) <= 20);
-    broker.clear_hooks();
+    broker.clear_faults();
     produce(&broker, "fenced", 1).await;
     let recovered = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
         .await
@@ -1099,4 +1099,76 @@ async fn live_fetch_is_distinct_from_paused_and_unassigned() {
     assert_eq!(consumer.metrics().consumer.fetching, Default::default());
     assert_eq!(consumer.metrics().consumer.polling, Default::default());
     consumer.close().await.unwrap();
+}
+
+// ── Node churn ──────────────────────────────────────────────────────────
+
+async fn churn_member(broker: &FakeBroker) -> Consumer {
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("churn")
+        .group_protocol(GroupProtocol::Consumer)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(&["c"]).await.unwrap();
+    consumer
+}
+
+/// Two KIP-848 members consume while nodes join, leave and swap leadership,
+/// the group coordinator's node among them: every record is consumed and no
+/// partition is ever owned by both members.
+#[tokio::test]
+async fn group_members_never_share_a_partition_through_node_churn() {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.create_topic("c", 4);
+    let members = [churn_member(&broker).await, churn_member(&broker).await];
+
+    let mut seen = std::collections::HashSet::new();
+    let mut produced = 0;
+    let mut step = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (seen.len() < produced || step <= 5) && Instant::now() < deadline {
+        match step {
+            0 => {}
+            1 => {
+                broker.add_node().await.unwrap();
+            }
+            2 => {
+                broker.shuffle_leaders(11);
+            }
+            3 => broker.remove_node(0).unwrap(),
+            4 => {
+                broker.shuffle_leaders(12);
+            }
+            5 => broker.remove_node(3).unwrap(),
+            _ => {}
+        }
+        if step <= 5 {
+            produce(&broker, "c", 8).await;
+            produced += 8;
+        }
+        step += 1;
+        let (a, b) = tokio::join!(
+            members[0].poll(Duration::from_millis(100)),
+            members[1].poll(Duration::from_millis(100)),
+        );
+        for record in a.unwrap().into_iter().chain(b.unwrap()) {
+            seen.insert((record.partition, record.offset));
+        }
+        let (a, b) = tokio::join!(members[0].assignment(), members[1].assignment());
+        let a = a.get("c").cloned().unwrap_or_default();
+        let b = b.get("c").cloned().unwrap_or_default();
+        assert!(
+            a.iter().all(|p| !b.contains(p)),
+            "partition owned by both members: {a:?} / {b:?}"
+        );
+    }
+    assert!(step > 5, "every churn step ran");
+    assert_eq!(seen.len(), produced, "every record is consumed");
 }

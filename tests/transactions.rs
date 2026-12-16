@@ -180,7 +180,7 @@ async fn a_refused_send_does_not_let_the_commit_overtake_an_in_flight_one() {
                 vec!["r0", "r1"],
                 "TV{tv} race={race}"
             );
-            broker.clear_hooks();
+            broker.clear_faults();
             p.close().await.unwrap();
         }
     }
@@ -304,7 +304,7 @@ async fn an_unanswered_commit_stays_unknown_and_refuses_abort() {
                 "it was applied"
             );
 
-            broker.clear_hooks();
+            broker.clear_faults();
             let end_txn_before = broker.request_count(ApiKey::EndTxn);
             let abort = p.abort().await;
             assert!(abort.is_err(), "TV{tv}: abort refused");
@@ -349,7 +349,7 @@ async fn a_definitively_refused_commit_reverts_to_open() {
         });
         assert!(p.commit().await.is_err());
         assert_eq!(p.state(), TransactionState::Open, "TV{tv}");
-        broker.clear_hooks();
+        broker.clear_faults();
         p.abort().await.expect("abort is allowed");
         p.close().await.unwrap();
     }
