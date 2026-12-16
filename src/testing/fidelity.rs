@@ -1278,7 +1278,7 @@ async fn racks_topic_recreation_and_unhandled_overrides_are_visible_on_the_wire(
     assert_eq!(topic.partitions[0].leader_epoch, 0);
 
     // An override names an API this broker has no handler for.
-    broker.set_api_versions(ApiKey::DescribeCluster, 0, 1);
+    broker.set_api_versions(ApiKey::DescribeAcls, 0, 1);
     let mut body = raw
         .send(ApiKey::ApiVersions, 3, |buf| {
             crate::protocol::ApiVersionsRequest::new()
@@ -1292,7 +1292,7 @@ async fn racks_topic_recreation_and_unhandled_overrides_are_visible_on_the_wire(
         versions
             .api_keys
             .iter()
-            .any(|v| v.api_key == ApiKey::DescribeCluster && v.max_version == 1)
+            .any(|v| v.api_key == ApiKey::DescribeAcls && v.max_version == 1)
     );
     assert!(
         versions

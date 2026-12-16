@@ -59,7 +59,8 @@
 //!
 //! `ApiVersions`, `Metadata`, `FindCoordinator`, `Produce`, `Fetch`,
 //! `ListOffsets`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`,
-//! `OffsetCommit`, `OffsetFetch`, `CreateTopics` and `DeleteTopics`, the
+//! `OffsetCommit`, `OffsetFetch`, `CreateTopics`, `DeleteTopics` and
+//! `DescribeCluster`, the
 //! KIP-848 and KIP-932 group APIs, the KIP-714 telemetry APIs once
 //! [`FakeBroker::set_telemetry`](crate::testing::FakeBroker::set_telemetry)
 //! installs a subscription, plus the full transaction protocol —

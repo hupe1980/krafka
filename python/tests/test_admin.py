@@ -28,6 +28,16 @@ async def test_create_describe_list_delete() -> None:
         assert "orders" not in await admin.list_topics()
 
 
+@run_async
+async def test_describe_cluster() -> None:
+    async with FakeBroker(brokers=3) as broker, krafka.AdminClient(broker.config) as admin:
+        cluster = await admin.describe_cluster()
+        assert cluster.cluster_id == "krafka-fake-cluster"
+        assert sorted(b.id for b in cluster.brokers) == [0, 1, 2]
+        assert cluster.controller_id in {b.id for b in cluster.brokers}
+        assert all(b.host and b.port > 0 for b in cluster.brokers)
+
+
 def test_new_topic_validates_its_arguments() -> None:
     with pytest.raises(krafka.ConfigError, match="num_partitions"):
         krafka.NewTopic("t", partitions=0)

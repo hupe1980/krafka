@@ -798,7 +798,7 @@ The produce and fetch path, `ListOffsets` v5–v11 (latest is the last stable
 offset for `read_committed`; a timestamp lookup answers the first record at or
 after it), `Metadata` v12 (topic UUIDs, and `allow.auto.create.topics` — a
 request naming a topic the cluster does not have creates it),
-`FindCoordinator`, `CreateTopics`/`DeleteTopics`, `UpdateFeatures` with
+`FindCoordinator`, `CreateTopics`/`DeleteTopics`, `DescribeCluster`, `UpdateFeatures` with
 controller routing, KIP-714 telemetry, the full transaction protocol, and
 **both** consumer group protocols plus share groups:
 

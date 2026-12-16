@@ -15,8 +15,9 @@ use krafka::__private::network::{ConnectionConfig, ConnectionPool};
 use krafka::Kafka;
 use krafka::admin::{
     AdminClient, AlterConsumerGroupOffsetsOptions, ConfigResource, ConsumerGroupLagOptions,
-    CreateTopicsOptions, DescribeConfigsOptions, DescribeConsumerGroupsOptions,
-    ListConsumerGroupOffsetsOptions, ListOffsetsOptions, NewTopic, OffsetSpec, TopicPartition,
+    CreateTopicsOptions, DescribeClusterOptions, DescribeConfigsOptions,
+    DescribeConsumerGroupsOptions, ListConsumerGroupOffsetsOptions, ListOffsetsOptions, NewTopic,
+    OffsetSpec, TopicPartition,
 };
 use krafka::auth::{AuthConfig, TlsConfig};
 use krafka::error::{ErrorCode, KrafkaError};
@@ -1228,4 +1229,33 @@ async fn coordinator_move_does_not_repeat_the_other_batch() {
     assert!(results.values().all(Result::is_ok), "{results:?}");
     assert_eq!(broker.request_count(ApiKey::FindCoordinator), 2);
     assert_eq!(broker.request_count(ApiKey::DescribeGroups), 3);
+}
+
+/// DescribeCluster names the cluster, its controller and every broker at each
+/// version, and reports authorized operations only when asked.
+#[tokio::test]
+async fn describe_cluster_names_the_controller_and_every_broker() {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.set_controller(2);
+    let (_client, admin) = shared(&broker).await;
+    for max in 0..=2 {
+        broker.set_api_versions(ApiKey::DescribeCluster, 0, max);
+        let cluster = admin
+            .describe_cluster(DescribeClusterOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cluster.cluster_id, "krafka-fake-cluster", "v{max}");
+        assert_eq!(cluster.controller_id, 2, "v{max}");
+        let mut ids: Vec<i32> = cluster.brokers.iter().map(|b| b.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1, 2], "v{max}");
+        assert!(cluster.brokers.iter().all(|b| !b.is_fenced), "v{max}");
+        assert_eq!(cluster.authorized_operations, None, "v{max}");
+    }
+    let cluster = admin
+        .describe_cluster(DescribeClusterOptions::default().include_authorized_operations(true))
+        .await
+        .unwrap();
+    let describe = 1 << 8;
+    assert_ne!(cluster.authorized_operations.unwrap() & describe, 0);
 }

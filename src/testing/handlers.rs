@@ -22,7 +22,7 @@ use crate::protocol::ApiKey;
 use crate::protocol::{Decode, Encode, KafkaString, TaggedField, TryEncode};
 
 use super::state::{
-    BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
+    BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
     ConsumerGroupHeartbeatSeen, GroupMember, LeaveGroupMemberSeen, ListOffsetsLookup,
     SequenceCheck, ShareSession, ShareSessionClose, TxnStatus,
 };
@@ -96,6 +96,8 @@ pub(crate) fn supported_versions() -> Vec<(ApiKey, i16, i16)> {
         // broker. v1 adds AckWhenCommitted.
         (ApiKey::AddRaftVoter, 0, 1),
         (ApiKey::RemoveRaftVoter, 0, 0),
+        // v2 adds `IsFenced` per broker (KIP-1073); the fake fences none.
+        (ApiKey::DescribeCluster, 0, 2),
         // KIP-1071, describe half only — see `streams_group_describe`.
         (ApiKey::StreamsGroupDescribe, 0, 0),
         // v4 is the newest non-flexible DescribeGroups, and the newest one
@@ -178,6 +180,7 @@ pub(crate) fn dispatch(
         }
         ApiKey::StreamsGroupDescribe => streams_group_describe(body, node_id, state, out),
         ApiKey::DescribeGroups => describe_groups(body, node_id, state, out),
+        ApiKey::DescribeCluster => describe_cluster(body, api_version, state, out),
         ApiKey::GetTelemetrySubscriptions => get_telemetry_subscriptions(body, state, out),
         ApiKey::PushTelemetry => push_telemetry(body, state, out),
         other => Err(crate::error::KrafkaError::protocol_kind(
@@ -4351,6 +4354,67 @@ fn write_share_partitions(
 /// is `INCONSISTENT_CLUSTER_ID`, adding a present replica is
 /// `DUPLICATE_VOTER`, and removing a replica not in the set with that
 /// directory ID is `VOTER_NOT_FOUND`.
+/// `DescribeCluster` v0–v2: the cluster ID, the controller and every broker
+/// as `Metadata` advertises them. Controllers are not addressable, so an
+/// `EndpointType` other than brokers is refused as a broker would.
+fn describe_cluster(
+    body: &mut Bytes,
+    api_version: i16,
+    state: &ClusterState,
+    out: &mut BytesMut,
+) -> Result<()> {
+    let include_operations = i8::decode(body)? != 0;
+    let endpoint_type = if api_version >= 1 {
+        i8::decode(body)?
+    } else {
+        1
+    };
+    if api_version >= 2 {
+        let _include_fenced = i8::decode(body)?;
+    }
+    skip_tagged_fields(body)?;
+
+    out.put_i32(0); // throttle_time_ms
+    if endpoint_type != 1 {
+        write_error(out, ErrorCode::MismatchedEndpointType);
+        write_compact_nullable_string(out, Some("the fake broker serves broker endpoints only"))?;
+    } else {
+        write_error(out, ErrorCode::None);
+        write_compact_nullable_string(out, None)?;
+    }
+    if api_version >= 1 {
+        out.put_i8(endpoint_type);
+    }
+    write_compact_string(out, &state.cluster_id)?;
+    out.put_i32(state.controller_id);
+    let brokers: &[BrokerNode] = if endpoint_type == 1 {
+        &state.brokers
+    } else {
+        &[]
+    };
+    write_compact_array_len(out, brokers.len())?;
+    for broker in brokers {
+        out.put_i32(broker.node_id);
+        write_compact_string(out, &broker.host)?;
+        out.put_i32(broker.port);
+        write_compact_nullable_string(out, broker.rack.as_deref())?;
+        if api_version >= 2 {
+            out.put_u8(0); // is_fenced
+        }
+        write_empty_tagged_fields(out)?;
+    }
+    // Every cluster operation when asked, as for a superuser: ALTER (4),
+    // CREATE (7), DESCRIBE (8), CLUSTER_ACTION (9), DESCRIBE_CONFIGS (10),
+    // ALTER_CONFIGS (11), IDEMPOTENT_WRITE (12). i32::MIN when not asked.
+    const CLUSTER_OPERATIONS: i32 = 1 << 4 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12;
+    out.put_i32(if include_operations {
+        CLUSTER_OPERATIONS
+    } else {
+        i32::MIN
+    });
+    write_empty_tagged_fields(out)
+}
+
 fn raft_voter_change(
     api_key: ApiKey,
     body: &mut Bytes,
