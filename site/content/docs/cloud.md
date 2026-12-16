@@ -100,7 +100,14 @@ let kafka = Kafka::builder("my-namespace.servicebus.windows.net:9093")
 
 The provider sends the client secret with HTTP Basic authentication, which the
 Entra ID token endpoint lists as `client_secret_basic` in its OpenID
-configuration.
+configuration. Entra ID v1 endpoints (`/oauth2/token`) return `expires_in` as a
+string; krafka reads both forms.
+
+To avoid a client secret on AKS, use workload identity federation: Entra ID
+accepts the pod's projected service-account token as a client assertion.
+Replace `.credentials(..)` with
+`.credentials(ClientCredentials::assertion(AssertionSource::file(path)))` and
+`.client_id(client_id)`, where `path` is `AZURE_FEDERATED_TOKEN_FILE`.
 
 ## Google Cloud Managed Service for Apache Kafka
 
@@ -228,7 +235,9 @@ Inside AWS, use port 9098 for IAM or 9096 for SCRAM. For public access or IPv6, 
 ### Provisioned, IAM
 
 Enable `aws-msk` to use the SDK default chain with TLS. Krafka shares
-temporary credentials across connections and renews them near expiry.
+temporary credentials across connections and renews them near expiry. While
+STS is unreachable, dials keep using the cached credentials until they
+expire.
 Use `AuthConfig::aws_msk_iam_auto()` for SDK region discovery or specify
 the cluster region as shown below. On EKS, follow the
 [Pod Identity setup and session rotation guide](@/docs/authentication.md#eks-pod-identity).

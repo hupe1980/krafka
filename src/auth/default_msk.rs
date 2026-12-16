@@ -10,10 +10,48 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::Instant;
 
+/// Refresh this long before a dated credential expires.
+const EARLY_REFRESH: Duration = Duration::from_secs(60);
+/// Refresh an undated credential after this long.
+const UNDATED_MAX_AGE: Duration = Duration::from_secs(300);
+/// Least time between provider calls while a failed refresh is covered by a
+/// cached credential that is still valid.
+const REFRESH_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
 pub(super) struct DefaultMskProvider {
     region: Option<String>,
     source: OnceCell<(String, DefaultCredentialsChain)>,
-    cached: Mutex<Option<(Credentials, Instant)>>,
+    cached: Mutex<Option<Cached>>,
+}
+
+struct Cached {
+    credentials: Credentials,
+    loaded: Instant,
+    retry_after: Option<Instant>,
+}
+
+impl Cached {
+    fn fresh(&self) -> bool {
+        match self.credentials.expiry() {
+            Some(at) => at
+                .duration_since(SystemTime::now())
+                .is_ok_and(|remaining| remaining > EARLY_REFRESH),
+            None => self.loaded.elapsed() < UNDATED_MAX_AGE,
+        }
+    }
+
+    /// Whether the entry may still be served after a failed refresh: until
+    /// expiry, or one more period for an undated credential.
+    fn usable(&self) -> bool {
+        match self.credentials.expiry() {
+            Some(at) => SystemTime::now() < at,
+            None => self.loaded.elapsed() < 2 * UNDATED_MAX_AGE,
+        }
+    }
+
+    fn servable(&self) -> bool {
+        self.fresh() || (self.retry_after.is_some_and(|at| Instant::now() < at) && self.usable())
+    }
 }
 
 impl DefaultMskProvider {
@@ -32,9 +70,7 @@ impl DefaultMskProvider {
         }
         .filter(|region| !region.as_ref().trim().is_empty())
         .ok_or_else(|| {
-            KrafkaError::config(
-                "Missing MSK signing region. Set AWS_REGION or use AuthConfig::aws_msk_iam_default_chain(region)",
-            )
+            KrafkaError::config("no AWS region: set AWS_REGION or a region in the AWS profile")
         })?;
         let chain = DefaultCredentialsChain::builder()
             .region(region.clone())
@@ -48,31 +84,44 @@ impl DefaultMskProvider {
     // Cancellation drops the guard and leaves the next dial free to retry.
     async fn load(&self, provider: &impl ProvideCredentials) -> Result<Credentials> {
         let mut cached = self.cached.lock().await;
-        if let Some((credentials, loaded)) = cached.as_ref() {
-            let fresh = match credentials.expiry() {
-                Some(at) => at
-                    .duration_since(SystemTime::now())
-                    .is_ok_and(|remaining| remaining > Duration::from_secs(60)),
-                None => loaded.elapsed() < Duration::from_secs(300),
-            };
-            if fresh {
-                return Ok(credentials.clone());
+        if let Some(entry) = cached.as_ref().filter(|entry| entry.servable()) {
+            return Ok(entry.credentials.clone());
+        }
+        let loaded = match provider.provide_credentials().await {
+            Ok(credentials)
+                if credentials
+                    .expiry()
+                    .is_some_and(|at| at <= SystemTime::now()) =>
+            {
+                Err(KrafkaError::auth(
+                    "AWS credential provider returned expired credentials",
+                ))
+            }
+            Ok(credentials) => Ok(credentials),
+            Err(e) => Err(KrafkaError::config(format!(
+                "Failed to load AWS credentials: {e}"
+            ))),
+        };
+        match loaded {
+            Ok(credentials) => {
+                *cached = Some(Cached {
+                    credentials: credentials.clone(),
+                    loaded: Instant::now(),
+                    retry_after: None,
+                });
+                Ok(credentials)
+            }
+            Err(error) => {
+                let Some(entry) = cached.as_mut().filter(|entry| entry.usable()) else {
+                    return Err(error);
+                };
+                entry.retry_after = Some(Instant::now() + REFRESH_RETRY_FLOOR);
+                tracing::warn!(
+                    "AWS credential refresh failed; serving the cached credentials while they are valid"
+                );
+                Ok(entry.credentials.clone())
             }
         }
-        let credentials = provider
-            .provide_credentials()
-            .await
-            .map_err(|e| KrafkaError::config(format!("Failed to load AWS credentials: {e}")))?;
-        if credentials
-            .expiry()
-            .is_some_and(|at| at <= SystemTime::now())
-        {
-            return Err(KrafkaError::auth(
-                "AWS credential provider returned expired credentials",
-            ));
-        }
-        *cached = Some((credentials.clone(), Instant::now()));
-        Ok(credentials)
     }
 }
 
@@ -93,7 +142,7 @@ impl CredentialProvider<AwsMskIamCredentials> for DefaultMskProvider {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use aws_credential_types::credential_fn::provide_credentials_fn;
@@ -134,6 +183,84 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), n + 1);
             tokio::time::advance(Duration::from_secs(300)).await;
         }
+    }
+
+    /// A provider that succeeds once with `first`, then always fails.
+    fn flaky(first: Credentials) -> (impl ProvideCredentials, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let provider = provide_credentials_fn(move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            let first = first.clone();
+            async move {
+                if n == 0 {
+                    Ok(first)
+                } else {
+                    Err(
+                        aws_credential_types::provider::error::CredentialsError::provider_error(
+                            "sts unavailable",
+                        ),
+                    )
+                }
+            }
+        });
+        (provider, calls)
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_serves_dated_credentials_until_they_expire() {
+        let expiry = SystemTime::now() + Duration::from_secs(10);
+        let cache = DefaultMskProvider::new(None);
+        let (provider, calls) = flaky(Credentials::new(
+            "key",
+            "sentinel-secret",
+            Some("sentinel-session".into()),
+            Some(expiry),
+            "test",
+        ));
+        cache.load(&provider).await.unwrap();
+        let results = futures::future::join_all((0..100).map(|_| cache.load(&provider))).await;
+        for result in results {
+            assert_eq!(result.unwrap().access_key_id(), "key");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one STS call per second");
+
+        // At expiry the provider error surfaces.
+        let expired = DefaultMskProvider::new(None);
+        let (provider, _) = flaky(Credentials::new(
+            "key",
+            "sentinel-secret",
+            None,
+            Some(SystemTime::now() + Duration::from_millis(50)),
+            "test",
+        ));
+        expired.load(&provider).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let err = expired.load(&provider).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to load AWS credentials"),
+            "{err}"
+        );
+        assert!(!format!("{err} {err:?}").contains("sentinel"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undated_credentials_get_one_extra_period_after_a_failed_refresh() {
+        let cache = DefaultMskProvider::new(None);
+        let (provider, calls) = flaky(Credentials::new("key", "secret", None, None, "test"));
+        cache.load(&provider).await.unwrap();
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert_eq!(cache.load(&provider).await.unwrap().access_key_id(), "key");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_millis(999)).await;
+        cache.load(&provider).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "inside the retry floor");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        cache
+            .load(&provider)
+            .await
+            .expect_err("ten minutes after the load nothing valid remains");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -190,16 +317,15 @@ mod tests {
         );
     }
 
+    /// The message is shown to operators: it names the deployment remedy,
+    /// not a Rust API.
     #[tokio::test]
     async fn blank_region_is_actionable() {
         let config = super::super::AuthConfig::aws_msk_iam_default_chain(" ");
-        assert!(
-            config
-                .resolve_msk_iam_provider()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("AWS_REGION")
-        );
+        let err = config.resolve_msk_iam_provider().await.unwrap_err();
+        assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("AWS_REGION"), "{message}");
+        assert!(!message.contains("::"), "{message}");
     }
 }

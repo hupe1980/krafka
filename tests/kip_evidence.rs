@@ -146,6 +146,9 @@ fn evidence() {
     let _ = |v: krafka::consumer::AutoOffsetReset| matches!(v, krafka::consumer::AutoOffsetReset::ByDuration { .. });
     // KIP-1123
     let _ = krafka::producer::ProducerBuilder::partitioner_rack_aware;
+    // KIP-1139
+    #[cfg(feature = "oauth-oidc")]
+    let _ = krafka::auth::OidcTokenProviderBuilder::jwt_bearer;
     // KIP-1142
     { use krafka::admin::ListedConfigResource as _; }
     // KIP-1142

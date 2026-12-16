@@ -71,6 +71,10 @@ const OAUTHBEARER_EXPIRY_SKEW_MARGIN_MS: i64 = 30_000;
 /// handful of extra provider calls per hour.
 pub(crate) const OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE: Duration = Duration::from_secs(300);
 
+/// Least time between provider calls while a failed refresh is covered by a
+/// cached token that is still valid.
+const REFRESH_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
 fn current_epoch_ms() -> Result<i64> {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -135,12 +139,29 @@ impl OAuthTokenStoreInner {
                 warn!(
                     retriable = e.is_retriable(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "OAUTHBEARER token fetch failed; broker connections needing a fresh \
-                     token will fail until the provider recovers"
+                    "OAUTHBEARER token fetch failed"
                 );
                 Err(e)
             }
         }
+    }
+
+    /// After a failed refresh: return the cached token while it is usable
+    /// and hold further provider calls off for [`REFRESH_RETRY_FLOOR`].
+    /// Otherwise return `error`.
+    ///
+    /// The caller holds `refreshing`.
+    async fn fall_back(&self, error: KrafkaError) -> Result<OAuthBearerToken> {
+        let mut cached = self.cached.write().await;
+        let Some(entry) = cached.as_mut().filter(|entry| entry.usable()) else {
+            return Err(error);
+        };
+        entry.retry_after = Some(Instant::now() + REFRESH_RETRY_FLOOR);
+        warn!(
+            lifetime_ms = entry.token.lifetime_ms(),
+            "OAUTHBEARER refresh failed; serving the cached token while it is valid"
+        );
+        Ok(entry.token.clone())
     }
 }
 
@@ -152,6 +173,9 @@ impl OAuthTokenStoreInner {
 struct CachedToken {
     token: OAuthBearerToken,
     fetched_at: Instant,
+    /// Set after a failed refresh: until then, callers take this entry
+    /// without calling the provider, as long as it is [usable](Self::usable).
+    retry_after: Option<Instant>,
 }
 
 impl CachedToken {
@@ -159,7 +183,27 @@ impl CachedToken {
         Self {
             token,
             fetched_at: Instant::now(),
+            retry_after: None,
         }
+    }
+
+    /// Whether this entry may still be served when a refresh fails.
+    ///
+    /// A dated token until its expiry. An undated token for one more
+    /// unknown-expiry period after it went stale, so never longer than
+    /// twice [`OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE`] after its fetch.
+    fn usable(&self) -> bool {
+        match self.token.lifetime_ms() {
+            Some(_) => !self.token.is_expired(),
+            None => self.fetched_at.elapsed() < 2 * OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE,
+        }
+    }
+
+    /// Whether a caller may take this entry without calling the provider:
+    /// it is fresh, or a refresh failed under a second ago and it is usable.
+    fn servable(&self) -> bool {
+        !self.is_stale()
+            || (self.retry_after.is_some_and(|at| Instant::now() < at) && self.usable())
     }
 
     /// Whether this entry must be replaced before use.
@@ -231,46 +275,57 @@ impl OAuthTokenCache {
     /// 30 seconds before expiry or after five minutes if expiry is unknown.
     /// Each token is an owned snapshot. Call again for the next request.
     ///
+    /// When a refresh fails, the cached token is returned while it is still
+    /// valid: a dated token until its expiry, an undated one for up to ten
+    /// minutes after its fetch. The failure is counted and logged, and the
+    /// provider is called at most once a second until it recovers.
+    ///
     /// # Errors
-    /// Returns provider errors and rejects malformed or expired tokens.
+    /// Returns the provider error when no valid cached token remains, and
+    /// rejects malformed or expired tokens.
     pub async fn token(&self) -> Result<OAuthBearerToken> {
-        // Fast path: cached token is still fresh.
-        {
-            let guard = self.0.cached.read().await;
-            if let Some(entry) = guard.as_ref()
-                && !entry.is_stale()
-            {
-                return Ok(entry.token.clone());
-            }
+        // Fast path: cached token is fresh, or covers a recent failure.
+        if let Some(token) = self.servable().await {
+            return Ok(token);
         }
 
         // Slow path: coalesce concurrent refreshes under one lock.
         let _coalesce = self.0.refreshing.lock().await;
 
-        // Re-check after acquiring the lock — another task may have already refreshed.
-        {
-            let guard = self.0.cached.read().await;
-            if let Some(entry) = guard.as_ref()
-                && !entry.is_stale()
-            {
-                return Ok(entry.token.clone());
-            }
+        // Re-check after acquiring the lock — another task may have already
+        // refreshed, or failed and set the retry floor.
+        if let Some(token) = self.servable().await {
+            return Ok(token);
         }
 
-        // Fetch a fresh token and update the cache.
-        let token = self.0.fetch().await?;
-        *self.0.cached.write().await = Some(CachedToken::new(token.clone()));
-        self.0.changed.notify_waiters();
-        Ok(token)
+        match self.0.fetch().await {
+            Ok(token) => {
+                *self.0.cached.write().await = Some(CachedToken::new(token.clone()));
+                self.0.changed.notify_waiters();
+                Ok(token)
+            }
+            Err(error) => self.0.fall_back(error).await,
+        }
+    }
+
+    async fn servable(&self) -> Option<OAuthBearerToken> {
+        let guard = self.0.cached.read().await;
+        guard
+            .as_ref()
+            .filter(|entry| entry.servable())
+            .map(|entry| entry.token.clone())
     }
 
     /// Test-only: seed the cache with a token whose fetch instant is
-    /// backdated by `age`, so staleness can be exercised without a clock mock
-    /// (tokio's `test-util` time control is not enabled for this crate).
+    /// backdated by `age`.
     #[cfg(test)]
     pub(crate) async fn test_seed_cache(&self, token: OAuthBearerToken, age: Duration) {
         let fetched_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-        *self.0.cached.write().await = Some(CachedToken { token, fetched_at });
+        *self.0.cached.write().await = Some(CachedToken {
+            token,
+            fetched_at,
+            retry_after: None,
+        });
     }
 
     /// Start a background task that proactively refreshes the token before expiry.
@@ -324,6 +379,9 @@ impl OAuthTokenCache {
                         inner.changed.notify_waiters();
                     }
                     result => {
+                        if let Some(entry) = inner.cached.write().await.as_mut() {
+                            entry.retry_after = Some(Instant::now() + REFRESH_RETRY_FLOOR);
+                        }
                         drop(guard);
                         if result.is_err() {
                             if let Some(metrics) = inner.metrics.get() {
@@ -907,6 +965,7 @@ mod tests {
             fetched_at: Instant::now()
                 .checked_sub(OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE + Duration::from_secs(1))
                 .expect("test backdate within system uptime"),
+            retry_after: None,
         };
         assert!(
             entry.is_stale(),
@@ -1000,11 +1059,11 @@ mod tests {
         handle.bind_metrics(metrics.clone());
 
         handle.token().await.expect("first fetch succeeds");
-        // Force the next call past the cache.
+        // Force the next call past the cache and past the fallback bound.
         handle
             .test_seed_cache(
                 OAuthBearerToken::new("jwt"),
-                OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE + Duration::from_secs(1),
+                2 * OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE + Duration::from_secs(1),
             )
             .await;
         handle.token().await.expect_err("second fetch fails");
@@ -1048,12 +1107,132 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(metrics.oauth_token_fetch_failures.get(), 1);
+        // The hung refresh released the lock. The still-valid token covers
+        // the failure until the retry floor lifts.
+        tokio::time::timeout(Duration::from_secs(1), handle.token())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(Duration::from_secs(1)).await;
         tokio::time::timeout(Duration::from_secs(1), handle.token())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         task.abort();
+    }
+
+    // ── outage fallback ──────────────────────────────────────────────────
+
+    /// A provider that fails every call and counts the calls.
+    fn failing_cache() -> (OAuthTokenCache, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let cache = OAuthTokenCache::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { Err(KrafkaError::auth("identity provider unavailable")) }
+        });
+        (cache, calls)
+    }
+
+    /// A reconnect during an outage reuses a token the broker still accepts,
+    /// and 100 concurrent dials share one provider call.
+    #[tokio::test]
+    async fn a_failed_refresh_serves_the_still_valid_token_to_every_caller() {
+        use std::sync::atomic::Ordering;
+        let (cache, calls) = failing_cache();
+        let metrics = Arc::new(ConnectionRecorder::default());
+        cache.bind_metrics(metrics.clone());
+        let expiry = current_epoch_ms().unwrap() + 10_000;
+        cache
+            .test_seed_cache(
+                OAuthBearerToken::new("sentinel-token").with_lifetime_ms(expiry),
+                Duration::ZERO,
+            )
+            .await;
+
+        let results = futures::future::join_all((0..100).map(|_| cache.token())).await;
+        for result in results {
+            assert_eq!(result.unwrap().expose_token(), "sentinel-token");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one provider call per second"
+        );
+        assert_eq!(metrics.oauth_token_fetch_failures.get(), 1);
+    }
+
+    /// The fallback ends at the token's real expiry.
+    #[tokio::test]
+    async fn an_expired_token_is_never_served_after_a_failed_refresh() {
+        let (cache, _) = failing_cache();
+        let expired = current_epoch_ms().unwrap() - 1;
+        cache
+            .test_seed_cache(
+                OAuthBearerToken::new("sentinel-token").with_lifetime_ms(expired),
+                Duration::ZERO,
+            )
+            .await;
+        let err = cache
+            .token()
+            .await
+            .expect_err("an expired token is not a fallback");
+        assert!(err.to_string().contains("identity provider unavailable"));
+        assert!(!format!("{err} {err:?}").contains("sentinel-token"));
+    }
+
+    /// An undated token gets one more unknown-expiry period, never more.
+    #[tokio::test(start_paused = true)]
+    async fn an_undated_token_is_served_for_one_extra_period_only() {
+        use std::sync::atomic::Ordering;
+        let (cache, calls) = failing_cache();
+        cache
+            .test_seed_cache(OAuthBearerToken::new("undated"), Duration::ZERO)
+            .await;
+        tokio::time::advance(2 * OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE - Duration::from_secs(1)).await;
+        assert_eq!(cache.token().await.unwrap().expose_token(), "undated");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache
+            .token()
+            .await
+            .expect_err("ten minutes after its fetch an undated token is refused");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the floor has passed");
+    }
+
+    /// The retry floor lifts after one second, and a recovered provider
+    /// replaces the fallback.
+    #[tokio::test(start_paused = true)]
+    async fn the_provider_is_retried_after_one_second() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let cache = OAuthTokenCache::new(move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(KrafkaError::auth("identity provider unavailable"))
+                } else {
+                    Ok(OAuthBearerToken::new("renewed"))
+                }
+            }
+        });
+        cache
+            .test_seed_cache(
+                OAuthBearerToken::new("old"),
+                OAUTHBEARER_UNKNOWN_EXPIRY_MAX_AGE,
+            )
+            .await;
+        assert_eq!(cache.token().await.unwrap().expose_token(), "old");
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_eq!(cache.token().await.unwrap().expose_token(), "old");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(cache.token().await.unwrap().expose_token(), "renewed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

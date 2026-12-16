@@ -358,6 +358,12 @@ status = "implemented"
 evidence = ["symbol:krafka::producer::ProducerBuilder::partitioner_rack_aware"]
 
 [[kip]]
+id = "KIP-1139"
+title = "Add support for OAuth jwt-bearer grant type"
+status = "implemented"
+evidence = ["feature:oauth-oidc", "symbol:krafka::auth::OidcTokenProviderBuilder::jwt_bearer"]
+
+[[kip]]
 id = "KIP-1142"
 title = "Allow to list non-existent group which has dynamic config"
 status = "implemented"
@@ -474,7 +480,7 @@ description = "Producer-side Zstd compression."
 description = "Amazon MSK IAM with AWS region discovery and cached credentials."
 
 [feature.oauth-oidc]
-description = "OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions."
+description = "OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions, and the RFC 7523 jwt-bearer grant."
 
 [feature.native-tls-roots]
 description = "Platform root certificates for rustls."

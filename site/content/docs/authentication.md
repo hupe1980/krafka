@@ -292,6 +292,32 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
     .build()?;
 ```
 
+#### jwt-bearer grant (KIP-1139)
+
+When the workload already holds a JWT from its platform — a projected
+Kubernetes service-account token, a SPIFFE JWT-SVID, a CI OIDC token — and the
+identity provider trusts that issuer, exchange the JWT for an access token
+with the RFC 7523 jwt-bearer grant. No client secret is provisioned:
+
+```rust,compile
+use krafka::auth::{AuthConfig, TlsConfig};
+use krafka::auth::oidc::{AssertionSource, OidcTokenProvider};
+
+let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token")
+    // Re-read on every token request, so the kubelet's rotation needs no restart.
+    .jwt_bearer(AssertionSource::file("/var/run/secrets/tokens/kafka-token"))
+    .scope("kafka")
+    .build()?;
+
+let auth = AuthConfig::sasl_oauthbearer_provider(provider).with_tls(TlsConfig::new());
+```
+
+The request carries `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`
+and `assertion`, plus `scope`, `client_id` and form parameters when set.
+Client authentication is optional: add `.credentials(..)` when the provider
+also requires the client to authenticate. The assertion comes from the same
+sources as a client assertion, and krafka never signs it.
+
 #### Sharing a bearer token
 
 Use one cache per identity, audience and scope. A common issuer alone
@@ -318,13 +344,24 @@ Call `token()` for each request, even before Kafka connects. Clones share
 a fetch and reuse the token until 30 seconds before expiry or for five
 minutes if expiry is unknown. Kafka also refreshes in the background.
 
+#### When the identity provider is down
+
+A refresh that fails does not fail the caller while the cached token is
+still valid. `token()` and every new broker connection keep getting the
+cached token, the failure counts in `oauth_token_fetch_failures` and is
+logged at `warn` without token text, and the provider is retried at most
+once a second. A token with an expiry is served until that expiry. A token
+without one is served for up to ten minutes after its fetch. After that the
+provider error is returned.
+
 `expose_token()` borrows the raw value. The token clears its own copy on
 drop. Keep HTTP headers out of logs and redirects to other hosts.
 
 #### Assertion sources
 
-krafka does not sign the assertion (it adds no RSA or ECDSA dependency); it
-reads a JWT from one of these sources:
+krafka does not sign an assertion (it adds no RSA or ECDSA dependency). A
+client assertion and a jwt-bearer grant assertion are both read from one of
+these sources:
 
 | Source | Use it when |
 |--------|-------------|
@@ -354,10 +391,15 @@ let provider = OidcTokenProvider::builder("https://idp.example.com/oauth2/token"
   time.
 - **Errors include the HTTP status and known RFC 6749 §5.2 codes** such as
   `invalid_client`. Free-form descriptions may contain secrets and are omitted.
-- **`expires_in` drives refresh.** The token store caches until the token nears
-  expiry; a response without `expires_in` falls back to the bounded
-  unknown-expiry schedule. An explicit non-positive or overflowing duration
-  fails authentication.
+- **`expires_in` drives refresh.** The cache keeps the token until 30 seconds
+  before it expires. `expires_in` may be a JSON integer or a string of digits
+  (`"3600"`). An explicit non-positive, overflowing or otherwise shaped value
+  fails the fetch.
+- **Without `expires_in`, a JWT's `exp` sets the lifetime.** The claim is read
+  from the access token's payload without verifying the signature and is used
+  only when it lies within the next 24 hours. It schedules the refresh and
+  grants nothing; the broker still validates the token. An opaque token, or an
+  `exp` outside that window, is refreshed every five minutes.
 - **The response is capped at 1 MiB while it is read.** A larger body fails the
   fetch after at most that much has been read.
 - **Secrets are redacted in `Debug`.** That includes the protocol layer:
@@ -708,9 +750,10 @@ instance profile, EKS web identity) then fail SigV4 verification at connect.
 ### From the AWS SDK Default Chain
 
 Enable `aws-msk`. The first connection resolves the SDK region from the
-environment, shared profile or instance metadata. Set `AWS_REGION` if
-discovery fails. Supply the cluster region explicitly when it differs
-from the deployment region.
+environment, shared profile or instance metadata. When none resolves, the
+connection fails with `KrafkaError::Config` and the message "no AWS region:
+set AWS_REGION or a region in the AWS profile". Supply the cluster region
+explicitly when it differs from the deployment region.
 
 ```rust,compile
 use krafka::auth::AuthConfig;
@@ -722,7 +765,12 @@ let explicit = AuthConfig::aws_msk_iam_default_chain("us-east-1");
 Each connection signs a fresh request. Clones of the same configuration
 share a credential lookup. The next dial refreshes credentials with one
 minute or less remaining. Credentials without expiry are checked again
-after five minutes. Failed lookups can retry on the next dial.
+after five minutes. When a refresh fails, for example while STS is
+unreachable, dials keep using the cached credentials until they expire, or
+for up to ten minutes after the lookup when they have no expiry. The failure
+is logged at `warn` without credential text, and the chain is retried at
+most once a second. With nothing valid left, the dial fails and the next one
+retries.
 `AwsMskIamCredentials::from_default_chain(...).await` returns a single snapshot.
 
 ### EKS Pod Identity

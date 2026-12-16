@@ -13,6 +13,26 @@ not a complete record.
 
 ## [Unreleased]
 
+### Breaking
+
+- A missing AWS region now reads "no AWS region: set AWS_REGION or a region
+  in the AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects
+  `assertion`, and assertion file errors say "assertion file".
+
+### Added
+
+- Exchange a workload JWT for an access token with the jwt-bearer grant
+  (KIP-1139): `OidcTokenProviderBuilder::jwt_bearer`.
+- Without `expires_in`, the `exp` claim of a JWT access token within the next
+  24 hours sets the token lifetime.
+
+### Fixed
+
+- A failed token or AWS credential refresh no longer fails a connection while
+  the cached credential is still valid. The provider is retried at most once a
+  second.
+- `expires_in` sent as a string (`"3600"`) is accepted.
+
 ## [0.35.0] — 2026-12-16
 
 ### Added
