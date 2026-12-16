@@ -332,7 +332,9 @@ impl Batch {
             return None;
         }
         let mid = count / 2;
-        let mut records: Vec<RecordData> = self.records.as_ref().clone();
+        // Unique once the request that carried the batch has finished.
+        let mut records: Vec<RecordData> =
+            Arc::try_unwrap(self.records).unwrap_or_else(|shared| shared.as_ref().clone());
         let tail_records = records.split_off(mid);
         let (waiters, tail_waiters) = self.waiters.take().unwrap_or_default().split_off(mid);
         let ratio = |n: usize| self.bytes * n / count;
@@ -518,6 +520,28 @@ mod tests {
             assert!(self.barrier.is_idle(), "barrier");
             assert_eq!(self.metrics.buffered_records.get(), 0, "gauge");
         }
+    }
+
+    /// A batch no request holds splits in place: the head keeps the record
+    /// vector instead of a copy of it.
+    #[test]
+    fn split_moves_an_unshared_record_vector() {
+        let rig = Rig::new();
+        let now = Instant::now();
+        let mut batch = Batch::new(now, now);
+        for _ in 0..4 {
+            batch.push(data(1, b"v"), 10, 0, rig.waiter(10));
+        }
+        let records = batch.records.as_ptr();
+        let (head, tail) = batch.split().unwrap();
+        assert_eq!((head.len(), tail.len()), (2, 2));
+        assert_eq!(
+            head.records.as_ptr(),
+            records,
+            "the record vector was copied"
+        );
+        drop((head, tail));
+        rig.assert_whole();
     }
 
     #[test]

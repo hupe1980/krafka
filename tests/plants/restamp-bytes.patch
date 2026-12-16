@@ -1,0 +1,19 @@
+diff -ruN a/src/producer/engine.rs b/src/producer/engine.rs
+--- a/src/producer/engine.rs
++++ b/src/producer/engine.rs
+@@ -673,7 +673,6 @@
+                     };
+                     let count = i32::try_from(batch.len()).unwrap_or(i32::MAX);
+                     batch.stamp = Some(queue.seq.stamp(identity, count));
+-                    batch.encoded = None;
+                     self.stamped_unresolved += 1;
+                 }
+                 batch.attempts += 1;
+@@ -1135,7 +1134,6 @@
+         if batch.stamp.take().is_some() {
+             self.stamped_unresolved = self.stamped_unresolved.saturating_sub(1);
+         }
+-        batch.encoded = None;
+         batch.written = false;
+     }
+ 

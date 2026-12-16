@@ -3,6 +3,10 @@
 //! Run with: `cargo bench --bench send_cpu --features test-broker`
 //! (`KRAFKA_SEND_CPU_RECORDS` sets the record count; default 200 000).
 //!
+//! `KRAFKA_SEND_CPU_COMPRESSION` (`none`, `gzip`, `snappy`, `lz4`, `zstd`;
+//! `zstd` needs the `zstd` feature) and `KRAFKA_SEND_CPU_BATCH_SIZE` (bytes)
+//! set the producer's codec and `batch_size`; the defaults are the producer's.
+//!
 //! # What this measures
 //!
 //! The process's user + system CPU time divided by records, for a streaming
@@ -28,6 +32,7 @@ use std::collections::VecDeque;
 use std::hint::black_box;
 use std::time::Instant;
 
+use krafka::Compression;
 use krafka::producer::{Producer, Record};
 use krafka::testing::FakeBroker;
 
@@ -44,6 +49,24 @@ fn records() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RECORDS)
+}
+
+fn compression() -> Compression {
+    match std::env::var("KRAFKA_SEND_CPU_COMPRESSION").as_deref() {
+        Err(_) | Ok("none") => Compression::None,
+        Ok("gzip") => Compression::Gzip,
+        Ok("snappy") => Compression::Snappy,
+        Ok("lz4") => Compression::Lz4,
+        Ok("zstd") => Compression::Zstd,
+        Ok(other) => panic!("unknown KRAFKA_SEND_CPU_COMPRESSION {other:?}"),
+    }
+}
+
+fn batch_size() -> Option<usize> {
+    std::env::var("KRAFKA_SEND_CPU_BATCH_SIZE").ok().map(|v| {
+        v.parse()
+            .expect("KRAFKA_SEND_CPU_BATCH_SIZE is a byte count")
+    })
 }
 
 fn record(i: usize) -> Record {
@@ -120,9 +143,16 @@ fn main() {
             .await
             .expect("connect")
             .producer()
-            .build()
-            .await
-            .expect("producer");
+            .compression(compression());
+        let producer = match batch_size() {
+            Some(bytes) => producer
+                .batch_size(bytes)
+                .max_request_size(bytes + (64 << 10)),
+            None => producer,
+        }
+        .build()
+        .await
+        .expect("producer");
         // Warm the connection, the metadata and the producer id.
         rt_warm(&producer).await;
         (broker, producer)
