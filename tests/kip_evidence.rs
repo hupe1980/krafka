@@ -87,6 +87,8 @@ fn evidence() {
     // KIP-848
     let _ = |v: krafka::consumer::GroupProtocol| matches!(v, krafka::consumer::GroupProtocol::Consumer { .. });
     // KIP-848
+    let _ = |v: krafka::consumer::GroupProtocol| matches!(v, krafka::consumer::GroupProtocol::Auto { .. });
+    // KIP-848
     { use krafka::admin::ConsumerGroupDescription as _; }
     // KIP-853
     { use krafka::admin::QuorumNode as _; }

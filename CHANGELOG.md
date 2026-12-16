@@ -22,7 +22,34 @@ not a complete record.
 - `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
   return a `FaultHandle`.
 
+- Consumer and share-consumer sizes take `usize`; `max_buffered_records` takes
+  `Option<usize>`. Replace `max_poll_records(-1)` with
+  `max_poll_records(usize::MAX)` and `max_buffered_records(0)` with
+  `max_buffered_records(None)`. Zero, where it would stall, and byte sizes
+  above `i32::MAX` fail at build time.
 
+- `AuthConfig::from_env` is removed; `Kafka::builder_from_env()` reads the same
+  variables as properties. `KAFKA_SASL_OAUTHBEARER_TOKEN` and
+  `KAFKA_SSL_SNI_HOSTNAME` are no longer read.
+
+- `create_topics` returns `Result<CreatedTopic>` per topic, with the topic ID,
+  partition count, replication factor and effective configs (KIP-525).
+  Replace `Ok(())` with `Ok(_)` or read the fields. CreateTopics needs v5,
+  which every supported broker serves.
+
+- `TypedProducer::send(topic, key, value)` and `enqueue(topic, key, value)`
+  are replaced by a record builder:
+  `typed.record("t").key(k).value(&v).send().await?` (or `.enqueue()`).
+
+- `serdes::BytesSerializer` is `serdes::Raw` and `serdes::StringSerializer`
+  is `serdes::Utf8`. Both also decode.
+
+- `ConsumerStream` has a type parameter for the item:
+  `ConsumerStream<'a, T = ConsumerRecord>`.
+
+- Consumer groups default to `GroupProtocol::Auto`: the KIP-848 consumer
+  protocol where the coordinator serves it (Kafka 4.0+), classic otherwise.
+  Keep classic with `.group_protocol(GroupProtocol::Classic)`.
 
 ### Added
 
@@ -32,6 +59,7 @@ not a complete record.
 
 - Exchange a workload JWT for an access token with the jwt-bearer grant
   (KIP-1139): `OidcTokenProviderBuilder::jwt_bearer`.
+
 - Without `expires_in`, the `exp` claim of a JWT access token within the next
   24 hours sets the token lifetime.
 
@@ -39,17 +67,52 @@ not a complete record.
   group, node or predicate; its `FaultHandle` reports hits, waits for them and
   lists the matched requests. `RequestInfo` carries the request's topics,
   partitions and group.
+
 - `FakeBroker::add_node`, `remove_node` and `shuffle_leaders` change the
   cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
   versions recorded from Kafka 3.9.0 or 4.0.0.
 
+- `KafkaBuilder::bootstrap_resolve_timeout` (KIP-909): `connect` waits for a
+  bootstrap name that does not resolve yet, then fails naming the seeds.
 
+- Configure every builder by Kafka property name: `Properties` (from a
+  `client.properties` file, text or `KAFKA_*` variables),
+  `Kafka::builder_from_properties`, and `set` and `properties` on
+  `KafkaBuilder`, `ProducerBuilder`, `ConsumerBuilder`, `ShareConsumerBuilder`
+  and `AdminClient`. Unknown keys name the closest supported key; no error
+  repeats a value.
+
+- Add and remove KRaft controller voters with `AdminClient::add_raft_voter`
+  and `AdminClient::remove_raft_voter` (KIP-853). A change is never re-sent
+  after a lost reply. `QuorumListener::new` builds an endpoint.
+
+- `OffsetTracker` commits, per partition, only up to the first record still
+  being processed. Ownership comes from the consumer: completions from before
+  a revocation, loss or seek are refused, with no listener to install.
+
+- `Consumer::into_stream` and `TypedConsumer::into_stream` return `'static`
+  streams over an `Arc`. `TypedConsumer::stream` borrows.
+
+- `TypedProducer::record` sets headers, partition and timestamp on a typed
+  send. Headers set on the record come before serializer headers.
+
+- `serdes::Json<T>` encodes and decodes JSON with `serde_json`.
+
+- Guides: Troubleshooting, Production Checklist, a concurrent-processing
+  recipe (`examples/concurrent`) and a Kubernetes shutdown recipe.
+
+- `Consumer::group_protocol()` reports the protocol a consumer runs.
+
+- Classic `JoinGroup` and `LeaveGroup` tell the broker why (KIP-800).
+
+- `FakeBroker::set_node_api_versions` and `set_finalized_feature`.
 
 ### Fixed
 
 - A failed token or AWS credential refresh no longer fails a connection while
   the cached credential is still valid. The provider is retried at most once a
   second.
+
 - `expires_in` sent as a string (`"3600"`) is accepted.
 
 - A consumer refreshes metadata when a partition leader cannot be reached, so
@@ -58,13 +121,19 @@ not a complete record.
 - A broker that answers a new connection's `ApiVersions` with
   `REBOOTSTRAP_REQUIRED` (KIP-1242) triggers a rate-limited rebootstrap, and
   the request that dialed it is retried instead of failing.
+
 - Cluster and node IDs on `ApiVersions` are sent together or not at all, so
   dials to seed names after discovery are no longer rejected by Kafka 4.4
   with `INVALID_REQUEST`. Strategy `None` sends neither.
+
 - Connections to brokers that left the cluster metadata close once idle.
 
 - `ConfigEntry::is_default` is true for broker defaults on
   DescribeConfigs v1 and later.
+
+- A consumer-protocol member whose coordinator stops serving
+  `ConsumerGroupHeartbeat` now fails with its partitions released instead of
+  retrying forever.
 
 ## [0.35.0] — 2026-12-16
 

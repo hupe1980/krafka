@@ -50,58 +50,52 @@ impl IsolationLevel {
     }
 }
 
-/// Group protocol used by the consumer group (KIP-848).
+/// Group protocol a consumer group member runs.
 ///
-/// `Classic` uses the traditional JoinGroup/SyncGroup/Heartbeat flow
-/// (API keys 11, 14, 12) where the group leader performs partition
-/// assignment on the client side.
-///
-/// `Consumer` uses the new ConsumerGroupHeartbeat flow (API key 68)
-/// introduced in KIP-848, where the server performs assignment and
-/// members communicate exclusively via heartbeats.
-///
-/// # Which one to choose
-///
-/// Prefer [`Consumer`](Self::Consumer) on Kafka 4.0 and later. The default
-/// remains [`Classic`](Self::Classic) for Kafka 3.9 clusters.
+/// [`Auto`](Self::Auto), the default, runs the KIP-848 consumer protocol
+/// where the group coordinator serves it and the classic protocol where it
+/// does not, so one configuration fits Kafka 3.9 and 4.x clusters alike.
 ///
 /// | | `Classic` | `Consumer` (KIP-848) |
 /// |---|---|---|
 /// | Assignment computed by | the group leader, client-side | the group coordinator, broker-side |
 /// | Rebalance | stop-the-world barrier across all members | incremental, per-member reconciliation |
 /// | A slow member | stalls the whole group | affects only its own partitions |
-/// | Broker requirement | any | Kafka 4.0+ (3.7+ with `group.coordinator.new.enable=true`) |
+/// | Broker requirement | any | Kafka 4.0+ |
 /// | Apache status | deprecated from 4.3 (KIP-1274) | production ready from 4.0 |
 ///
-/// krafka's KIP-848 implementation is validated end to end against a
-/// multi-member reconciliation suite: revoke-before-assign ordering, epoch
-/// fencing, and the invariant that no partition is ever owned by two members
-/// at once.
-///
-/// Switching is a one-line change, but note that the two protocols **cannot
-/// mix within one group** on brokers below 4.0: move every member of a group
-/// together, or upgrade the cluster first.
+/// A member keeps the protocol it starts with for its whole life; a new
+/// consumer chooses again. On Kafka 4.0+ a live classic group converts to
+/// the consumer protocol as members restart on it, and back when the last
+/// one leaves, because krafka's assignors embed no custom metadata.
+/// [`Consumer::group_protocol`](super::Consumer::group_protocol) reports the
+/// protocol in use.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupProtocol {
-    /// Classic group protocol (JoinGroup/SyncGroup/Heartbeat).
+    /// Choose at the first join from what the group coordinator serves: the
+    /// consumer protocol when it advertises `ConsumerGroupHeartbeat` v1 or
+    /// newer and the cluster has finalized `group.version` 1 or higher
+    /// (Kafka 4.0+), the classic protocol otherwise.
     ///
-    /// Works against every broker version, and is still krafka's default so
-    /// that upgrading the client is never itself a protocol migration.
+    /// The choice reads the coordinator connection's handshake and sends no
+    /// request of its own. It is logged once at info level with its reason.
+    /// Settings that apply only to the protocol not chosen are ignored.
+    #[default]
+    Auto,
+    /// Classic group protocol (JoinGroup/SyncGroup/Heartbeat), served by every
+    /// broker version.
     ///
     /// **Deprecated upstream.** Apache Kafka 4.3 (KIP-1274) logs a warning
-    /// whenever the Java consumer runs this protocol, and krafka mirrors it.
-    #[default]
+    /// whenever the Java consumer runs this protocol; krafka logs it once per
+    /// process when this variant is chosen explicitly.
     Classic,
     /// KIP-848 consumer group protocol (ConsumerGroupHeartbeat).
     ///
     /// Server-side assignment with incremental reconciliation: a rebalance
     /// does not stop every member, and a slow member does not stall the
-    /// group.
-    ///
-    /// Production ready since Apache Kafka 4.0 and the recommended choice for
-    /// new deployments. Requires Kafka 4.0+, or 3.7–3.9 with
-    /// `group.coordinator.new.enable=true` on the broker.
+    /// group. Requires Kafka 4.0+; on a cluster without it the first poll
+    /// fails with `UnknownApiVersion`.
     Consumer,
 }
 
@@ -356,7 +350,7 @@ impl Default for ConsumerConfig {
                 PartitionAssignmentStrategy::Range,
                 PartitionAssignmentStrategy::CooperativeSticky,
             ],
-            group_protocol: GroupProtocol::Classic,
+            group_protocol: GroupProtocol::Auto,
             group_remote_assignor: None,
             group_instance_id: None,
             client_rack: None,
@@ -406,7 +400,7 @@ pub(crate) fn wire_i32(bytes: usize) -> i32 {
 /// - `max_poll_records` must be positive
 /// - `partition_assignment_strategies` must be non-empty
 /// - `group_remote_assignor`, when set, must be non-empty and needs
-///   [`GroupProtocol::Consumer`]
+///   [`GroupProtocol::Consumer`] or [`GroupProtocol::Auto`]
 pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> crate::Result<()> {
     if config.group_id.as_deref() == Some("") {
         return Err(crate::error::KrafkaError::config(
@@ -477,11 +471,12 @@ pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> cr
                 "group_remote_assignor must not be an empty string",
             ));
         }
-        if config.group_protocol != GroupProtocol::Consumer {
+        if config.group_protocol == GroupProtocol::Classic {
             return Err(crate::error::KrafkaError::config(format!(
-                "group_remote_assignor ({assignor:?}) applies only to \
-                 GroupProtocol::Consumer (KIP-848); the classic protocol assigns \
-                 partitions client-side with partition_assignment_strategies",
+                "group_remote_assignor ({assignor:?}) applies only to the KIP-848 \
+                 consumer protocol (GroupProtocol::Consumer or GroupProtocol::Auto); \
+                 the classic protocol assigns partitions client-side with \
+                 partition_assignment_strategies",
             )));
         }
     }
@@ -510,7 +505,7 @@ mod tests {
             config.partition_assignment_strategies[0],
             PartitionAssignmentStrategy::Range
         );
-        assert_eq!(config.group_protocol, GroupProtocol::Classic);
+        assert_eq!(config.group_protocol, GroupProtocol::Auto);
         assert!(config.group_instance_id.is_none());
         assert!(config.client_rack.is_none());
     }

@@ -302,7 +302,7 @@ async fn a_static_member_leaves_locally_and_keeps_its_member_id() {
         .write()
         .insert([1u8; 16], "t".to_string());
     // No broker is reachable: completing proves no LeaveGroup was attempted.
-    c.leave_group().await.unwrap();
+    c.leave_group("test").await.unwrap();
     let inner = c.inner.read();
     assert_eq!(inner.member_id, "member-1");
     assert_eq!(inner.state, GroupState::Unjoined);
@@ -342,7 +342,7 @@ async fn a_join_outcome_from_before_a_leave_is_discarded() {
     let c = Arc::new(coordinator(S::Range));
     c.spawn_rejoin(true);
     assert!(c.rejoin_in_flight());
-    c.leave_group().await.unwrap();
+    c.leave_group("test").await.unwrap();
     c.await_rejoin(Duration::from_secs(30)).await;
     assert!(!c.rejoin_in_flight());
     assert!(c.take_pending_rebalance().is_none());
@@ -360,4 +360,58 @@ async fn a_join_outcome_is_parked_for_the_next_poll() {
         "no broker: the outcome is an error, but it is delivered"
     );
     assert!(c.take_pending_rebalance().is_none(), "exactly once");
+}
+
+// ── GroupProtocol::Auto ─────────────────────────────────────────────────
+
+#[test]
+fn auto_needs_heartbeat_v1_and_a_finalized_group_version() {
+    let chosen = |hb, gv| choose_protocol(hb, gv).0;
+    assert_eq!(chosen(Some(1), Some(1)), GroupProtocol::Consumer);
+    assert_eq!(chosen(Some(1), Some(2)), GroupProtocol::Consumer);
+    assert_eq!(chosen(None, Some(1)), GroupProtocol::Classic);
+    assert_eq!(chosen(Some(0), Some(1)), GroupProtocol::Classic);
+    assert_eq!(chosen(Some(1), None), GroupProtocol::Classic);
+    assert_eq!(chosen(Some(1), Some(0)), GroupProtocol::Classic);
+    assert!(choose_protocol(Some(0), Some(1)).1.contains("v0"));
+}
+
+#[test]
+fn an_explicit_protocol_is_resolved_at_construction_and_auto_is_not() {
+    let c = coordinator(S::Range).with_group_protocol(GroupProtocol::Classic);
+    assert_eq!(c.resolved_protocol(), Some(GroupProtocol::Classic));
+    let c = coordinator(S::Range).with_group_protocol(GroupProtocol::Consumer);
+    assert!(c.is_consumer_protocol());
+    let c = coordinator(S::Range).with_group_protocol(GroupProtocol::Auto);
+    assert_eq!(c.resolved_protocol(), None);
+    assert!(!c.is_consumer_protocol() && !c.is_classic_protocol());
+}
+
+// ── KIP-800 reasons ─────────────────────────────────────────────────────
+
+#[test]
+fn a_join_carries_the_reason_for_it_once() {
+    let c = coordinator(S::Range).with_group_protocol(GroupProtocol::Classic);
+    assert_eq!(c.take_join_reason(), "joining the group");
+    c.inner.write().member_id = "m-1".to_string();
+    c.set_subscription(vec!["a".to_string()]);
+    c.inner.write().state = GroupState::Stable;
+    c.set_subscription(vec!["b".to_string()]);
+    assert_eq!(c.take_join_reason(), "the subscription changed");
+    assert_eq!(
+        c.take_join_reason(),
+        "rejoining the group",
+        "consumed by one join"
+    );
+    c.rejoin_after_expiry();
+    assert_eq!(c.take_join_reason(), POLL_TIMEOUT_REASON);
+}
+
+#[test]
+fn a_reason_is_cut_to_255_bytes_on_a_character_boundary() {
+    assert_eq!(truncate_reason("short"), "short");
+    let long = "é".repeat(200); // 400 bytes
+    let cut = truncate_reason(&long);
+    assert!(cut.len() <= MAX_REASON_LEN && cut.len() >= MAX_REASON_LEN - 1);
+    assert!(cut.chars().all(|c| c == 'é'));
 }

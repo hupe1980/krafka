@@ -350,12 +350,12 @@ impl Consumer {
         let Some(coordinator) = self
             .group_coordinator
             .as_ref()
-            .filter(|c| c.is_consumer_protocol())
+            .filter(|c| !c.is_classic_protocol())
         else {
             return Err(KrafkaError::illegal_state(
                 "a broker-side subscription pattern needs a consumer group on the KIP-848 \
-                 protocol (`group_protocol(GroupProtocol::Consumer)`); use `subscribe_pattern` \
-                 for client-side matching",
+                 consumer protocol (`GroupProtocol::Auto` on Kafka 4.0+, or \
+                 `GroupProtocol::Consumer`); use `subscribe_pattern` for client-side matching",
             ));
         };
         {
@@ -426,7 +426,7 @@ impl Consumer {
             coordinator.set_subscription(topics.clone());
             // A classic member that owns nothing has nothing to revoke first,
             // so its join can start now, on its own task; poll applies it.
-            if !coordinator.is_consumer_protocol()
+            if coordinator.is_classic_protocol()
                 && self.state.lock().assigned_count() == 0
                 && coordinator.needs_rejoin()
             {
@@ -1194,7 +1194,7 @@ impl Consumer {
         let leave_result = match self.group_coordinator {
             Some(ref coordinator) => {
                 coordinator.set_subscription(Vec::new());
-                coordinator.leave_group().await
+                coordinator.leave_group("the consumer unsubscribed").await
             }
             None => Ok(()),
         };
@@ -1303,7 +1303,11 @@ impl Consumer {
                 .await;
         }
         let leave_result = match self.group_coordinator {
-            Some(ref coordinator) => coordinator.leave_group_with(membership).await,
+            Some(ref coordinator) => {
+                coordinator
+                    .leave_group_with(membership, "the consumer is being closed")
+                    .await
+            }
             None => Ok(()),
         };
         self.clear_state().await;
@@ -1417,6 +1421,20 @@ impl Consumer {
     pub fn wakeup(&self) {
         self.wakeup_flag.store(true, Ordering::Release);
         self.wakeup_notify.notify_waiters();
+    }
+
+    /// The group protocol this consumer runs: `Classic` or `Consumer`.
+    ///
+    /// An explicit [`GroupProtocol::Classic`] or [`GroupProtocol::Consumer`]
+    /// is reported at once. Under [`GroupProtocol::Auto`] this is `None`
+    /// until the first poll that reaches the group coordinator chooses, and
+    /// the choice then holds for this consumer's life. `None` without a
+    /// `group_id`.
+    #[must_use]
+    pub fn group_protocol(&self) -> Option<GroupProtocol> {
+        self.group_coordinator
+            .as_ref()
+            .and_then(|coordinator| coordinator.resolved_protocol())
     }
 
     /// This consumer's identity within its group, for

@@ -27,6 +27,10 @@ batch's memory, flush/close count and gauge released before its callers
 are answered, never on a failure path, twice after a split, or without its
 memory; and the drop warning for a producer with nothing buffered.
 
+Group-protocol plants: `GroupProtocol::Auto` deciding from the bootstrap
+broker instead of the coordinator, ignoring `group.version`, and a member
+whose coordinator lost the consumer protocol retrying instead of failing.
+
 Cancel-safety plants: the send path's drop guard not reporting a cancelled
 send, an `enqueue` that appends before its last await, a consumer `poll` that
 moves the position before returning, a share `poll` that takes records before
@@ -92,6 +96,9 @@ PLANTS = {
     "settle-twice": Plant("producer_overhead", "settle_after_split", "split: released twice"),
     "settle-memory": Plant("producer_overhead", "settle_parked_sender_is_woken", "max_block elapsed"),
     "drop-warning": Plant("producer_overhead", "drop_warns_only_with_records_at_risk", "a producer that never sent"),
+    "auto-bootstrap": Plant("consumer_core", "auto_chooses_the_consumer_protocol_where_the_coordinator_serves_it", "right: Consumer"),
+    "auto-group-version": Plant("consumer_core", "auto_chooses_classic_without_a_finalized_group_version", "right: Classic"),
+    "auto-fallback": Plant("kip848_coordinator_move", "an_auto_member_fails_rather_than_switch_protocol_when_its_coordinator_loses_kip848", "never failed after its coordinator lost KIP-848"),
 }
 
 

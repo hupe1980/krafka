@@ -148,7 +148,7 @@ pub(crate) fn dispatch(
         _ => {}
     }
     match api_key {
-        ApiKey::ApiVersions => api_versions(api_version, state, out),
+        ApiKey::ApiVersions => api_versions(api_version, node_id, state, out),
         ApiKey::Metadata => metadata(body, api_version, state, out),
         ApiKey::Produce => produce(body, api_version, node_id, state, out),
         ApiKey::ListOffsets => list_offsets(body, api_version, node_id, state, out),
@@ -860,7 +860,12 @@ fn push_telemetry(body: &mut Bytes, state: &mut ClusterState, out: &mut BytesMut
 /// supports, so the fake broker rejects exactly what a real one would.
 pub(crate) const API_VERSIONS_RANGE: (i16, i16) = (0, 4);
 
-fn api_versions(request_version: i16, state: &ClusterState, out: &mut BytesMut) -> Result<()> {
+fn api_versions(
+    request_version: i16,
+    node_id: i32,
+    state: &ClusterState,
+    out: &mut BytesMut,
+) -> Result<()> {
     let (min_version, max_version) = API_VERSIONS_RANGE;
 
     if request_version < min_version || request_version > max_version {
@@ -897,13 +902,16 @@ fn api_versions(request_version: i16, state: &ClusterState, out: &mut BytesMut) 
     let versions: Vec<(ApiKey, i16, i16)> = versions
         .into_iter()
         .filter_map(|(api_key, min, max)| {
-            let (lo, hi) = if let Some(&range) = state.api_version_overrides.get(&api_key) {
-                range
-            } else if api_key == ApiKey::ApiVersions {
-                (min_version, max_version)
-            } else {
-                (min, max)
-            };
+            let (lo, hi) =
+                if let Some(&range) = state.node_api_version_overrides.get(&(node_id, api_key)) {
+                    range?
+                } else if let Some(&range) = state.api_version_overrides.get(&api_key) {
+                    range
+                } else if api_key == ApiKey::ApiVersions {
+                    (min_version, max_version)
+                } else {
+                    (min, max)
+                };
             let Some(release) = state.emulated else {
                 return Some((api_key, lo, hi));
             };

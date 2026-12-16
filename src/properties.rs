@@ -668,7 +668,8 @@ fn group_protocol(key: &str, value: &str) -> Result<GroupProtocol> {
     match value.trim().to_ascii_lowercase().as_str() {
         "classic" => Ok(GroupProtocol::Classic),
         "consumer" => Ok(GroupProtocol::Consumer),
-        _ => Err(invalid(key, "classic or consumer")),
+        "auto" => Ok(GroupProtocol::Auto),
+        _ => Err(invalid(key, "classic, consumer or auto")),
     }
 }
 

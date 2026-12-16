@@ -110,3 +110,84 @@ async fn kip848_member_survives_a_coordinator_move_found_by_a_commit() {
 
     consumer.close().await.unwrap();
 }
+
+/// A member that `GroupProtocol::Auto` put on the consumer protocol keeps it
+/// for life. When the coordinator moves to a broker without
+/// `ConsumerGroupHeartbeat`, the member gives its partitions up and fails
+/// with an error naming `Auto`, instead of switching to classic underneath
+/// its offsets.
+#[tokio::test]
+async fn an_auto_member_fails_rather_than_switch_protocol_when_its_coordinator_loses_kip848() {
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.set_finalized_feature("group.version", 1);
+    broker.create_topic(TOPIC, PARTITIONS as i32);
+    broker.set_group_coordinator("auto-move", 1);
+    broker.set_node_api_versions(2, ApiKey::ConsumerGroupHeartbeat, None);
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("auto-move")
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .rebalance_listener(LostCounter(lost.clone()))
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe([TOPIC]).await.unwrap();
+    for _ in 0..50 {
+        consumer.poll(Duration::from_millis(200)).await.unwrap();
+        if consumer.assignment().await.get(TOPIC).map(Vec::len) == Some(PARTITIONS) {
+            break;
+        }
+    }
+    assert_eq!(consumer.group_protocol(), Some(GroupProtocol::Consumer));
+
+    broker.set_group_coordinator("auto-move", 2);
+    let moved = tokio::time::Instant::now();
+    let error = loop {
+        match consumer.poll(Duration::from_millis(200)).await {
+            Ok(_) => assert!(
+                moved.elapsed() < Duration::from_secs(10),
+                "the member never failed after its coordinator lost KIP-848"
+            ),
+            Err(error) => break error,
+        }
+    };
+    let message = error.to_string();
+    assert!(message.contains("GroupProtocol::Auto"), "{message}");
+    assert!(message.contains("GroupProtocol::Classic"), "{message}");
+    assert_eq!(
+        lost.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "partitions reported lost once"
+    );
+    assert!(
+        consumer.assignment().await.is_empty(),
+        "partitions released"
+    );
+
+    // Later polls keep failing the same way; the member never switches.
+    let again = consumer.poll(Duration::from_millis(200)).await.unwrap_err();
+    assert!(again.to_string().contains("GroupProtocol::Auto"), "{again}");
+    assert_eq!(consumer.group_protocol(), Some(GroupProtocol::Consumer));
+    assert_eq!(
+        broker.request_count(ApiKey::JoinGroup),
+        0,
+        "no classic JoinGroup"
+    );
+    let _ = consumer.close().await;
+}
+
+/// Counts `on_partitions_lost`.
+struct LostCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl krafka::consumer::ConsumerRebalanceListener for LostCounter {
+    async fn on_partitions_assigned(&self, _partitions: &[krafka::consumer::TopicPartition]) {}
+    async fn on_partitions_revoked(&self, _partitions: &[krafka::consumer::TopicPartition]) {}
+    async fn on_partitions_lost(&self, _partitions: &[krafka::consumer::TopicPartition]) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}

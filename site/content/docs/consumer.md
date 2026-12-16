@@ -180,8 +180,25 @@ on the next fetch.
 
 ### Choosing the group protocol
 
-`GroupProtocol::Consumer` selects KIP-848: the coordinator computes
-assignments and `ConsumerGroupHeartbeat` is the only membership API.
+The default, `GroupProtocol::Auto`, picks the protocol at the first join from
+what the group coordinator serves:
+
+| Coordinator | Protocol |
+|---|---|
+| Advertises `ConsumerGroupHeartbeat` v1+ and the cluster finalized `group.version` 1+ (Kafka 4.0+) | consumer protocol (KIP-848) |
+| Anything else: Kafka 3.9, the 3.7–3.9 preview (v0 only), `group.version` 0 | classic |
+
+The choice reads the coordinator connection's handshake and sends no request
+of its own. It is logged once at info level with the reason, and
+`consumer.group_protocol()` reports it: `None` before the first join, then
+`Some(GroupProtocol::Classic)` or `Some(GroupProtocol::Consumer)`. Settings
+for the other protocol are ignored: `partition_assignment_strategy`,
+`session_timeout` and `heartbeat_interval` under the consumer protocol,
+`group_remote_assignor` under classic. A broker-side pattern
+(`subscribe_broker_pattern`) on a classic-only coordinator fails the first
+`poll()` with an error naming `subscribe_pattern`.
+
+Pin a protocol to remove the choice:
 
 ```rust,compile
 use krafka::consumer::{Consumer, GroupProtocol};
@@ -190,17 +207,30 @@ let consumer = krafka::Kafka::builder("localhost:9092")
     .connect()
     .await?
     .consumer("my-group")
-    .group_protocol(GroupProtocol::Consumer)
+    .group_protocol(GroupProtocol::Classic)
     .build()
     .await?;
 ```
 
-**The default is `Classic`**, because KIP-848 needs Kafka 4.0 (or 3.7–3.9
-with `group.coordinator.new.enable=true`) and krafka supports 3.9 brokers.
-Prefer `Consumer` where the brokers support it.
-[KIP-1274](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/406619710/KIP-1274%2BDeprecate%2Band%2Bremove%2Bsupport%2Bfor%2BClassic%2Brebalance%2Bprotocol%2Bin%2BKafkaConsumer)
-deprecates the classic protocol in the Java consumer. krafka logs a
-deprecation warning once per process when a group starts on `Classic`.
+`Classic` runs on every broker. Apache Kafka 4.3 deprecates it in the Java
+consumer
+([KIP-1274](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/406619710/KIP-1274%2BDeprecate%2Band%2Bremove%2Bsupport%2Bfor%2BClassic%2Brebalance%2Bprotocol%2Bin%2BKafkaConsumer)),
+and krafka logs the same warning once per process when `Classic` is chosen
+explicitly. `Consumer` needs Kafka 4.0+ and fails the first `poll()` on a
+cluster without it.
+
+**A member keeps its protocol for life.** If the coordinator later moves to a
+broker that no longer serves the consumer protocol, as in a broker downgrade,
+the member reports its partitions to `on_partitions_lost` and `poll()` fails
+with `UnknownApiVersion` naming `GroupProtocol::Auto`. Build a new consumer to
+choose again, or pin `Classic`.
+
+**Upgrading a live group.** On Kafka 4.0+, restart the members of a classic
+group one at a time with `Auto`: the broker converts the group to the
+consumer protocol when the first such member joins, and back to classic when
+the last one leaves, so rolling back works the same way. This needs assignors
+without custom metadata, which holds for all of krafka's. Partitions move only
+after their previous owner revoked them, and committed offsets carry over.
 See [KIP-848 Consumer Group Protocol](#kip-848-consumer-group-protocol).
 
 ### Offset Commit
@@ -624,20 +654,17 @@ next rebalance.
 **Broker-side, `subscribe_broker_pattern(SubscriptionPattern)`.** The group
 coordinator evaluates the pattern, with its own RE2J syntax, and assigns what
 matches; the client never parses it and fetches no topic list for it. It
-needs a group on `GroupProtocol::Consumer` and Kafka 4.0+
-(`ConsumerGroupHeartbeat` v1): without a group or under the classic protocol
-the call returns `IllegalState`, and against an older coordinator the next
-`poll()` fails. A pattern the coordinator rejects fails `poll()` with a
+needs a group on the consumer protocol and Kafka 4.0+
+(`ConsumerGroupHeartbeat` v1): without a group or with
+`GroupProtocol::Classic` the call returns `IllegalState`, and when the
+coordinator serves only classic the next `poll()` fails with an error naming
+`subscribe_pattern`. A pattern the coordinator rejects fails `poll()` with a
 non-retriable `INVALID_REGULAR_EXPRESSION` error that names it.
 
 ```rust,compile
-use krafka::consumer::{GroupProtocol, SubscriptionPattern};
+use krafka::consumer::SubscriptionPattern;
 
-let consumer = kafka
-    .consumer("orders-audit")
-    .group_protocol(GroupProtocol::Consumer)
-    .build()
-    .await?;
+let consumer = kafka.consumer("orders-audit").build().await?;
 consumer
     .subscribe_broker_pattern(SubscriptionPattern::new("orders-.*")?)
     .await?;
@@ -1026,7 +1053,8 @@ with the same instance id is fenced.
 
 ## KIP-848 Consumer Group Protocol
 
-With `GroupProtocol::Consumer`, the coordinator assigns partitions and
+Under the consumer protocol (`GroupProtocol::Auto` on Kafka 4.0+, or
+`GroupProtocol::Consumer`), the coordinator assigns partitions and
 `ConsumerGroupHeartbeat` replaces JoinGroup, SyncGroup and Heartbeat. A
 background task heartbeats at the interval the coordinator returns (at least
 1 s); an assignment it receives is applied on the next `poll()`, with
@@ -1059,13 +1087,14 @@ let consumer = krafka::Kafka::builder("localhost:9092")
     .connect()
     .await?
     .consumer("my-group")
-    .group_protocol(GroupProtocol::Consumer)
+    .group_protocol(GroupProtocol::Consumer) // or the default, Auto
     .group_remote_assignor("range")
     .build()
     .await?;
 ```
 
-`build()` rejects `group_remote_assignor` with the classic protocol.
+`build()` rejects `group_remote_assignor` with `GroupProtocol::Classic`; a
+member that `Auto` puts on the classic protocol ignores it.
 
 | Error | Handling |
 |---|---|
@@ -1077,11 +1106,10 @@ let consumer = krafka::Kafka::builder("localhost:9092")
 
 Requirements:
 
-- **Broker**: Kafka 4.0+, or 3.7–3.9 with `group.coordinator.new.enable=true`.
-  Without `ConsumerGroupHeartbeat` the join fails with an error suggesting
-  `GroupProtocol::Classic`.
-- **Migrate a group together** on pre-4.0 brokers, where the two protocols
-  cannot mix in one group.
+- **Broker**: Kafka 4.0+. `Auto` uses classic elsewhere; an explicit
+  `Consumer` fails the join with an error suggesting `GroupProtocol::Classic`.
+- **Mixed groups** convert online on Kafka 4.0+ (see
+  [Choosing the group protocol](#choosing-the-group-protocol)).
 - **Transactional offset commits** work on both protocols:
   `group_metadata()` carries the member epoch or the generation.
 - Describe KIP-848 groups with the admin client's `describe_consumer_groups()`

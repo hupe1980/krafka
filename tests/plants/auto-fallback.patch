@@ -1,0 +1,17 @@
+--- a/src/consumer/group/kip848.rs
++++ b/src/consumer/group/kip848.rs
+@@ -530,11 +530,9 @@
+                                 // runs on. A member never changes protocol,
+                                 // so this is fatal: release the partitions
+                                 // and report it.
+-                                error!("KIP-848 heartbeat for '{}': {}", group_id, error);
+-                                *coordinator.fatal_error.lock() = Some(error);
+-                                heartbeat.signal_member_invalidated();
+-                                heartbeat.stop();
+-                                break;
++                                debug!("KIP-848 heartbeat for '{}' failed: {}", group_id, error);
++                                coordinator.drop_coordinator();
++                                send_full = true;
+                             }
+                             Err(e) => {
+                                 // A dead connection: the next tick re-discovers

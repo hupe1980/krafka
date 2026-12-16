@@ -1,6 +1,6 @@
 +++
 title = "Upgrading to 0.36"
-description = "Upgrade a Rust Kafka application from krafka 0.35 to 0.36: unsigned consumer sizes and configuration by Kafka property name."
+description = "Upgrade a Rust Kafka application from krafka 0.35 to 0.36: the automatic group protocol, unsigned consumer sizes, the typed record builder and configuration by Kafka property name."
 weight = 22
 
 [extra]
@@ -8,6 +8,29 @@ slug_id = "upgrading"
 +++
 
 ## From 0.35
+
+### Consumer group protocol
+
+A consumer with a group defaults to `GroupProtocol::Auto`: the KIP-848
+consumer protocol where the group coordinator serves it (Kafka 4.0+ with
+`group.version` 1), classic otherwise. On 3.9 nothing changes. On 4.x a
+running classic group converts online as its members restart, and back if
+you roll back. To keep the classic protocol everywhere:
+
+```rust,compile
+use krafka::consumer::GroupProtocol;
+
+let consumer = kafka
+    .consumer("my-group")
+    .group_protocol(GroupProtocol::Classic)
+    .build()
+    .await?;
+```
+
+`group_remote_assignor` is accepted with the default and ignored when the
+coordinator serves only classic. Exhaustive matches on `GroupProtocol` need
+an `Auto` arm. `Consumer::group_protocol()` reports the protocol in use. The
+property `group.protocol` takes `classic`, `consumer` or `auto`.
 
 ### Consumer and share-consumer sizes
 
@@ -45,6 +68,39 @@ and `KAFKA_SSL_SNI_HOSTNAME` are no longer read: use the OIDC keys
 `TlsConfig::with_sni_hostname` in code. Where code called
 `.security(AuthConfig::from_env()?)`, start from `Kafka::builder_from_env()?`
 and keep the other setters.
+
+### Typed producer and serdes
+
+`TypedProducer::send(topic, key, value)` and `enqueue(topic, key, value)`
+are a record builder, which also sets headers, partition and timestamp:
+
+| Before | Now |
+|---|---|
+| `typed.send("t", &k, &v).await?` | `typed.record("t").key(&k).value(&v).send().await?` |
+| `typed.enqueue("t", &k, &v).await?` | `typed.record("t").key(&k).value(&v).enqueue().await?` |
+| `serdes::BytesSerializer` | `serdes::Raw` (also decodes) |
+| `serdes::StringSerializer` | `serdes::Utf8` (also decodes) |
+
+`ConsumerStream` has an item type parameter, `ConsumerStream<'a, T = ConsumerRecord>`;
+code that names the type without it still compiles.
+
+### Admin: `create_topics`
+
+`create_topics` returns a `Result<CreatedTopic>` per topic, with the topic ID,
+partition count, replication factor and effective configs. Match `Ok(_)`
+where code matched `Ok(())`.
+
+### Testing
+
+`FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
+return a `FaultHandle` that counts hits; drop the value where it is not needed.
+
+### Error messages
+
+A missing AWS region reads "no AWS region: set AWS_REGION or a region in the
+AWS profile". `OidcTokenProviderBuilder::form_parameter` rejects `assertion`:
+use `ClientCredentials::assertion`. Code that matched on the old text needs
+the new one.
 
 ## From 0.34
 

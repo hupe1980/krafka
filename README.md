@@ -159,12 +159,11 @@ producer.close().await?;
 
 ```rust,compile
 use krafka::Kafka;
-use krafka::consumer::{AutoOffsetReset, GroupProtocol};
+use krafka::consumer::AutoOffsetReset;
 
 let kafka = Kafka::builder("localhost:9092").connect().await?;
 let consumer = kafka
     .consumer("my-group")
-    .group_protocol(GroupProtocol::Consumer) // KIP-848; needs Kafka 4.0+
     .auto_offset_reset(AutoOffsetReset::Earliest) // default: Latest, only new records
     .enable_auto_commit(false) // default: on, commits records before they are processed
     .build()
@@ -221,10 +220,11 @@ and schemreg 0.9.0.
 `poll(timeout)` returns a batch. A partition's position is the next record to
 hand out; `commit()` commits the positions, `commit_offsets(offsets)` the
 offsets you choose, and `lag()` reports position, watermarks and lag per
-partition. `GroupProtocol::Classic` is the default and works with every
-supported broker; Apache Kafka 4.3 deprecates it in the Java client
-(KIP-1274), and krafka logs the same warning once per process. The assignors
-are `Range`, `RoundRobin` and `CooperativeSticky`.
+partition. The default `GroupProtocol::Auto` runs the KIP-848 consumer
+protocol where the group coordinator serves it (Kafka 4.0+) and the classic
+protocol on 3.9, so one configuration fits both; `consumer.group_protocol()`
+reports the choice. A live classic group converts online as its members
+restart. Classic assignors are `Range`, `RoundRobin` and `CooperativeSticky`.
 
 ## 🔁 Transactions
 
@@ -367,7 +367,7 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 65 implemented · 4 partial (KIP-368, KIP-794, KIP-800, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 66 implemented · 3 partial (KIP-368, KIP-794, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -381,7 +381,6 @@ krafka speaks the **client** side of the Kafka protocol, tracked against
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
-- **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list
