@@ -13,7 +13,8 @@ use super::{
     COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, GroupCoordinator, GroupState, MemberAssignment,
     is_coordinator_retriable,
 };
-use crate::error::{ErrorCode, KrafkaError, Result};
+use crate::consumer::config::GroupProtocol;
+use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
     ApiKey, ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse,
     ConsumerGroupTopicPartitions, VersionedDecode, VersionedEncode,
@@ -96,6 +97,16 @@ impl GroupCoordinator {
 
         self.start_consumer_heartbeat_task(response.heartbeat_interval_ms);
         Ok(())
+    }
+
+    /// The error for a coordinator that cannot serve this member's
+    /// consumer protocol, worded for the protocol the application asked for.
+    fn consumer_protocol_unsupported(&self) -> KrafkaError {
+        if self.requested_protocol() == GroupProtocol::Auto {
+            KrafkaError::kip848_lost_under_auto(&self.group_id)
+        } else {
+            KrafkaError::kip848_unsupported()
+        }
     }
 
     /// Take the flag a heartbeat raises when it delivered a new assignment.
@@ -188,8 +199,11 @@ impl GroupCoordinator {
             CONSUMER_GROUP_HEARTBEAT_MAX,
             CONSUMER_GROUP_HEARTBEAT_MIN,
         ) else {
-            return Err(KrafkaError::kip848_unsupported());
+            return Err(self.consumer_protocol_unsupported());
         };
+        if hb_version < 1 && self.requested_protocol() == GroupProtocol::Auto {
+            return Err(self.consumer_protocol_unsupported());
+        }
         if hb_version < 1
             && request
                 .subscribed_topic_regex
@@ -416,7 +430,7 @@ impl GroupCoordinator {
                                 );
                             }
                             heartbeat.stop();
-                            if let Err(e) = coordinator.leave_group().await {
+                            if let Err(e) = coordinator.leave_group(super::POLL_TIMEOUT_REASON).await {
                                 debug!("Leave after max_poll_interval expiry failed for '{}': {}", group_id, e);
                             }
                             break;
@@ -508,6 +522,20 @@ impl GroupCoordinator {
                                     tokio::time::sleep(unknown_error_backoff).await;
                                 }
                             },
+                            Err(error @ KrafkaError::Protocol {
+                                kind: ProtocolErrorKind::UnknownApiVersion,
+                                ..
+                            }) => {
+                                // The coordinator lost the API this member
+                                // runs on. A member never changes protocol,
+                                // so this is fatal: release the partitions
+                                // and report it.
+                                error!("KIP-848 heartbeat for '{}': {}", group_id, error);
+                                *coordinator.fatal_error.lock() = Some(error);
+                                heartbeat.signal_member_invalidated();
+                                heartbeat.stop();
+                                break;
+                            }
                             Err(e) => {
                                 // A dead connection: the next tick re-discovers
                                 // the coordinator.

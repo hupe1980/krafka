@@ -389,6 +389,7 @@ async fn a_server_assignor_needs_the_consumer_protocol() {
     let k = kafka(&broker).await;
     let err = k
         .consumer("g")
+        .group_protocol(GroupProtocol::Classic)
         .group_remote_assignor("range")
         .build()
         .await
@@ -396,6 +397,14 @@ async fn a_server_assignor_needs_the_consumer_protocol() {
         .expect("build fails");
     assert!(matches!(err, KrafkaError::Config { .. }), "{err:?}");
     assert!(err.to_string().contains("GroupProtocol::Consumer"), "{err}");
+    // The default, Auto, may run the consumer protocol: accepted at build.
+    assert!(
+        k.consumer("g")
+            .group_remote_assignor("range")
+            .build()
+            .await
+            .is_ok()
+    );
     let err = k
         .consumer("g")
         .group_protocol(GroupProtocol::Consumer)

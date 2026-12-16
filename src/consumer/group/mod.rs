@@ -9,8 +9,9 @@ mod classic;
 mod heartbeat;
 mod kip848;
 
-use std::sync::Arc;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ahash::AHashMap as HashMap;
@@ -34,8 +35,9 @@ use crate::protocol::{
     OffsetFetchRequest, OffsetFetchRequestTopic, OffsetFetchResponse, VersionedDecode,
     VersionedEncode,
     versions::{
-        FIND_COORDINATOR_MAX, FIND_COORDINATOR_MIN, LEAVE_GROUP_MAX, LEAVE_GROUP_MIN,
-        OFFSET_COMMIT_MAX, OFFSET_COMMIT_MIN, OFFSET_FETCH_MAX, OFFSET_FETCH_MIN,
+        CONSUMER_GROUP_HEARTBEAT_MAX, CONSUMER_GROUP_HEARTBEAT_MIN, FIND_COORDINATOR_MAX,
+        FIND_COORDINATOR_MIN, LEAVE_GROUP_MAX, LEAVE_GROUP_MIN, OFFSET_COMMIT_MAX,
+        OFFSET_COMMIT_MIN, OFFSET_FETCH_MAX, OFFSET_FETCH_MIN,
     },
 };
 
@@ -66,6 +68,60 @@ pub(crate) fn is_coordinator_retriable(error: &KrafkaError) -> bool {
             ..
         }
     )
+}
+
+/// Longest reason sent in `JoinGroup` or `LeaveGroup`, in bytes; the Java
+/// client truncates at the same length (KIP-800).
+const MAX_REASON_LEN: usize = 255;
+
+/// The KIP-800 reason of a member that stopped polling for longer than
+/// `max_poll_interval`; Java sends the same words.
+pub(crate) const POLL_TIMEOUT_REASON: &str = "consumer poll timeout has expired";
+
+/// `reason` cut to [`MAX_REASON_LEN`] bytes on a character boundary.
+fn truncate_reason(reason: &str) -> String {
+    let mut end = reason.len().min(MAX_REASON_LEN);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_string()
+}
+
+/// What [`GroupProtocol::Auto`] resolves to, and why, from the coordinator's
+/// negotiated `ConsumerGroupHeartbeat` version and finalized `group.version`.
+///
+/// Both signals are required: a broker may advertise the API while the
+/// feature is off, and Kafka 3.7–3.9 offer only the v0 preview.
+pub(crate) fn choose_protocol(
+    heartbeat_version: Option<i16>,
+    group_version: Option<i16>,
+) -> (GroupProtocol, String) {
+    match (heartbeat_version, group_version) {
+        (None, _) => (
+            GroupProtocol::Classic,
+            "the coordinator does not advertise ConsumerGroupHeartbeat".to_string(),
+        ),
+        (Some(0), _) => (
+            GroupProtocol::Classic,
+            "the coordinator offers only ConsumerGroupHeartbeat v0, the pre-4.0 preview"
+                .to_string(),
+        ),
+        (Some(_), None) => (
+            GroupProtocol::Classic,
+            "the cluster reports no finalized group.version".to_string(),
+        ),
+        (Some(_), Some(level)) if level < 1 => (
+            GroupProtocol::Classic,
+            format!("the cluster finalized group.version {level}"),
+        ),
+        (Some(version), Some(level)) => (
+            GroupProtocol::Consumer,
+            format!(
+                "the coordinator serves ConsumerGroupHeartbeat v{version} and the cluster \
+                 finalized group.version {level}"
+            ),
+        ),
+    }
 }
 
 /// Whether `OffsetFetch` must ask the coordinator for **stable** offsets
@@ -232,7 +288,14 @@ pub(crate) struct GroupCoordinator {
     group_instance_id: Option<String>,
     client_rack: Option<String>,
     isolation_level: i8,
+    /// The protocol the application asked for.
     group_protocol: GroupProtocol,
+    /// The protocol the member runs: set at construction for an explicit
+    /// choice, at the first join for [`GroupProtocol::Auto`], and never
+    /// changed afterwards.
+    resolved_protocol: OnceLock<GroupProtocol>,
+    /// Why the next classic `JoinGroup` is sent (KIP-800), taken by it.
+    rejoin_reason: Mutex<Option<Cow<'static, str>>>,
     /// KIP-848 server-side assignor, sent with every full heartbeat.
     server_assignor: Option<String>,
     /// Partitions the consumer currently owns, reported in the JoinGroup
@@ -293,7 +356,9 @@ impl GroupCoordinator {
             group_instance_id: None,
             client_rack: None,
             isolation_level: 0,
-            group_protocol: GroupProtocol::Classic,
+            group_protocol: GroupProtocol::Auto,
+            resolved_protocol: OnceLock::new(),
+            rejoin_reason: Mutex::new(None),
             server_assignor: None,
             owned: Mutex::new(HashMap::new()),
             member_epoch: Arc::new(AtomicI32::new(0)),
@@ -341,11 +406,20 @@ impl GroupCoordinator {
         self
     }
 
-    /// Set the group protocol. Selecting the classic protocol emits the
-    /// KIP-1274 deprecation warning, once per process.
+    /// Set the group protocol. An explicit protocol is resolved at once;
+    /// choosing the classic one emits the KIP-1274 deprecation warning, once
+    /// per process. [`GroupProtocol::Auto`] resolves at the first join.
     pub(crate) fn with_group_protocol(mut self, protocol: GroupProtocol) -> Self {
-        if protocol == GroupProtocol::Classic {
-            warn_classic_protocol_deprecated();
+        self.resolved_protocol = OnceLock::new();
+        match protocol {
+            GroupProtocol::Classic => {
+                warn_classic_protocol_deprecated();
+                let _ = self.resolved_protocol.set(GroupProtocol::Classic);
+            }
+            GroupProtocol::Consumer => {
+                let _ = self.resolved_protocol.set(GroupProtocol::Consumer);
+            }
+            GroupProtocol::Auto => {}
         }
         self.group_protocol = protocol;
         self
@@ -362,9 +436,94 @@ impl GroupCoordinator {
         !self.is_consumer_protocol() && self.negotiated_strategy().is_cooperative()
     }
 
-    /// Whether the consumer uses the KIP-848 consumer group protocol.
+    /// The protocol the application asked for.
+    pub(crate) fn requested_protocol(&self) -> GroupProtocol {
+        self.group_protocol
+    }
+
+    /// The protocol the member runs, once resolved: `Classic` or `Consumer`.
+    pub(crate) fn resolved_protocol(&self) -> Option<GroupProtocol> {
+        self.resolved_protocol.get().copied()
+    }
+
+    /// Whether the member runs the KIP-848 consumer group protocol. `false`
+    /// while [`GroupProtocol::Auto`] has not resolved.
     pub(crate) fn is_consumer_protocol(&self) -> bool {
-        self.group_protocol == GroupProtocol::Consumer
+        self.resolved_protocol() == Some(GroupProtocol::Consumer)
+    }
+
+    /// Whether the member runs the classic protocol. `false` while
+    /// [`GroupProtocol::Auto`] has not resolved.
+    pub(crate) fn is_classic_protocol(&self) -> bool {
+        self.resolved_protocol() == Some(GroupProtocol::Classic)
+    }
+
+    /// Resolve [`GroupProtocol::Auto`] from the coordinator connection's
+    /// handshake, once for the member's life. Returns the resolved protocol,
+    /// or `None` when the coordinator cannot be reached yet: the next poll
+    /// tries again.
+    pub(crate) async fn resolve_protocol(&self) -> Result<Option<GroupProtocol>> {
+        if let Some(protocol) = self.resolved_protocol() {
+            return Ok(Some(protocol));
+        }
+        let conn = match self.get_coordinator_connection().await {
+            Ok(conn) => conn,
+            Err(error) if is_coordinator_retriable(&error) || error.is_retriable() => {
+                debug!(
+                    group = %self.group_id,
+                    "GroupProtocol::Auto waits for the coordinator: {error}"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let heartbeat = conn.negotiate_api_version(
+            ApiKey::ConsumerGroupHeartbeat,
+            CONSUMER_GROUP_HEARTBEAT_MAX,
+            CONSUMER_GROUP_HEARTBEAT_MIN,
+        );
+        let group_version = conn.broker_features().finalized_level("group.version");
+        let (protocol, reason) = choose_protocol(heartbeat, group_version);
+        let protocol = *self.resolved_protocol.get_or_init(|| protocol);
+        info!(
+            group = %self.group_id,
+            protocol = ?protocol,
+            coordinator = %conn.address(),
+            "GroupProtocol::Auto chose the {} protocol: {reason}",
+            if protocol == GroupProtocol::Consumer { "consumer (KIP-848)" } else { "classic" },
+        );
+        debug!(
+            group = %self.group_id,
+            "{}",
+            if protocol == GroupProtocol::Consumer {
+                "partition_assignment_strategy, session_timeout and heartbeat_interval do not \
+                 apply to the consumer protocol: the coordinator assigns and sets the session"
+            } else {
+                "group_remote_assignor does not apply to the classic protocol: the group \
+                 leader assigns with partition_assignment_strategy"
+            }
+        );
+        Ok(Some(protocol))
+    }
+
+    // ── KIP-800 reasons ─────────────────────────────────────────────────
+
+    /// Record why the member has to rejoin; the next classic `JoinGroup`
+    /// carries it (KIP-800). A later cause replaces an earlier one.
+    pub(crate) fn note_rejoin_reason(&self, reason: impl Into<Cow<'static, str>>) {
+        *self.rejoin_reason.lock() = Some(reason.into());
+    }
+
+    /// The reason the next `JoinGroup` carries, consumed. A member with no
+    /// recorded cause is joining for the first time or after a reset.
+    pub(crate) fn take_join_reason(&self) -> String {
+        let reason = self.rejoin_reason.lock().take();
+        let reason = reason.unwrap_or(Cow::Borrowed(if self.inner.read().member_id.is_empty() {
+            "joining the group"
+        } else {
+            "rejoining the group"
+        }));
+        truncate_reason(&reason)
     }
 
     pub(crate) fn group_id(&self) -> &str {
@@ -417,6 +576,7 @@ impl GroupCoordinator {
     /// rejoins on this poll.
     pub(crate) fn rejoin_after_expiry(&self) {
         self.poll_tracker.reset();
+        self.note_rejoin_reason(POLL_TIMEOUT_REASON);
         self.member_epoch.store(0, Ordering::Release);
         self.inner.write().state = GroupState::Unjoined;
     }
@@ -458,6 +618,7 @@ impl GroupCoordinator {
                 self.reset_for_kip848_fencing();
             } else {
                 self.reset_member_identity();
+                self.note_rejoin_reason("the coordinator no longer knows this member");
                 self.inner.write().state = GroupState::Unjoined;
             }
         }
@@ -484,7 +645,7 @@ impl GroupCoordinator {
                 self.stop_heartbeat_task();
                 self.inner.write().state = GroupState::PreparingRebalance;
             } else {
-                self.request_rejoin();
+                self.request_rejoin("the subscription changed");
             }
         }
     }
@@ -534,14 +695,16 @@ impl GroupCoordinator {
     }
 
     /// Ask for a rejoin on the next poll, keeping the heartbeat task running.
-    pub(crate) fn request_rejoin(&self) {
+    /// `reason` travels in the `JoinGroup` (KIP-800).
+    pub(crate) fn request_rejoin(&self, reason: impl Into<Cow<'static, str>>) {
+        self.note_rejoin_reason(reason);
         self.inner.write().state = GroupState::PreparingRebalance;
     }
 
     /// Whether this member has to (re)join the group.
     pub(crate) fn needs_rejoin(&self) -> bool {
         if self.heartbeat.take_rebalance_needed() && !self.is_consumer_protocol() {
-            self.inner.write().state = GroupState::PreparingRebalance;
+            self.request_rejoin("the coordinator started a rebalance");
         }
         // The subscription changed while the last join was in flight: that
         // join carried the old topics, so the coordinator must be told again.
@@ -556,7 +719,7 @@ impl GroupCoordinator {
             if self.is_consumer_protocol() {
                 self.stop_heartbeat_task();
             }
-            self.inner.write().state = GroupState::PreparingRebalance;
+            self.request_rejoin("the subscription changed during the last join");
         }
         matches!(
             self.inner.read().state,
@@ -676,7 +839,10 @@ impl GroupCoordinator {
                 self.group_id, old_id, find_response.node_id
             );
             self.reset_member_identity();
-            self.inner.write().state = GroupState::PreparingRebalance;
+            self.request_rejoin(format!(
+                "the group coordinator moved from node {old_id} to node {}",
+                find_response.node_id
+            ));
         }
 
         info!(
@@ -943,7 +1109,10 @@ impl GroupCoordinator {
                         | ErrorCode::StaleMemberEpoch
                 ) {
                     if !self.is_consumer_protocol() {
-                        self.request_rejoin();
+                        self.request_rejoin(format!(
+                            "an offset commit failed with {:?}",
+                            partition.error_code
+                        ));
                     }
                     return Err(KrafkaError::broker(
                         partition.error_code,
@@ -1120,7 +1289,10 @@ impl GroupCoordinator {
                     | ErrorCode::FencedMemberEpoch
             ) && !self.is_consumer_protocol()
             {
-                self.request_rejoin();
+                self.request_rejoin(format!(
+                    "an offset fetch failed with {:?}",
+                    offset_response.error_code
+                ));
             }
             return Err(KrafkaError::broker(
                 offset_response.error_code,
@@ -1158,8 +1330,8 @@ impl GroupCoordinator {
     // ── leaving ─────────────────────────────────────────────────────────
 
     /// Leave the group the default way: see [`leave_group_with`](Self::leave_group_with).
-    pub(crate) async fn leave_group(&self) -> Result<()> {
-        self.leave_group_with(GroupMembershipOperation::Default)
+    pub(crate) async fn leave_group(&self, reason: &'static str) -> Result<()> {
+        self.leave_group_with(GroupMembershipOperation::Default, reason)
             .await
     }
 
@@ -1171,8 +1343,13 @@ impl GroupCoordinator {
     /// timeout so a restart reclaims it. Under KIP-848 a static member leaves
     /// with epoch -2, which keeps the reservation in the same way.
     /// `LeaveGroup` makes every member leave (classic `LeaveGroup`, KIP-848
-    /// epoch -1); `RemainInGroup` sends nothing.
-    pub(crate) async fn leave_group_with(&self, operation: GroupMembershipOperation) -> Result<()> {
+    /// epoch -1); `RemainInGroup` sends nothing. A classic `LeaveGroup`
+    /// carries `reason` (KIP-800).
+    pub(crate) async fn leave_group_with(
+        &self,
+        operation: GroupMembershipOperation,
+        reason: &'static str,
+    ) -> Result<()> {
         self.membership_epoch.fetch_add(1, Ordering::AcqRel);
         self.clear_pending_rebalance();
 
@@ -1235,7 +1412,7 @@ impl GroupCoordinator {
             members: vec![LeaveGroupMember {
                 member_id: member_id.clone(),
                 group_instance_id: self.group_instance_id.clone(),
-                reason: None,
+                reason: Some(truncate_reason(reason)),
             }],
         };
 

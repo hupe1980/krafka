@@ -210,9 +210,8 @@ reason = "Keyless records stick to a partition for batch_size bytes and then swi
 [[kip]]
 id = "KIP-800"
 title = "Add reason to JoinGroupRequest and LeaveGroupRequest"
-status = "partial"
+status = "implemented"
 evidence = ["api:JoinGroup@8", "api:LeaveGroup@5"]
-reason = "JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null."
 
 [[kip]]
 id = "KIP-836"
@@ -224,7 +223,7 @@ evidence = ["api:DescribeQuorum@1", "symbol:krafka::admin::QuorumReplica"]
 id = "KIP-848"
 title = "The next generation of the consumer rebalance protocol"
 status = "implemented"
-evidence = ["api:ConsumerGroupHeartbeat@0", "api:ConsumerGroupDescribe@0", "api:OffsetCommit@9", "symbol:krafka::consumer::GroupProtocol::Consumer", "symbol:krafka::admin::ConsumerGroupDescription"]
+evidence = ["api:ConsumerGroupHeartbeat@0", "api:ConsumerGroupDescribe@0", "api:OffsetCommit@9", "symbol:krafka::consumer::GroupProtocol::Consumer", "symbol:krafka::consumer::GroupProtocol::Auto", "symbol:krafka::admin::ConsumerGroupDescription"]
 
 [[kip]]
 id = "KIP-853"
@@ -424,7 +423,7 @@ id = "KIP-1274"
 title = "Deprecate and remove support for the classic rebalance protocol in KafkaConsumer"
 status = "implemented"
 evidence = ["symbol:krafka::consumer::GroupProtocol::Classic", "symbol:krafka::consumer::GroupProtocol::Consumer"]
-reason = "As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process."
+reason = "As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it."
 
 [[kip]]
 id = "KIP-1288"

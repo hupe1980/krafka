@@ -75,7 +75,7 @@ one. Where they differ, the table lists both values.
 |---|---|---|
 | `group.id` | the argument of `kafka.consumer(group)`; `kafka.consumer_without_group()` for a consumer that assigns its own partitions and commits nothing | — |
 | `group.instance.id` | `group_instance_id(id)` | unset, same |
-| `group.protocol` | `group_protocol(GroupProtocol::Classic \| GroupProtocol::Consumer)`; `group.remote.assignor` is `group_remote_assignor(name)` | `classic`, same |
+| `group.protocol` | `group_protocol(GroupProtocol::Classic \| GroupProtocol::Consumer)`, or `GroupProtocol::Auto` to choose by what the coordinator serves; `group.remote.assignor` is `group_remote_assignor(name)` | `classic` → `Auto` (consumer protocol on Kafka 4.0+, classic on 3.9) |
 | `auto.offset.reset` | `auto_offset_reset(AutoOffsetReset::Earliest \| Latest \| None)`; `error` is `AutoOffsetReset::None` | `largest`, same (`Latest`) |
 | `enable.auto.commit` | `enable_auto_commit(bool)`. Auto-commit writes each partition's position: the offset after the last record handed to the application | `true`, same |
 | `auto.commit.interval.ms` | `auto_commit_interval(Duration)` | 5 s, same |

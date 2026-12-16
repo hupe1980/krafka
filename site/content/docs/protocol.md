@@ -91,17 +91,17 @@ The tested images below do not establish compatibility with hosted services.
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
 |---|---|---|---|---|---|---|---|---|
-| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
-| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
-| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
-| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
-| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
-| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
-| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
-| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
-| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-15 |
-| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-15 |
-| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-15 |
+| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
+| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
 <!-- broker-evidence:end -->
 
 The [shared test](https://github.com/hupe1980/krafka/blob/main/tests/support/broker_contract.rs)
@@ -292,9 +292,9 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-734 | Improve AdminClient.listOffsets to return timestamp and offset for the record with the largest timestamp | implemented | `ListOffsets` v7+, `OffsetSpec::MaxTimestamp` |  |
 | KIP-768 | Extend SASL/OAUTHBEARER with support for OIDC | implemented | feature `oauth-oidc`, `auth::OidcTokenProvider`, `ClientCredentials::Secret` |  |
 | KIP-794 | Strictly uniform sticky partitioner | partial | `ProducerBuilder::batch_size` | Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms). |
-| KIP-800 | Add reason to JoinGroupRequest and LeaveGroupRequest | partial | `JoinGroup` v8+, `LeaveGroup` v5+ | JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null. |
+| KIP-800 | Add reason to JoinGroupRequest and LeaveGroupRequest | implemented | `JoinGroup` v8+, `LeaveGroup` v5+ |  |
 | KIP-836 | Expose replication information of the cluster metadata | implemented | `DescribeQuorum` v1+, `admin::QuorumReplica` |  |
-| KIP-848 | The next generation of the consumer rebalance protocol | implemented | `ConsumerGroupHeartbeat` v0+, `ConsumerGroupDescribe` v0+, `OffsetCommit` v9+, `GroupProtocol::Consumer`, `admin::ConsumerGroupDescription` |  |
+| KIP-848 | The next generation of the consumer rebalance protocol | implemented | `ConsumerGroupHeartbeat` v0+, `ConsumerGroupDescribe` v0+, `OffsetCommit` v9+, `GroupProtocol::Consumer`, `GroupProtocol::Auto`, `admin::ConsumerGroupDescription` |  |
 | KIP-853 | KRaft controller membership changes | partial | `DescribeQuorum` v2+, `Fetch` v17+, `admin::QuorumNode` | Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented. |
 | KIP-890 | Transactions server-side defense | implemented | `Produce` v12+, `EndTxn` v5+, `InitProducerId` v5+, `AddOffsetsToTxn` v4+, `TxnOffsetCommit` v5+, `producer::TransactionVersion` |  |
 | KIP-899 | Allow producer and consumer clients to rebootstrap | implemented | `krafka::MetadataRecoveryStrategy`, `Kafka::rebootstrap`, `KafkaBuilder::metadata_recovery_strategy` |  |
@@ -326,7 +326,7 @@ not resolve, or if this table is edited by hand. Tracked against
 | KIP-1226 | Share partition lag persistence and retrieval | implemented | `DescribeShareGroupOffsets` v1+, `admin::SharePartitionOffset` |  |
 | KIP-1242 | Detection and handling of misrouted connections | partial | `ApiVersions` v5+ | New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap. |
 | KIP-1258 | Add support for OAuth client assertion to client_credentials grant type | implemented | feature `oauth-oidc`, `auth::AssertionSource`, `ClientCredentials::Assertion` |  |
-| KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process. |
+| KIP-1274 | Deprecate and remove support for the classic rebalance protocol in KafkaConsumer | implemented | `GroupProtocol::Classic`, `GroupProtocol::Consumer` | As of Kafka 4.3 the client part is a deprecation warning when the classic protocol is used, which krafka emits once per process when GroupProtocol::Classic is chosen explicitly. The default, GroupProtocol::Auto, runs the consumer protocol where the coordinator serves it. |
 | KIP-1288 | SSL certificate hot reload | implemented | `Kafka::refresh_tls`, `KafkaBuilder::tls_reload_interval` |  |
 <!-- /generated -->
 
@@ -341,7 +341,6 @@ not resolve, or if this table is edited by hand. Tracked against
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
 - **KIP-525 Return topic metadata and configs in CreateTopics response**, partly — CreateTopics v5+ is negotiated, but create_topics returns only per-topic success, so the partition count, replication factor and configs in the response are not surfaced.
 - **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
-- **KIP-800 Add reason to JoinGroupRequest and LeaveGroupRequest**, partly — JoinGroup v8 and LeaveGroup v5 are negotiated, but the reason field is always sent as null.
 - **KIP-853 KRaft controller membership changes**, partly — Quorum membership can be described, but the AddRaftVoter and RemoveRaftVoter admin RPCs are not implemented.
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - **KIP-1242 Detection and handling of misrouted connections**, partly — New pooled connections send known cluster and node IDs. REBOOTSTRAP_REQUIRED from ApiVersions does not trigger a rebootstrap.

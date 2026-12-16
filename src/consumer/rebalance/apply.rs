@@ -14,7 +14,7 @@ use tracing::{Instrument, debug, warn};
 use crate::PartitionId;
 use crate::consumer::group::{GroupCoordinator, MemberAssignment, is_coordinator_retriable};
 use crate::consumer::state::{PartitionKey, SubscriptionKind};
-use crate::consumer::{Consumer, TopicPartition};
+use crate::consumer::{Consumer, GroupProtocol, TopicPartition};
 use crate::error::{ErrorCode, KrafkaError, Result};
 
 /// How an assignment change reaches this member.
@@ -75,6 +75,19 @@ impl Consumer {
 
         if !self.state.lock().has_subscription() {
             return Ok(false);
+        }
+
+        // `GroupProtocol::Auto` chooses at the first join, once.
+        let Some(protocol) = coordinator.resolve_protocol().await? else {
+            return Ok(false);
+        };
+        if protocol == GroupProtocol::Classic && coordinator.subscribed_regex().is_some() {
+            return Err(KrafkaError::illegal_state(format!(
+                "a broker-side subscription pattern needs the KIP-848 consumer protocol, but \
+                 the coordinator of group '{}' serves only the classic protocol; use \
+                 `subscribe_pattern` for client-side matching",
+                coordinator.group_id()
+            )));
         }
 
         if coordinator.is_consumer_protocol() {
@@ -171,11 +184,11 @@ impl Consumer {
                     group = coordinator.group_id(),
                     "Join failed, retrying: {error}"
                 );
-                coordinator.request_rejoin();
+                coordinator.request_rejoin(join_failure_reason(&error));
                 Ok(())
             }
             Err(error) => {
-                coordinator.request_rejoin();
+                coordinator.request_rejoin(join_failure_reason(&error));
                 Err(error)
             }
         }
@@ -258,7 +271,7 @@ impl Consumer {
         if protocol == Protocol::Cooperative && !revoked.is_empty() {
             // The partitions given up go to their new owner in a follow-up
             // round, which the next poll starts.
-            coordinator.request_rejoin();
+            coordinator.request_rejoin("cooperative rebalance: assigning the revoked partitions");
         }
         debug!(
             ?protocol,
@@ -508,5 +521,13 @@ impl Consumer {
             map.entry(topic.clone()).or_default().push(*partition);
         }
         map
+    }
+}
+
+/// The KIP-800 reason for the join that follows a failed one.
+fn join_failure_reason(error: &KrafkaError) -> String {
+    match error {
+        KrafkaError::Broker { code, .. } => format!("the last join failed with {code:?}"),
+        _ => "the last join failed".to_string(),
     }
 }

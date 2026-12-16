@@ -961,6 +961,10 @@ pub struct ClusterState {
     /// a real hazard, and each was covered only by a test that re-implemented
     /// the condition.
     pub api_version_overrides: HashMap<ApiKey, (i16, i16)>,
+    /// Per-node ranges that replace the cluster-wide advertisement on one
+    /// broker; `None` hides the API there. A rolling upgrade is a cluster
+    /// whose brokers advertise different versions.
+    pub node_api_version_overrides: HashMap<(i32, ApiKey), Option<(i16, i16)>>,
     /// The release whose recorded API versions clip what `ApiVersions`
     /// advertises ([`super::FakeBroker::emulate`]).
     pub emulated: Option<super::KafkaVersion>,
@@ -1070,6 +1074,7 @@ impl ClusterState {
             finalized_features: HashMap::new(),
             finalized_features_epoch: 0,
             api_version_overrides: HashMap::new(),
+            node_api_version_overrides: HashMap::new(),
             emulated: None,
             share_session_closes: Vec::new(),
             list_offsets_lookups: Vec::new(),

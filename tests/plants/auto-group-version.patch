@@ -1,0 +1,11 @@
+--- a/src/consumer/group/mod.rs
++++ b/src/consumer/group/mod.rs
+@@ -106,7 +106,7 @@
+                 .to_string(),
+         ),
+         (Some(_), None) => (
+-            GroupProtocol::Classic,
++            GroupProtocol::Consumer,
+             "the cluster reports no finalized group.version".to_string(),
+         ),
+         (Some(_), Some(level)) if level < 1 => (

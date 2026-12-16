@@ -216,20 +216,15 @@ impl ConsumerBuilder {
 
     /// Select the consumer group protocol.
     ///
-    /// [`GroupProtocol::Consumer`](super::GroupProtocol::Consumer) — the
-    /// KIP-848 protocol, where the coordinator computes assignments
-    /// server-side and `ConsumerGroupHeartbeat` is the sole membership channel
-    /// — is the **recommended** choice. It has been production ready since
-    /// Apache Kafka 4.0.
-    ///
-    /// [`GroupProtocol::Classic`](super::GroupProtocol::Classic) remains the
-    /// default so that upgrading krafka is never itself a protocol migration,
-    /// but Apache Kafka 4.3 has begun deprecating it (KIP-1274) and krafka
-    /// logs a one-time warning when a group starts on it.
+    /// The default, [`GroupProtocol::Auto`](super::GroupProtocol::Auto),
+    /// runs the KIP-848 consumer protocol where the group coordinator serves
+    /// it (Kafka 4.0+) and the classic protocol where it does not. Pin
+    /// [`GroupProtocol::Classic`](super::GroupProtocol::Classic) or
+    /// [`GroupProtocol::Consumer`](super::GroupProtocol::Consumer) to remove
+    /// the choice.
     ///
     /// On a cluster without `ConsumerGroupHeartbeat`, `GroupProtocol::Consumer`
-    /// fails the first poll with `UnknownApiVersion` naming
-    /// `GroupProtocol::Classic`.
+    /// fails the first poll with `UnknownApiVersion`.
     pub fn group_protocol(mut self, protocol: super::GroupProtocol) -> Self {
         self.config.group_protocol = protocol;
         self
@@ -237,10 +232,12 @@ impl ConsumerBuilder {
 
     /// Name the server-side assignor the coordinator uses for this member
     /// (`group.remote.assignor`); Apache Kafka brokers ship `uniform` and
-    /// `range`. Applies only to
-    /// [`GroupProtocol::Consumer`](super::GroupProtocol::Consumer):
-    /// [`build`](Self::build) rejects it with the classic protocol. Without
-    /// it the broker's default assignor is used.
+    /// `range`. Applies only to the consumer protocol:
+    /// [`build`](Self::build) rejects it with
+    /// [`GroupProtocol::Classic`](super::GroupProtocol::Classic), and a member
+    /// that [`GroupProtocol::Auto`](super::GroupProtocol::Auto) puts on the
+    /// classic protocol ignores it. Without it the broker's default assignor
+    /// is used.
     ///
     /// A name the broker does not know fails the join with a non-retriable
     /// `UNSUPPORTED_ASSIGNOR` error naming it.

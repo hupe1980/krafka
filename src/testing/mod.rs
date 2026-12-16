@@ -45,11 +45,15 @@
 //! # }
 //! ```
 //!
-//! [`Fault`] narrows a fault to a topic, partition, group, node or predicate
-//! and its [`FaultHandle`] counts the hits. [`FakeBroker::add_node`],
-//! [`FakeBroker::remove_node`] and [`FakeBroker::shuffle_leaders`] change the
-//! cluster under a running client, and [`FakeBroker::emulate`] makes it
-//! advertise what Kafka 3.9 or 4.0 does.
+//! [`Fault`](crate::testing::Fault) narrows a fault to a topic, partition,
+//! group, node or predicate and its
+//! [`FaultHandle`](crate::testing::FaultHandle) counts the hits.
+//! [`add_node`](crate::testing::FakeBroker::add_node),
+//! [`remove_node`](crate::testing::FakeBroker::remove_node) and
+//! [`shuffle_leaders`](crate::testing::FakeBroker::shuffle_leaders) change the
+//! cluster under a running client, and
+//! [`emulate`](crate::testing::FakeBroker::emulate) makes it advertise what
+//! Kafka 3.9 or 4.0 does.
 //!
 //! # What the defaults cover
 //!
@@ -1328,6 +1332,29 @@ impl FakeBroker {
             .insert(api_key, (min_version, max_version));
     }
 
+    /// Advertise `api_key` over `range` on broker `node_id` alone, or hide it
+    /// there with `None`; the other brokers keep the cluster-wide range.
+    ///
+    /// A cluster mid-way through a rolling upgrade has brokers that advertise
+    /// different versions. A connection reads the range in its handshake, so
+    /// this applies to connections opened afterwards.
+    ///
+    /// ```rust,no_run
+    /// # use krafka::testing::{ApiKey, FakeBroker};
+    /// # async fn example() -> krafka::Result<()> {
+    /// let broker = FakeBroker::start_cluster(3).await?;
+    /// // Node 2 predates the KIP-848 consumer protocol.
+    /// broker.set_node_api_versions(2, ApiKey::ConsumerGroupHeartbeat, None);
+    /// # Ok(()) }
+    /// ```
+    pub fn set_node_api_versions(&self, node_id: i32, api_key: ApiKey, range: Option<(i16, i16)>) {
+        self.shared
+            .cluster
+            .lock()
+            .node_api_version_overrides
+            .insert((node_id, api_key), range);
+    }
+
     /// Advertise the API versions a real Kafka release does.
     ///
     /// Each API is advertised over the range the release's recorded
@@ -1370,6 +1397,28 @@ impl FakeBroker {
             .finalized_features
             .get(feature)
             .copied()
+    }
+
+    /// Finalize `feature` at `level` (KIP-584), as `UpdateFeatures` would; 0
+    /// removes it. Connections opened afterwards see it in their handshake.
+    ///
+    /// ```rust,no_run
+    /// # use krafka::testing::FakeBroker;
+    /// # async fn example() -> krafka::Result<()> {
+    /// let broker = FakeBroker::start().await?;
+    /// broker.set_finalized_feature("group.version", 1); // a Kafka 4.x cluster
+    /// # Ok(()) }
+    /// ```
+    pub fn set_finalized_feature(&self, feature: &str, level: i16) {
+        let mut cluster = self.shared.cluster.lock();
+        if level == 0 {
+            cluster.finalized_features.remove(feature);
+        } else {
+            cluster
+                .finalized_features
+                .insert(feature.to_string(), level);
+        }
+        cluster.finalized_features_epoch += 1;
     }
 
     /// Committed offset for a group's topic-partition, if any.

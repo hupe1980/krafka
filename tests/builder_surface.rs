@@ -175,6 +175,9 @@ fn the_consumer_builder_carries_consumer_settings() {
         let _ = |i: &str| make().group_instance_id(i);
         let _ = |r: &str| make().client_rack(r);
         let _ = |a: &str| make().group_remote_assignor(a);
+        let _ = |p: krafka::consumer::GroupProtocol| make().group_protocol(p);
+        let _ = make().group_protocol(krafka::consumer::GroupProtocol::Auto);
+        let _ = |c: &Consumer| -> Option<krafka::consumer::GroupProtocol> { c.group_protocol() };
         let _ = || make().interceptor(Noop);
         let _ = || make().key_deserializer(Identity);
         let _ = |d: Arc<dyn krafka::serdes::Deserializer>| make().value_deserializer(d);

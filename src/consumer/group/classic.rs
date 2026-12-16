@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 use super::heartbeat::HeartbeatCommand;
 use super::{
     COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, GroupCoordinator, GroupState, MemberAssignment,
-    is_coordinator_retriable,
+    POLL_TIMEOUT_REASON, is_coordinator_retriable,
 };
 use crate::PartitionId;
 use crate::consumer::assignor::{self, MemberSubscription};
@@ -209,7 +209,7 @@ impl GroupCoordinator {
                     metadata: metadata.clone(),
                 })
                 .collect(),
-            reason: None,
+            reason: Some(self.take_join_reason()),
         };
 
         debug!(
@@ -569,7 +569,7 @@ impl GroupCoordinator {
                                 );
                             }
                             heartbeat.stop();
-                            if let Err(e) = coordinator.leave_group().await {
+                            if let Err(e) = coordinator.leave_group(POLL_TIMEOUT_REASON).await {
                                 debug!(
                                     "LeaveGroup after max_poll_interval expiry failed for \
                                      group '{}': {}; the session will lapse instead",

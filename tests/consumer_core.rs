@@ -506,7 +506,20 @@ async fn classic_expiry_reports_the_loss_once_and_rejoins() {
 // ── KIP-848 poll-interval enforcement ────────────────────
 
 async fn stall(protocol: GroupProtocol, heartbeat: ApiKey, group: &str) {
+    stall_on(protocol, None, heartbeat, group).await;
+}
+
+/// [`stall`] on a cluster that finalized `group_version`.
+async fn stall_on(
+    protocol: GroupProtocol,
+    group_version: Option<i16>,
+    heartbeat: ApiKey,
+    group: &str,
+) {
     let broker = FakeBroker::start().await.unwrap();
+    if let Some(level) = group_version {
+        broker.set_finalized_feature("group.version", level);
+    }
     broker.create_topic("events", 2);
     let events = Events::default();
     let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
@@ -568,6 +581,24 @@ async fn a_stalled_kip848_member_leaves_and_rejoins() {
 #[tokio::test]
 async fn a_stalled_classic_member_leaves_and_rejoins() {
     stall(GroupProtocol::Classic, ApiKey::Heartbeat, "g-c1-classic").await;
+}
+
+#[tokio::test]
+async fn a_stalled_auto_member_leaves_and_rejoins_on_either_protocol() {
+    stall_on(
+        GroupProtocol::Auto,
+        None,
+        ApiKey::Heartbeat,
+        "g-c1-auto-classic",
+    )
+    .await;
+    stall_on(
+        GroupProtocol::Auto,
+        Some(1),
+        ApiKey::ConsumerGroupHeartbeat,
+        "g-c1-auto-consumer",
+    )
+    .await;
 }
 
 /// A consumer that polls within the interval never leaves (negative
@@ -1171,4 +1202,245 @@ async fn group_members_never_share_a_partition_through_node_churn() {
     }
     assert!(step > 5, "every churn step ran");
     assert_eq!(seen.len(), produced, "every record is consumed");
+}
+
+// ── GroupProtocol::Auto ─────────────────────────────────────────────────
+
+/// What the coordinator (node 1) advertises for `ConsumerGroupHeartbeat`;
+/// the other node advertises the opposite, so a choice made from the wrong
+/// broker shows.
+#[derive(Debug, Clone, Copy)]
+enum Heartbeat {
+    Absent,
+    V0Only,
+    V1,
+}
+
+async fn auto_member(broker: &FakeBroker, group: &str) -> Consumer {
+    krafka::Kafka::builder(broker.bootstrap_servers())
+        .request_timeout(T)
+        .connect_timeout(T)
+        .connect()
+        .await
+        .unwrap()
+        .consumer(group)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Resolve `GroupProtocol::Auto` against a two-node cluster whose
+/// coordinator advertises `heartbeat` and whose cluster finalized
+/// `group_version`, and return the choice once the member owns the topic.
+async fn auto_resolves(heartbeat: Heartbeat, group_version: Option<i16>) -> GroupProtocol {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    let group = format!("auto-{heartbeat:?}-{group_version:?}");
+    broker.create_topic("auto", 2);
+    broker.set_group_coordinator(&group, 1);
+    if let Some(level) = group_version {
+        broker.set_finalized_feature("group.version", level);
+    }
+    match heartbeat {
+        Heartbeat::Absent => {
+            broker.set_node_api_versions(1, ApiKey::ConsumerGroupHeartbeat, None);
+        }
+        Heartbeat::V0Only => {
+            broker.set_node_api_versions(1, ApiKey::ConsumerGroupHeartbeat, Some((0, 0)));
+            broker.set_node_api_versions(0, ApiKey::ConsumerGroupHeartbeat, Some((0, 1)));
+        }
+        Heartbeat::V1 => broker.set_node_api_versions(0, ApiKey::ConsumerGroupHeartbeat, None),
+    }
+
+    let consumer = auto_member(&broker, &group).await;
+    assert_eq!(
+        consumer.group_protocol(),
+        None,
+        "Auto has not chosen before the first join"
+    );
+    consumer.subscribe(["auto"]).await.unwrap();
+    wait_assigned(&consumer).await;
+    let chosen = consumer
+        .group_protocol()
+        .expect("Auto chose at the first join");
+
+    // The choice ran its protocol, on the coordinator, and only its protocol.
+    let (ran, other) = match chosen {
+        GroupProtocol::Consumer => (ApiKey::ConsumerGroupHeartbeat, ApiKey::JoinGroup),
+        _ => (ApiKey::JoinGroup, ApiKey::ConsumerGroupHeartbeat),
+    };
+    assert_eq!(
+        broker.request_nodes(ran).first(),
+        Some(&1),
+        "{ran:?} goes to the coordinator"
+    );
+    assert_eq!(
+        broker.request_count(other),
+        0,
+        "no {other:?} under {chosen:?}"
+    );
+
+    // Resolution reads the coordinator connection's handshake: on the
+    // connection that carried the first group request, only the
+    // ApiVersions handshake (a ceiling probe and its retry) came before it.
+    let requests = broker.requests();
+    let first = requests.iter().find(|r| r.api_key == ran).unwrap();
+    let before: Vec<ApiKey> = requests
+        .iter()
+        .filter(|r| r.connection == first.connection && r.sequence < first.sequence)
+        .map(|r| r.api_key)
+        .collect();
+    assert!(
+        !before.is_empty() && before.iter().all(|k| *k == ApiKey::ApiVersions),
+        "Auto sends no request of its own: {before:?}"
+    );
+    consumer.close().await.unwrap();
+    chosen
+}
+
+#[tokio::test]
+async fn auto_chooses_the_consumer_protocol_where_the_coordinator_serves_it() {
+    assert_eq!(
+        auto_resolves(Heartbeat::V1, Some(1)).await,
+        GroupProtocol::Consumer
+    );
+}
+
+#[tokio::test]
+async fn auto_chooses_classic_where_the_coordinator_lacks_consumer_group_heartbeat() {
+    assert_eq!(
+        auto_resolves(Heartbeat::Absent, Some(1)).await,
+        GroupProtocol::Classic
+    );
+}
+
+#[tokio::test]
+async fn auto_chooses_classic_on_the_pre_4_0_preview() {
+    assert_eq!(
+        auto_resolves(Heartbeat::V0Only, Some(1)).await,
+        GroupProtocol::Classic
+    );
+}
+
+#[tokio::test]
+async fn auto_chooses_classic_without_a_finalized_group_version() {
+    assert_eq!(
+        auto_resolves(Heartbeat::V1, None).await,
+        GroupProtocol::Classic
+    );
+}
+
+/// Explicit protocols report themselves before any join and keep today's
+/// behaviour.
+#[tokio::test]
+async fn an_explicit_protocol_is_reported_before_the_first_join() {
+    let broker = FakeBroker::start().await.unwrap();
+    for protocol in [GroupProtocol::Classic, GroupProtocol::Consumer] {
+        let consumer = krafka::Kafka::builder(broker.bootstrap_servers())
+            .connect()
+            .await
+            .unwrap()
+            .consumer("explicit")
+            .group_protocol(protocol)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(consumer.group_protocol(), Some(protocol));
+    }
+    let groupless = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(groupless.group_protocol(), None);
+}
+
+/// A broker-side pattern needs the consumer protocol: under Auto it is
+/// accepted at subscribe and fails the join when the coordinator serves only
+/// classic, naming the client-side alternative.
+#[tokio::test]
+async fn a_broker_pattern_fails_the_join_when_auto_chooses_classic() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("pat", 1);
+    let consumer = auto_member(&broker, "auto-pattern").await;
+    consumer
+        .subscribe_broker_pattern(krafka::consumer::SubscriptionPattern::new("pa.*").unwrap())
+        .await
+        .unwrap();
+    let error = consumer.poll(Duration::from_millis(200)).await.unwrap_err();
+    assert!(error.to_string().contains("subscribe_pattern"), "{error}");
+    assert_eq!(consumer.group_protocol(), Some(GroupProtocol::Classic));
+    assert_eq!(
+        broker.request_count(ApiKey::JoinGroup),
+        0,
+        "no classic join with a broker pattern"
+    );
+}
+
+/// Two Auto members on a cluster that serves the consumer protocol never
+/// deliver the same partition at once while the second one joins. (The fake
+/// broker's classic coordinator holds one member at a time; classic
+/// ownership is covered by the stall tests above and the simulation.)
+#[tokio::test]
+async fn auto_members_on_the_consumer_protocol_never_share_a_partition() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.set_finalized_feature("group.version", 1);
+    broker.create_topic("share", 4);
+    produce(&broker, "share", 40).await;
+    let a = auto_member(&broker, "auto-share").await;
+    a.subscribe(["share"]).await.unwrap();
+    wait_assigned(&a).await;
+    let b = auto_member(&broker, "auto-share").await;
+    b.subscribe(["share"]).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (ra, rb) = tokio::join!(
+            a.poll(Duration::from_millis(100)),
+            b.poll(Duration::from_millis(100))
+        );
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let owned_a = a
+            .assignment()
+            .await
+            .get("share")
+            .cloned()
+            .unwrap_or_default();
+        let owned_b = b
+            .assignment()
+            .await
+            .get("share")
+            .cloned()
+            .unwrap_or_default();
+        for record in &ra {
+            assert!(
+                owned_a.contains(&record.partition),
+                "a delivered an unowned partition"
+            );
+        }
+        for record in &rb {
+            assert!(
+                owned_b.contains(&record.partition),
+                "b delivered an unowned partition"
+            );
+        }
+        assert!(
+            owned_a.iter().all(|p| !owned_b.contains(p)),
+            "partition owned by both members: {owned_a:?} / {owned_b:?}"
+        );
+        if !owned_a.is_empty() && !owned_b.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second member never got a partition"
+        );
+    }
+    assert_eq!(a.group_protocol(), Some(GroupProtocol::Consumer));
+    assert_eq!(b.group_protocol(), Some(GroupProtocol::Consumer));
+    a.close().await.unwrap();
+    b.close().await.unwrap();
 }

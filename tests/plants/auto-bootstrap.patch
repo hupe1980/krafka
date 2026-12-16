@@ -1,0 +1,11 @@
+--- a/src/consumer/group/mod.rs
++++ b/src/consumer/group/mod.rs
+@@ -465,7 +465,7 @@
+         if let Some(protocol) = self.resolved_protocol() {
+             return Ok(Some(protocol));
+         }
+-        let conn = match self.get_coordinator_connection().await {
++        let conn = match self.get_any_connection().await {
+             Ok(conn) => conn,
+             Err(error) if is_coordinator_retriable(&error) || error.is_retriable() => {
+                 debug!(

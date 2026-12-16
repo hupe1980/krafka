@@ -22,6 +22,10 @@ not a complete record.
 - `FakeBroker::clear_hooks` is `clear_faults`. `on`, `on_once` and `on_times`
   return a `FaultHandle`.
 
+- Consumer groups default to `GroupProtocol::Auto`: the KIP-848 consumer
+  protocol where the coordinator serves it (Kafka 4.0+), classic otherwise.
+  Keep classic with `.group_protocol(GroupProtocol::Classic)`.
+
 ### Added
 
 - Exchange a workload JWT for an access token with the jwt-bearer grant
@@ -37,6 +41,10 @@ not a complete record.
   cluster at runtime. `FakeBroker::emulate(KafkaVersion)` advertises the API
   versions recorded from Kafka 3.9.0 or 4.0.0.
 
+- `Consumer::group_protocol()` reports the protocol a consumer runs.
+- Classic `JoinGroup` and `LeaveGroup` tell the broker why (KIP-800).
+- `FakeBroker::set_node_api_versions` and `set_finalized_feature`.
+
 ### Fixed
 
 - A failed token or AWS credential refresh no longer fails a connection while
@@ -46,6 +54,9 @@ not a complete record.
 
 - A consumer refreshes metadata when a partition leader cannot be reached, so
   a decommissioned broker no longer stalls its partitions until metadata ages.
+- A consumer-protocol member whose coordinator stops serving
+  `ConsumerGroupHeartbeat` now fails with its partitions released instead of
+  retrying forever.
 
 ## [0.35.0] — 2026-12-16
 

@@ -7,6 +7,30 @@ weight = 22
 slug_id = "upgrading"
 +++
 
+## From 0.35
+
+### Consumer group protocol
+
+A consumer with a group now defaults to `GroupProtocol::Auto`: the KIP-848
+consumer protocol where the group coordinator serves it (Kafka 4.0+ with
+`group.version` 1), classic otherwise. On 3.9 nothing changes. On 4.x a
+running classic group converts online as its members restart, and back if
+you roll back. To keep the classic protocol everywhere:
+
+```rust,compile
+use krafka::consumer::GroupProtocol;
+
+let consumer = kafka
+    .consumer("my-group")
+    .group_protocol(GroupProtocol::Classic)
+    .build()
+    .await?;
+```
+
+`group_remote_assignor` is accepted with the default and ignored when the
+coordinator serves only classic. Exhaustive matches on `GroupProtocol` need
+an `Auto` arm. `Consumer::group_protocol()` reports the protocol in use.
+
 ## From 0.34
 
 Run `cargo add krafka@0.35` and keep the features your service uses.

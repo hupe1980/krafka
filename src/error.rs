@@ -447,6 +447,21 @@ impl KrafkaError {
         )
     }
 
+    /// The coordinator no longer serves the consumer protocol that
+    /// `GroupProtocol::Auto` chose for a member.
+    #[cold]
+    pub(crate) fn kip848_lost_under_auto(group_id: &str) -> Self {
+        Self::protocol_kind(
+            ProtocolErrorKind::UnknownApiVersion,
+            format!(
+                "the coordinator of group '{group_id}' no longer serves the KIP-848 consumer \
+                 protocol (ConsumerGroupHeartbeat v1+) that GroupProtocol::Auto chose when this \
+                 consumer joined. A consumer keeps its group protocol for life: build a new \
+                 consumer to choose again, or pin `.group_protocol(GroupProtocol::Classic)`"
+            ),
+        )
+    }
+
     /// The broker cannot serve one of the share-group APIs (KIP-932).
     #[cold]
     pub(crate) fn share_groups_unsupported(api: crate::protocol::ApiKey) -> Self {

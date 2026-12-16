@@ -569,6 +569,7 @@ async fn a_group_coordinator_move_is_rediscovered_on_the_new_broker() {
         .await
         .expect("consumer should connect")
         .consumer("analytics")
+        .group_protocol(crate::consumer::GroupProtocol::Classic)
         .build()
         .await
         .expect("consumer should connect");
@@ -5458,6 +5459,7 @@ async fn not_coordinator_on_join_is_retried_after_rediscovery() {
         .await
         .expect("consumer should connect")
         .consumer("analytics")
+        .group_protocol(crate::consumer::GroupProtocol::Classic)
         .build()
         .await
         .expect("consumer should connect");
@@ -5563,6 +5565,7 @@ async fn describing_a_classic_group_reports_what_its_member_owns() {
         .expect("consumer should connect")
         .consumer("reporting")
         .client_rack("us-east-1a")
+        .group_protocol(crate::consumer::GroupProtocol::Classic)
         .build()
         .await
         .expect("consumer should connect");
@@ -5636,6 +5639,7 @@ async fn describing_a_group_whose_members_all_left_reports_it_as_empty() {
         .await
         .expect("consumer should connect")
         .consumer("departed")
+        .group_protocol(crate::consumer::GroupProtocol::Classic)
         .build()
         .await
         .expect("consumer should connect");

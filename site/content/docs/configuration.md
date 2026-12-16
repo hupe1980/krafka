@@ -200,8 +200,8 @@ partitions and commits nothing.
 | `heartbeat_interval` | Duration | `3s` | Heartbeat interval; must be below `session_timeout` |
 | `max_poll_interval` | Duration | `5m` | Max time between `poll()` calls, and the rebalance timeout. **Enforced**: exceeding it leaves the group so the partitions are reassigned; the next `poll()` reports the loss and rejoins. |
 | `isolation_level` | IsolationLevel | `ReadUncommitted` | Transaction isolation |
-| `group_protocol` | GroupProtocol | `Classic` | Group protocol: `Classic` or `Consumer` (KIP-848) |
-| `group_remote_assignor` | String | none | Server-side assignor for `GroupProtocol::Consumer` (`group.remote.assignor`), e.g. `uniform` or `range`; rejected with `Classic` |
+| `group_protocol` | GroupProtocol | `Auto` | Group protocol: `Auto` (the consumer protocol where the coordinator serves it, Kafka 4.0+, else classic; chosen once per consumer), `Classic` or `Consumer` (KIP-848) |
+| `group_remote_assignor` | String | none | Server-side assignor for the consumer protocol (`group.remote.assignor`), e.g. `uniform` or `range`; rejected with `Classic`, ignored when `Auto` chooses classic |
 | `partition_assignment_strategies` | `Vec<PartitionAssignmentStrategy>` | `[Range, CooperativeSticky]` | Preference-ordered assignor list, advertised in JoinGroup (`partition.assignment.strategy`). The Java default; it lets a group move from eager to cooperative in one rolling bounce. `partition_assignment_strategy` sets a single one. |
 | `client_rack` | String | none | Rack for closest-replica fetching (KIP-392) |
 | `lag_staleness_threshold` | Duration | `60s` | Watermarks older than this are reported stale by `lag()` |

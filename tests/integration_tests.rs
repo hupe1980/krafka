@@ -4477,3 +4477,452 @@ async fn broker_contract_plaintext() {
     )
     .await;
 }
+
+// ── GroupProtocol::Auto ─────────────────────────────────────────────────
+
+/// Whether the broker under test is Kafka 4.0 or later.
+fn kafka_4_or_later() -> bool {
+    !std::env::var("KAFKA_VERSION")
+        .unwrap_or_else(|_| "3.9.0".to_string())
+        .starts_with("3.")
+}
+
+/// The default `GroupProtocol::Auto` runs the consumer protocol on Kafka
+/// 4.0+ and the classic protocol on 3.9, and consumes everything either way.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_auto_chooses_the_protocol_the_broker_serves() {
+    use krafka::admin::GroupType;
+    use krafka::consumer::{AutoOffsetReset, GroupProtocol};
+
+    const RECORDS: usize = 10_000;
+    let bootstrap_servers = kafka();
+    let topic = "auto-protocol";
+    let group = "auto-protocol-group";
+    create_topic(&bootstrap_servers, topic, 4).await;
+    let values: Vec<String> = (0..RECORDS).map(|i| format!("v{i}")).collect();
+    produce_values(&bootstrap_servers, topic, &values).await;
+
+    let kafka = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .unwrap();
+    let consumer = kafka
+        .consumer(group)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe([topic]).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while seen.len() < RECORDS && tokio::time::Instant::now() < deadline {
+        for record in consumer.poll(Duration::from_millis(500)).await.unwrap() {
+            seen.insert((record.partition, record.offset));
+        }
+    }
+    assert_eq!(seen.len(), RECORDS, "every record is consumed");
+    let expected = if kafka_4_or_later() {
+        GroupProtocol::Consumer
+    } else {
+        GroupProtocol::Classic
+    };
+    assert_eq!(consumer.group_protocol(), Some(expected));
+    let described = kafka
+        .admin()
+        .describe_consumer_groups([group], Default::default())
+        .await
+        .unwrap();
+    let group_type = described[group].as_ref().unwrap().group_type.clone();
+    eprintln!(
+        "[auto] Kafka {}: chose {expected:?}, group type {group_type:?}, {RECORDS} records",
+        std::env::var("KAFKA_VERSION").unwrap_or_else(|_| "3.9.0".to_string())
+    );
+    assert_eq!(
+        group_type,
+        if expected == GroupProtocol::Consumer {
+            GroupType::Consumer
+        } else {
+            GroupType::Classic
+        }
+    );
+    consumer.close().await.unwrap();
+}
+
+/// One ownership change seen by a member's rebalance listener.
+#[derive(Debug, Clone)]
+struct OwnershipEvent {
+    member: String,
+    partition: i32,
+    assigned: bool,
+    at: std::time::Instant,
+}
+
+type OwnershipLog = std::sync::Arc<std::sync::Mutex<Vec<OwnershipEvent>>>;
+
+struct OwnershipListener {
+    member: String,
+    log: OwnershipLog,
+}
+
+impl OwnershipListener {
+    fn record(&self, partitions: &[krafka::consumer::TopicPartition], assigned: bool) {
+        let at = std::time::Instant::now();
+        let mut log = self.log.lock().unwrap();
+        for tp in partitions {
+            log.push(OwnershipEvent {
+                member: self.member.clone(),
+                partition: tp.partition,
+                assigned,
+                at,
+            });
+        }
+    }
+}
+
+impl krafka::consumer::ConsumerRebalanceListener for OwnershipListener {
+    async fn on_partitions_assigned(&self, partitions: &[krafka::consumer::TopicPartition]) {
+        self.record(partitions, true);
+    }
+    async fn on_partitions_revoked(&self, partitions: &[krafka::consumer::TopicPartition]) {
+        self.record(partitions, false);
+    }
+    async fn on_partitions_lost(&self, partitions: &[krafka::consumer::TopicPartition]) {
+        self.record(partitions, false);
+    }
+}
+
+/// A running group member: polls, checks every record is from a partition
+/// it owns, commits after each non-empty poll, and closes on `stop`.
+struct Member {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Option<krafka::consumer::GroupProtocol>>,
+}
+
+fn start_member(
+    bootstrap_servers: &str,
+    group: &'static str,
+    topic: &'static str,
+    name: String,
+    protocol: krafka::consumer::GroupProtocol,
+    log: OwnershipLog,
+    delivered: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i32, i64)>>>,
+) -> Member {
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let bootstrap_servers = bootstrap_servers.to_string();
+    let task = tokio::spawn(async move {
+        let consumer = krafka::Kafka::builder(&bootstrap_servers)
+            .connect()
+            .await
+            .unwrap()
+            .consumer(group)
+            .group_protocol(protocol)
+            .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
+            .enable_auto_commit(false)
+            .rebalance_listener(OwnershipListener {
+                member: name.clone(),
+                log,
+            })
+            .build()
+            .await
+            .unwrap();
+        consumer.subscribe([topic]).await.unwrap();
+        while !*stopped.borrow_and_update() {
+            let records = consumer.poll(Duration::from_millis(200)).await.unwrap();
+            let owned = consumer
+                .assignment()
+                .await
+                .get(topic)
+                .cloned()
+                .unwrap_or_default();
+            for record in &records {
+                assert!(
+                    owned.contains(&record.partition),
+                    "{name} delivered partition {} it does not own ({owned:?})",
+                    record.partition
+                );
+                delivered
+                    .lock()
+                    .unwrap()
+                    .insert((record.partition, record.offset));
+            }
+            if !records.is_empty()
+                && let Err(error) = consumer.commit().await
+            {
+                eprintln!("[upgrade] {name}: commit failed during a rebalance: {error}");
+            }
+        }
+        let chosen = consumer.group_protocol();
+        consumer.close().await.unwrap();
+        chosen
+    });
+    Member { stop, task }
+}
+
+impl Member {
+    async fn stop(self) -> Option<krafka::consumer::GroupProtocol> {
+        self.stop.send(true).unwrap();
+        self.task.await.unwrap()
+    }
+}
+
+/// No two members' ownership intervals of one partition overlap.
+fn assert_no_overlapping_ownership(log: &[OwnershipEvent]) {
+    let mut intervals: HashMap<i32, Vec<(String, std::time::Instant, std::time::Instant)>> =
+        HashMap::new();
+    let mut open: HashMap<(String, i32), std::time::Instant> = HashMap::new();
+    let end = std::time::Instant::now();
+    for event in log {
+        let key = (event.member.clone(), event.partition);
+        if event.assigned {
+            open.insert(key, event.at);
+        } else if let Some(start) = open.remove(&key) {
+            intervals.entry(event.partition).or_default().push((
+                event.member.clone(),
+                start,
+                event.at,
+            ));
+        }
+    }
+    for ((member, partition), start) in open {
+        intervals
+            .entry(partition)
+            .or_default()
+            .push((member, start, end));
+    }
+    for (partition, spans) in &intervals {
+        for (i, (m1, s1, e1)) in spans.iter().enumerate() {
+            for (m2, s2, e2) in &spans[i + 1..] {
+                assert!(
+                    m1 == m2 || e1 <= s2 || e2 <= s1,
+                    "partition {partition} owned by {m1} and {m2} at once"
+                );
+            }
+        }
+    }
+}
+
+/// Roll a live classic group to `GroupProtocol::Auto` one member at a time
+/// under produce load, then roll it back to classic: the broker converts the
+/// group both ways, no partition is owned by two members at once, committed
+/// offsets never move backwards, and every record is delivered.
+///
+/// Kafka 4.0+ only. Runs `KRAFKA_UPGRADE_RUNS` times (default 1).
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_online_upgrade_from_classic_to_auto_and_back() {
+    use krafka::admin::GroupType;
+    use krafka::consumer::GroupProtocol;
+
+    if !kafka_4_or_later() {
+        eprintln!("[upgrade] skipped: online conversion needs Kafka 4.0+");
+        return;
+    }
+    let runs: usize = std::env::var("KRAFKA_UPGRADE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let bootstrap_servers = kafka();
+    let kafka = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .unwrap();
+    let admin = kafka.admin();
+    let producer = kafka.producer().build().await.unwrap();
+
+    for run in 0..runs {
+        let topic: &'static str = Box::leak(format!("upgrade-{run}").into_boxed_str());
+        let group: &'static str = Box::leak(format!("upgrade-group-{run}").into_boxed_str());
+        create_topic(&bootstrap_servers, topic, 6).await;
+        let log = OwnershipLog::default();
+        let delivered =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let start = |name: String, protocol| {
+            start_member(
+                &bootstrap_servers,
+                group,
+                topic,
+                name,
+                protocol,
+                log.clone(),
+                delivered.clone(),
+            )
+        };
+        let group_type = || async {
+            admin
+                .describe_consumer_groups([group], Default::default())
+                .await
+                .unwrap()[group]
+                .as_ref()
+                .unwrap()
+                .group_type
+                .clone()
+        };
+        let mut committed: HashMap<i32, i64> = HashMap::new();
+        let mut produced = 0usize;
+        // Produce a slice and check commits never moved backwards.
+        let step = async |produced: &mut usize, committed: &mut HashMap<i32, i64>| {
+            for _ in 0..200 {
+                let _ = producer
+                    .send(krafka::Record::new(
+                        topic,
+                        bytes::Bytes::from(format!("r{produced}")),
+                    ))
+                    .await
+                    .unwrap();
+                *produced += 1;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let offsets = admin
+                .list_consumer_group_offsets(group, Default::default())
+                .await
+                .unwrap();
+            for (tp, offset) in offsets {
+                if let Some(offset) = offset.ok().and_then(|o| o.offset) {
+                    let previous = committed.insert(tp.partition, offset).unwrap_or(-1);
+                    assert!(
+                        offset >= previous,
+                        "committed offset of partition {} moved back: {previous} -> {offset}",
+                        tp.partition
+                    );
+                }
+            }
+        };
+
+        let mut members: Vec<Member> = (0..3)
+            .map(|i| start(format!("classic-{i}"), GroupProtocol::Classic))
+            .collect();
+        step(&mut produced, &mut committed).await;
+        assert_eq!(group_type().await, GroupType::Classic);
+
+        for i in 0..3 {
+            let old = members.remove(0);
+            assert_eq!(old.stop().await, Some(GroupProtocol::Classic));
+            members.push(start(format!("auto-{i}"), GroupProtocol::Auto));
+            step(&mut produced, &mut committed).await;
+        }
+        assert_eq!(
+            group_type().await,
+            GroupType::Consumer,
+            "the group converted"
+        );
+
+        for i in 0..3 {
+            let old = members.remove(0);
+            assert_eq!(old.stop().await, Some(GroupProtocol::Consumer));
+            members.push(start(format!("rollback-{i}"), GroupProtocol::Classic));
+            step(&mut produced, &mut committed).await;
+        }
+        assert_eq!(
+            group_type().await,
+            GroupType::Classic,
+            "the group converted back"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while delivered.lock().unwrap().len() < produced && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if delivered.lock().unwrap().len() < produced {
+            let got: Vec<i32> = delivered.lock().unwrap().iter().map(|(p, _)| *p).collect();
+            let mut per_partition: HashMap<i32, usize> = HashMap::new();
+            for p in got {
+                *per_partition.entry(p).or_default() += 1;
+            }
+            let description = admin
+                .describe_consumer_groups([group], Default::default())
+                .await
+                .unwrap();
+            eprintln!(
+                "[upgrade] stuck: delivered per partition {per_partition:?}; group {:#?}; \
+                 ownership log {:#?}",
+                description[group],
+                log.lock().unwrap()
+            );
+        }
+        for member in members {
+            member.stop().await;
+        }
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            produced,
+            "every record delivered"
+        );
+        assert_no_overlapping_ownership(&log.lock().unwrap());
+        eprintln!(
+            "[upgrade] run {}/{runs}: {produced} records, {} ownership events, no overlap, \
+             commits monotone, classic -> consumer -> classic",
+            run + 1,
+            log.lock().unwrap().len()
+        );
+    }
+    producer.close().await.unwrap();
+}
+
+/// Classic `JoinGroup` and `LeaveGroup` carry a reason the broker logs
+/// (KIP-800).
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_join_and_leave_reasons_reach_the_broker() {
+    use krafka::consumer::{AutoOffsetReset, GroupProtocol};
+
+    let bootstrap_servers = kafka();
+    create_topic(&bootstrap_servers, "reasons", 1).await;
+    let consumer = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .unwrap()
+        .consumer("reasons-group")
+        .group_protocol(GroupProtocol::Classic)
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.subscribe(["reasons"]).await.unwrap();
+    for _ in 0..20 {
+        consumer.poll(Duration::from_millis(500)).await.unwrap();
+        if !consumer.assignment().await.is_empty() {
+            break;
+        }
+    }
+    consumer.close().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let ids = std::process::Command::new("docker")
+        .args([
+            "ps",
+            "-q",
+            "--filter",
+            "label=krafka.test-suite=integration_tests",
+        ])
+        .output()
+        .unwrap();
+    let id = String::from_utf8_lossy(&ids.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let logs = std::process::Command::new("docker")
+        .args(["logs", &id])
+        .output()
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&logs.stdout),
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("reasons-group"))
+        .collect();
+    for reason in ["joining the group", "the consumer is being closed"] {
+        if let Some(line) = lines.iter().find(|l| l.contains(reason)) {
+            eprintln!("[reasons] {line}");
+        }
+        assert!(
+            lines.iter().any(|l| l.contains(reason)),
+            "the broker log names {reason:?}:\n{}",
+            lines.join("\n")
+        );
+    }
+}
