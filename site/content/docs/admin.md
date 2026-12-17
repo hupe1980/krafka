@@ -1,6 +1,6 @@
 +++
 title = "Admin Client"
-description = "Manage Kafka from Rust: create and describe topics without auto-creation, partitions, configs, ACLs, quotas, group offsets, transactions and the KRaft quorum."
+description = "Kafka admin client for Rust: create topics without auto-creation, check topic permissions, manage configs, ACLs, quotas, group offsets and the KRaft quorum."
 weight = 60
 
 [extra]
@@ -237,6 +237,37 @@ for (name, result) in &described {
     }
 }
 ```
+
+### Checking permissions
+
+Ask for the operations your principal may perform on a topic. A read-only check
+can then confirm that a pipeline may write without producing a record:
+
+```rust,compile
+use krafka::admin::{AclOperation, DescribeTopicsOptions};
+
+let topic = admin
+    .describe_topic(
+        "orders",
+        DescribeTopicsOptions::default().include_authorized_operations(true),
+    )
+    .await?;
+match topic.authorized_operations {
+    Some(ops) if ops.contains(AclOperation::Write) => println!("orders: writable"),
+    Some(ops) => eprintln!("orders: no WRITE, only {ops:?}"),
+    None => eprintln!("orders: the broker did not report operations"),
+}
+```
+
+The answer comes from DescribeTopicPartitions or, on brokers without it such as
+Redpanda v26.2, from Metadata v8+. `None` means the operations were not reported, not
+that they were denied. A broker without an authorizer reports every operation.
+The set covers the topic's ACLs only: a transactional producer also needs WRITE
+on its transactional ID.
+
+`describe_cluster`, `describe_consumer_groups`, `describe_share_groups` and
+`describe_streams_groups` take the same `include_authorized_operations` option
+and return the same `Option<AclOperations>`.
 
 ### Adding partitions
 

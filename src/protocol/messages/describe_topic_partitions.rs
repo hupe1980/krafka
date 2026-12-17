@@ -103,8 +103,8 @@ pub struct DescribeTopicPartitionsTopic {
     pub is_internal: bool,
     /// Partitions.
     pub partitions: Vec<DescribeTopicPartitionsPartition>,
-    /// Authorized operations bitfield.
-    pub topic_authorized_operations: i32,
+    /// Authorized operations, when reported.
+    pub topic_authorized_operations: Option<super::AclOperations>,
 }
 
 /// DescribeTopicPartitions response (API Key 75). Flexible from v0.
@@ -246,7 +246,7 @@ impl DescribeTopicPartitionsResponse {
                 });
             }
 
-            let topic_authorized_operations = i32::decode(buf)?;
+            let topic_authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?;
 
             topics.push(DescribeTopicPartitionsTopic {
@@ -403,7 +403,8 @@ mod tests {
         varint::encode_unsigned_varint(0, &mut buf); // last_known_elr: null
         varint::encode_unsigned_varint(1, &mut buf); // offline_replicas: empty
         put_tagged_fields(&mut buf); // partition tagged fields
-        buf.put_i32(0); // topic_authorized_operations
+        // WRITE plus the reserved UNKNOWN, ANY and ALL bits and an unknown code 20.
+        buf.put_i32(0b111 | (1 << 4) | (1 << 20)); // topic_authorized_operations
         put_tagged_fields(&mut buf); // topic tagged fields
         buf.put_i8(-1); // null cursor presence byte
         put_tagged_fields(&mut buf); // top-level tagged fields
@@ -413,6 +414,12 @@ mod tests {
         assert_eq!(resp.topics.len(), 1);
         let t = &resp.topics[0];
         assert!(t.error_code.is_ok());
+        assert_eq!(
+            t.topic_authorized_operations
+                .map(|ops| ops.iter().collect::<Vec<_>>()),
+            Some(vec![crate::protocol::AclOperation::Write]),
+            "only known operations are members"
+        );
         assert_eq!(t.name.as_deref(), Some("tp"));
         assert!(!t.is_internal);
         assert_eq!(t.partitions.len(), 1);

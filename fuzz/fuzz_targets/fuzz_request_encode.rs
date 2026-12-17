@@ -157,6 +157,7 @@ fuzz_target!(|data: &[u8]| {
             let req = MetadataRequest {
                 topics: if g.bool() { Some(topics) } else { None },
                 allow_auto_topic_creation: g.bool(),
+                include_topic_authorized_operations: g.bool(),
             };
             enc!(g, ver_byte, req, 1, 13);
         }

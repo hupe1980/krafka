@@ -10,7 +10,8 @@
 //! - transactions: Redpanda does not implement KIP-890 transaction version 2,
 //!   so the TV probe must land on **TV1** and the explicit
 //!   `AddPartitionsToTxn` path must work end to end
-//! - admin: create/list/delete topics, describe cluster
+//! - admin: create/list/delete topics, describe a topic with its authorized
+//!   operations through Metadata, describe cluster
 //! - consumer close: the fetch-session close must be answered, so closing a
 //!   consumer does not wedge a connection shared through one `Kafka` handle
 //!
@@ -314,6 +315,26 @@ async fn redpanda_admin_topic_lifecycle() {
         .await
         .expect("Failed to list topics");
     assert!(topics.iter().any(|t| t == topic), "Topic not in list");
+
+    // Redpanda has no DescribeTopicPartitions: the operations come from
+    // Metadata v8+, and only when asked.
+    let plain = admin
+        .describe_topic(topic, Default::default())
+        .await
+        .expect("Failed to describe topic");
+    assert_eq!(plain.partitions.len(), 3);
+    assert_eq!(plain.authorized_operations, None, "not asked");
+    let asked = admin
+        .describe_topic(
+            topic,
+            krafka::admin::DescribeTopicsOptions::default().include_authorized_operations(true),
+        )
+        .await
+        .expect("Failed to describe topic with operations");
+    let ops = asked
+        .authorized_operations
+        .expect("Redpanda reports operations");
+    assert!(ops.contains(krafka::admin::AclOperation::Write), "{ops:?}");
 
     let cluster = admin
         .describe_cluster(Default::default())

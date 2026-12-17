@@ -97,8 +97,8 @@ pub struct DescribedGroup {
     pub protocol_data: String,
     /// Group members.
     pub members: Vec<DescribeGroupMember>,
-    /// Authorized operations bitfield (v3+, -2147483648 when not requested).
-    pub authorized_operations: i32,
+    /// Authorized operations (v3+), when reported.
+    pub authorized_operations: Option<super::AclOperations>,
 }
 
 /// DescribeGroups response.
@@ -152,7 +152,7 @@ impl DescribeGroupsResponse {
                 protocol_type,
                 protocol_data,
                 members,
-                authorized_operations: i32::MIN,
+                authorized_operations: None,
             });
         }
 
@@ -195,7 +195,7 @@ impl DescribeGroupsResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
 
             groups.push(DescribedGroup {
                 error_code,
@@ -249,7 +249,7 @@ impl DescribeGroupsResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
 
             groups.push(DescribedGroup {
                 error_code,
@@ -312,7 +312,7 @@ impl DescribeGroupsResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?;
 
             groups.push(DescribedGroup {
@@ -379,7 +379,7 @@ impl DescribeGroupsResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?;
 
             groups.push(DescribedGroup {
@@ -554,7 +554,16 @@ mod tests {
         assert_eq!(resp.throttle_time_ms, 10);
         assert_eq!(resp.groups.len(), 1);
         assert_eq!(resp.groups[0].group_id, "test-group");
-        assert_eq!(resp.groups[0].authorized_operations, 0x0000_001F);
+        assert_eq!(
+            resp.groups[0].authorized_operations,
+            super::super::AclOperations::from_wire(0x0000_001F)
+        );
+        assert!(
+            resp.groups[0]
+                .authorized_operations
+                .unwrap()
+                .contains(super::super::AclOperation::Read)
+        );
         assert_eq!(resp.groups[0].error_message, None);
     }
 
@@ -611,7 +620,7 @@ mod tests {
         );
         assert_eq!(resp.groups[0].members[0].client_id, "client-1");
         assert_eq!(resp.groups[0].members[0].client_host, "/10.0.0.1");
-        assert_eq!(resp.groups[0].authorized_operations, i32::MIN);
+        assert_eq!(resp.groups[0].authorized_operations, None);
     }
 
     #[test]
@@ -657,7 +666,10 @@ mod tests {
         assert_eq!(resp.groups[0].group_id, "grp");
         assert_eq!(resp.groups[0].group_state, "Empty");
         assert_eq!(resp.groups[0].error_message, None);
-        assert_eq!(resp.groups[0].authorized_operations, 0x0F);
+        assert_eq!(
+            resp.groups[0].authorized_operations,
+            super::super::AclOperations::from_wire(0x0F)
+        );
         assert!(resp.groups[0].members.is_empty());
     }
 

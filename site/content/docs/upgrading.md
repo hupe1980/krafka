@@ -1,12 +1,31 @@
 +++
-title = "Upgrading to 0.39"
-description = "Upgrade krafka: admin lookups that never create Kafka topics, describe_topic, metadata APIs and replacements for older Rust APIs, release by release."
+title = "Upgrading to 0.40"
+description = "Upgrade krafka release by release: typed authorized operations, admin lookups that never create Kafka topics, describe_topic and replaced Rust APIs."
 weight = 22
 
 [extra]
 slug_id = "upgrading"
 seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
+
+## From 0.39
+
+### Authorized operations are a typed set
+
+Every describe returns `authorized_operations: Option<AclOperations>` instead of
+a raw `i32`, and only when `include_authorized_operations(true)` is set.
+`describe_topics` gains that option, on DescribeTopicPartitions and Metadata.
+
+```rust,compile
+use krafka::admin::{AclOperation, DescribeTopicsOptions};
+
+let options = DescribeTopicsOptions::default().include_authorized_operations(true);
+let writable = admin
+    .describe_topic("orders", options)
+    .await?
+    .authorized_operations
+    .is_some_and(|ops| ops.contains(AclOperation::Write));
+```
 
 ## From 0.38
 

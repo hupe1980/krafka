@@ -145,6 +145,19 @@ A failed topic raises its error with the topic name first in the message; an exi
 is `BrokerError` with `code == 36`. `describe_topic` and `describe_topics` raise
 `UnknownTopicError` for a missing topic and never create it.
 
+Pass `include_authorized_operations=True` to learn what the principal may do:
+
+```python
+topic = await admin.describe_topic("orders", include_authorized_operations=True)
+if topic.authorized_operations is None:
+    print("not reported")
+elif "WRITE" in topic.authorized_operations:
+    print("writable")
+```
+
+`authorized_operations` is a `frozenset` of Kafka operation names, or `None` when the
+broker did not report them.
+
 ## Errors
 
 Every error derives from `krafka.KafkaError`, which carries `retriable` (the same call may

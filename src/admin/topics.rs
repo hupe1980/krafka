@@ -3,19 +3,18 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
-use crate::metadata::TopicInfo;
 use crate::protocol::{
     ApiKey, CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig, CreatableTopicResult,
     CreatePartitionsRequest, CreatePartitionsResponse, CreatePartitionsTopic, CreateTopicsRequest,
     CreateTopicsResponse, DeleteTopicState, DeleteTopicsRequest, DeleteTopicsResponse,
     DescribeTopicPartitionsCursor, DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse,
-    validate_topic_name, versions,
+    MetadataRequest, MetadataResponse, validate_topic_name, versions,
 };
 use crate::{BrokerId, PartitionId};
 
 use super::configs::DEFAULT_CONFIG_SOURCE;
 use super::driver::{Mode, Target, answer, exchange, negotiate};
-use super::{AdminClient, ConfigEntry, validate_topics};
+use super::{AclOperations, AdminClient, ConfigEntry, validate_topics};
 
 /// Partitions per `DescribeTopicPartitions` page.
 const RESPONSE_PARTITION_LIMIT: i32 = 2000;
@@ -211,7 +210,10 @@ admin_options! {
 
 admin_options! {
     /// Options for [`AdminClient::describe_topics`].
-    DescribeTopicsOptions {}
+    DescribeTopicsOptions {
+        /// Report each topic's [`authorized_operations`](TopicDescription::authorized_operations).
+        include_authorized_operations: bool,
+    }
 }
 
 /// What the controller reports for a created or validated topic
@@ -276,8 +278,10 @@ pub struct TopicDescription {
     pub is_internal: bool,
     /// Partitions, ordered by index.
     pub partitions: Vec<PartitionDescription>,
-    /// Authorized operations bitfield, when the broker reported one.
-    pub authorized_operations: Option<i32>,
+    /// Operations the principal may perform on the topic. `None` unless
+    /// [`include_authorized_operations`](DescribeTopicsOptions::include_authorized_operations)
+    /// was set and the broker reported them; `None` never means "denied".
+    pub authorized_operations: Option<AclOperations>,
 }
 
 /// A described partition.
@@ -301,32 +305,6 @@ pub struct PartitionDescription {
     pub eligible_leader_replicas: Option<Vec<BrokerId>>,
     /// Last known eligible leader replicas (KIP-966).
     pub last_known_elr: Option<Vec<BrokerId>>,
-}
-
-impl TopicDescription {
-    fn from_metadata(info: &TopicInfo) -> Self {
-        let mut partitions: Vec<PartitionDescription> = info
-            .partitions_iter()
-            .map(|p| PartitionDescription {
-                partition: p.partition,
-                leader: (p.leader >= 0).then_some(p.leader),
-                leader_epoch: (p.leader_epoch >= 0).then_some(p.leader_epoch),
-                replicas: p.replicas.clone(),
-                isr: p.isr.clone(),
-                offline_replicas: p.offline_replicas.clone(),
-                eligible_leader_replicas: None,
-                last_known_elr: None,
-            })
-            .collect();
-        partitions.sort_unstable_by_key(|p| p.partition);
-        Self {
-            name: info.name.clone(),
-            topic_id: info.topic_id,
-            is_internal: info.is_internal,
-            partitions,
-            authorized_operations: None,
-        }
-    }
 }
 
 /// Reject a request naming the same item twice.
@@ -589,6 +567,7 @@ impl AdminClient {
         names.sort_unstable();
         names.dedup();
         let call = self.call("DescribeTopics", Mode::Read, options.timeout)?;
+        let include = options.include_authorized_operations;
         Ok(call
             .fan_out(
                 names,
@@ -599,8 +578,10 @@ impl AdminClient {
                         versions::DESCRIBE_TOPIC_PARTITIONS_MAX,
                         versions::DESCRIBE_TOPIC_PARTITIONS_MIN,
                     ) {
-                        Some(version) => describe_topic_partitions(&conn, version, names).await,
-                        None => self.describe_topics_from_metadata(names).await,
+                        Some(version) => {
+                            describe_topic_partitions(&conn, version, names, include).await
+                        }
+                        None => describe_with_metadata(&conn, names, include).await,
                     }
                 },
             )
@@ -631,31 +612,71 @@ impl AdminClient {
                 ))
             })
     }
+}
 
-    /// Describe topics from a metadata fetch, for brokers without
-    /// `DescribeTopicPartitions`.
-    async fn describe_topics_from_metadata(
-        &self,
-        names: Vec<String>,
-    ) -> Result<Vec<(String, Result<TopicDescription>)>> {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.metadata.lookup(&refs).await?;
-        Ok(names
-            .into_iter()
-            .map(|name| {
-                let result = match self.metadata.topic_arc(&name) {
-                    Some(info) => Ok(TopicDescription::from_metadata(&info)),
-                    None => Err(KrafkaError::broker(
-                        self.metadata
-                            .topic_error(&name)
-                            .unwrap_or(ErrorCode::UnknownTopicOrPartition),
-                        format!("topic {name} is not in the cluster metadata"),
-                    )),
-                };
-                (name, result)
-            })
-            .collect())
-    }
+/// Describe `names` with one named Metadata request, for brokers without
+/// `DescribeTopicPartitions`. The request never creates a topic and the
+/// answer bypasses the shared metadata cache.
+async fn describe_with_metadata(
+    conn: &crate::network::BrokerConnection,
+    names: Vec<String>,
+    include: bool,
+) -> Result<Vec<(String, Result<TopicDescription>)>> {
+    let version = negotiate(
+        conn,
+        ApiKey::Metadata,
+        versions::METADATA_MIN,
+        versions::METADATA_MAX,
+    )?;
+    let mut request = MetadataRequest::for_topics(names.iter().map(String::as_str).collect());
+    request.include_topic_authorized_operations = include;
+    let response: MetadataResponse = exchange(conn, ApiKey::Metadata, version, &request).await?;
+    answer(response.error_code, None)?;
+
+    let mut described: HashMap<String, Result<TopicDescription>> = response
+        .topics
+        .into_iter()
+        .filter_map(|t| {
+            let name = t.name?;
+            let result = answer(t.error_code, None).map(|()| {
+                let mut partitions: Vec<PartitionDescription> = t
+                    .partitions
+                    .into_iter()
+                    .map(|p| PartitionDescription {
+                        partition: p.partition_index,
+                        leader: (p.error_code.is_ok() && p.leader_id >= 0).then_some(p.leader_id),
+                        leader_epoch: (p.leader_epoch >= 0).then_some(p.leader_epoch),
+                        replicas: p.replica_nodes,
+                        isr: p.isr_nodes,
+                        offline_replicas: p.offline_replicas,
+                        eligible_leader_replicas: None,
+                        last_known_elr: None,
+                    })
+                    .collect();
+                partitions.sort_unstable_by_key(|p| p.partition);
+                TopicDescription {
+                    name: name.clone(),
+                    topic_id: t.topic_id.unwrap_or_default(),
+                    is_internal: t.is_internal,
+                    partitions,
+                    authorized_operations: t.authorized_operations.filter(|_| include),
+                }
+            });
+            Some((name, result))
+        })
+        .collect();
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let result = described.remove(&name).unwrap_or_else(|| {
+                Err(KrafkaError::broker(
+                    ErrorCode::UnknownTopicOrPartition,
+                    format!("topic {name} was not described"),
+                ))
+            });
+            (name, result)
+        })
+        .collect())
 }
 
 /// Describe `names` with `DescribeTopicPartitions`, following the cursor
@@ -664,6 +685,7 @@ async fn describe_topic_partitions(
     conn: &crate::network::BrokerConnection,
     version: i16,
     names: Vec<String>,
+    include: bool,
 ) -> Result<Vec<(String, Result<TopicDescription>)>> {
     let mut described: HashMap<String, Result<TopicDescription>> = HashMap::new();
     let mut cursor: Option<DescribeTopicPartitionsCursor> = None;
@@ -695,8 +717,7 @@ async fn describe_topic_partitions(
                     topic_id: t.topic_id,
                     is_internal: t.is_internal,
                     partitions: Vec::new(),
-                    authorized_operations: (t.topic_authorized_operations != i32::MIN)
-                        .then_some(t.topic_authorized_operations),
+                    authorized_operations: t.topic_authorized_operations.filter(|_| include),
                 })
             });
             if let Ok(description) = entry {

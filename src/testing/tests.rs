@@ -2267,9 +2267,8 @@ async fn describe_streams_groups_decodes_topology_and_members() {
     );
 
     assert_eq!(
-        group.authorized_operations,
-        i32::MIN,
-        "authorized operations were not requested, so the sentinel is returned"
+        group.authorized_operations, None,
+        "authorized operations were not requested"
     );
 }
 
@@ -2418,7 +2417,7 @@ async fn describe_share_groups_reports_members_and_assignments() {
     assert_eq!(group.group_id, "described-share");
     assert_eq!(group.group_state, "Stable");
     assert_eq!(group.assignor_name, "simple");
-    assert_eq!(group.authorized_operations, i32::MIN);
+    assert_eq!(group.authorized_operations, None, "not requested");
     assert_eq!(group.members.len(), 2);
 
     let mut assigned: Vec<i32> = Vec::new();
@@ -2437,6 +2436,34 @@ async fn describe_share_groups_reports_members_and_assignments() {
 
     a.close().await.unwrap();
     b.close().await.unwrap();
+}
+
+/// A Metadata describe is answered from its own response: the handle's
+/// shared metadata never learns the topics it names.
+#[tokio::test]
+async fn metadata_describe_leaves_the_shared_view_alone() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("orders", 2);
+    broker.set_node_api_versions(0, ApiKey::DescribeTopicPartitions, None);
+    let client = crate::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap();
+    let admin = client.admin();
+
+    for include in [false, true] {
+        let options =
+            crate::admin::DescribeTopicsOptions::default().include_authorized_operations(include);
+        let orders = admin
+            .describe_topic("orders", options.clone())
+            .await
+            .unwrap();
+        assert_eq!(orders.partitions.len(), 2);
+        assert_eq!(orders.authorized_operations.is_some(), include);
+        assert!(admin.describe_topic("ordrs", options).await.is_err());
+    }
+    assert!(client.metadata().topic_arc("orders").is_none());
+    assert_eq!(client.metadata().topic_error("ordrs"), None);
 }
 
 /// A per-group error from the coordinator is that group's `Err`, not the

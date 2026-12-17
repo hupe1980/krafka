@@ -1,5 +1,6 @@
 //! Exercise the same observable contract on each Docker listener.
-use krafka::admin::NewTopic;
+use krafka::admin::{NewTopic, OffsetSpec};
+use krafka::consumer::TopicPartition;
 use krafka::consumer::{AutoOffsetReset, IsolationLevel};
 use krafka::{Kafka, KafkaBuilder, Record};
 use std::time::Duration;
@@ -53,7 +54,8 @@ async fn core_cases(client: &Kafka, topic: &str) {
     let _ = txn.send(Record::new(topic, "committed")).await.unwrap();
     txn.commit().await.unwrap();
     txn.close().await.unwrap();
-    // A non-transactional tail gives an exact next offset after the commit marker.
+    // The broker writes the commit marker after EndTxn returns, so the tail
+    // may land before or after it.
     let tail = producer.send(Record::new(topic, "tail")).await.unwrap();
     producer.close().await.unwrap();
 
@@ -86,9 +88,30 @@ async fn core_cases(client: &Kafka, topic: &str) {
         .await
         .unwrap();
     assert_eq!(offsets.len(), 1);
-    assert_eq!(
-        offsets.into_values().next().unwrap().unwrap().offset,
-        Some(tail.offset + 1)
+    let committed = offsets
+        .into_values()
+        .next()
+        .unwrap()
+        .unwrap()
+        .offset
+        .unwrap();
+    let end = admin
+        .list_offsets(
+            [(TopicPartition::new(topic, 0), OffsetSpec::Latest)],
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap()
+        .unwrap()
+        .offset;
+    // Past the tail, and past at most the markers that follow it.
+    assert!(
+        (tail.offset + 1..=end).contains(&committed),
+        "committed {committed}, tail {}, end {end}",
+        tail.offset
     );
     consumer.close().await.unwrap();
     admin.close().await.unwrap();

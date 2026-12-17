@@ -1,7 +1,7 @@
 use crate::protocol::decode_capacity;
 use bytes::{Buf, BufMut};
 
-use super::{VersionedDecode, VersionedEncode};
+use super::{AclOperations, VersionedDecode, VersionedEncode};
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::api::ApiKey;
 use crate::protocol::check_compact_array_len;
@@ -14,6 +14,8 @@ pub struct MetadataRequest {
     pub topics: Option<Vec<MetadataRequestTopic>>,
     /// Whether to allow auto topic creation (v4+).
     pub allow_auto_topic_creation: bool,
+    /// Whether to report each topic's authorized operations (v8+).
+    pub include_topic_authorized_operations: bool,
 }
 
 /// Topic in metadata request.
@@ -89,14 +91,12 @@ impl MetadataRequest {
         Ok(())
     }
 
-    /// Encode for version 8.
-    ///
-    /// Authorized-operations flags are always encoded as `false` because
-    /// `MetadataResponse` does not yet surface the results.
+    /// Encode for version 8. The cluster's operations come from
+    /// DescribeCluster, so `include_cluster_authorized_operations` is false.
     pub fn encode_v8(&self, buf: &mut impl BufMut) -> Result<()> {
         self.encode_v4(buf)?;
-        buf.put_u8(0); // include_cluster_authorized_operations — not yet surfaced
-        buf.put_u8(0); // include_topic_authorized_operations — not yet surfaced
+        buf.put_u8(0); // include_cluster_authorized_operations (v8-v10)
+        buf.put_u8(u8::from(self.include_topic_authorized_operations));
         Ok(())
     }
 
@@ -109,7 +109,7 @@ impl MetadataRequest {
         self.encode_topic_entries_flexible(buf, TopicIdMode::Omit)?;
         buf.put_u8(if self.allow_auto_topic_creation { 1 } else { 0 });
         buf.put_u8(0); // include_cluster_authorized_operations (v8-v10)
-        buf.put_u8(0); // include_topic_authorized_operations  (v8+)
+        buf.put_u8(u8::from(self.include_topic_authorized_operations));
         TaggedFields::default().try_encode(buf)?;
         Ok(())
     }
@@ -124,7 +124,7 @@ impl MetadataRequest {
         self.encode_topic_entries_flexible(buf, TopicIdMode::ForceZero)?;
         buf.put_u8(if self.allow_auto_topic_creation { 1 } else { 0 });
         buf.put_u8(0); // include_cluster_authorized_operations (v8-v10)
-        buf.put_u8(0); // include_topic_authorized_operations  (v8+)
+        buf.put_u8(u8::from(self.include_topic_authorized_operations));
         TaggedFields::default().try_encode(buf)?;
         Ok(())
     }
@@ -137,7 +137,7 @@ impl MetadataRequest {
         // v11: TopicId field present on wire but must be all zeros.
         self.encode_topic_entries_flexible(buf, TopicIdMode::ForceZero)?;
         buf.put_u8(if self.allow_auto_topic_creation { 1 } else { 0 });
-        buf.put_u8(0); // include_topic_authorized_operations (v8+)
+        buf.put_u8(u8::from(self.include_topic_authorized_operations));
         TaggedFields::default().try_encode(buf)?;
         Ok(())
     }
@@ -149,7 +149,7 @@ impl MetadataRequest {
     pub fn encode_v12(&self, buf: &mut impl BufMut) -> Result<()> {
         self.encode_topic_entries_flexible(buf, TopicIdMode::UseField)?;
         buf.put_u8(if self.allow_auto_topic_creation { 1 } else { 0 });
-        buf.put_u8(0); // include_topic_authorized_operations (v8+)
+        buf.put_u8(u8::from(self.include_topic_authorized_operations));
         TaggedFields::default().try_encode(buf)?;
         Ok(())
     }
@@ -270,6 +270,8 @@ pub struct MetadataTopicResponse {
     pub is_internal: bool,
     /// Partition metadata.
     pub partitions: Vec<MetadataPartitionResponse>,
+    /// Authorized operations (v8+), when requested and reported.
+    pub authorized_operations: Option<AclOperations>,
 }
 
 /// Partition metadata in response.
@@ -314,10 +316,9 @@ impl MetadataResponse {
 
     /// Decode from version 8.
     ///
-    /// v8 adds topic_authorized_operations and cluster_authorized_operations.
-    /// Both are read and discarded — the encoder always sends `false` for the
-    /// include flags, so brokers return the "not requested" sentinel (`i32::MIN`).
-    /// When authorized-operations support is added, plumb these into the response.
+    /// v8 adds topic_authorized_operations, kept per topic, and
+    /// cluster_authorized_operations, which is discarded: the client asks
+    /// DescribeCluster for the cluster's operations.
     pub fn decode_v8(buf: &mut impl Buf) -> Result<Self> {
         let resp = Self::decode_v3_plus::<MetadataTopicResponseV8>(buf)?;
         // cluster_authorized_operations — read and discard
@@ -726,6 +727,7 @@ impl Decode for MetadataTopicResponseV0 {
             topic_id: None,
             is_internal: false,
             partitions,
+            authorized_operations: None,
         }))
     }
 }
@@ -751,6 +753,7 @@ impl Decode for MetadataTopicResponseV1 {
             topic_id: None,
             is_internal,
             partitions,
+            authorized_operations: None,
         }))
     }
 }
@@ -776,6 +779,7 @@ impl Decode for MetadataTopicResponseV5 {
             topic_id: None,
             is_internal,
             partitions,
+            authorized_operations: None,
         }))
     }
 }
@@ -801,6 +805,7 @@ impl Decode for MetadataTopicResponseV7 {
             topic_id: None,
             is_internal,
             partitions,
+            authorized_operations: None,
         }))
     }
 }
@@ -811,7 +816,7 @@ impl From<MetadataTopicResponseV7> for MetadataTopicResponse {
     }
 }
 
-/// v8 topic decoder: v7 partitions + topic_authorized_operations (discarded).
+/// v8 topic decoder: v7 partitions + topic_authorized_operations.
 struct MetadataTopicResponseV8(MetadataTopicResponse);
 
 impl Decode for MetadataTopicResponseV8 {
@@ -820,14 +825,14 @@ impl Decode for MetadataTopicResponseV8 {
         let name = KafkaString::decode(buf)?.0;
         let is_internal = bool::decode(buf)?;
         let partitions = decode_array::<MetadataPartitionResponseV7, _>(buf)?;
-        // topic_authorized_operations — read and discard
-        let _topic_authorized_operations = i32::decode(buf)?;
+        let authorized_operations = AclOperations::from_wire(i32::decode(buf)?);
         Ok(Self(MetadataTopicResponse {
             error_code,
             name,
             topic_id: None,
             is_internal,
             partitions,
+            authorized_operations,
         }))
     }
 }
@@ -847,8 +852,7 @@ impl Decode for MetadataTopicResponseV9 {
         let name = KafkaString::decode_compact(buf)?.0;
         let is_internal = bool::decode(buf)?;
         let partitions = decode_compact_array::<MetadataPartitionResponseV9, _>(buf)?;
-        // topic_authorized_operations — read and discard
-        let _topic_authorized_operations = i32::decode(buf)?;
+        let authorized_operations = AclOperations::from_wire(i32::decode(buf)?);
         let _ = TaggedFields::decode(buf)?;
         Ok(Self(MetadataTopicResponse {
             error_code,
@@ -856,6 +860,7 @@ impl Decode for MetadataTopicResponseV9 {
             topic_id: None,
             is_internal,
             partitions,
+            authorized_operations,
         }))
     }
 
@@ -888,8 +893,7 @@ impl Decode for MetadataTopicResponseV10 {
         buf.copy_to_slice(&mut topic_id);
         let is_internal = bool::decode(buf)?;
         let partitions = decode_compact_array::<MetadataPartitionResponseV9, _>(buf)?;
-        // topic_authorized_operations — read and discard
-        let _topic_authorized_operations = i32::decode(buf)?;
+        let authorized_operations = AclOperations::from_wire(i32::decode(buf)?);
         let _ = TaggedFields::decode(buf)?;
         // Treat all-zero UUID as absent.
         let topic_id_opt = if topic_id == [0u8; 16] {
@@ -903,6 +907,7 @@ impl Decode for MetadataTopicResponseV10 {
             topic_id: topic_id_opt,
             is_internal,
             partitions,
+            authorized_operations,
         }))
     }
 
@@ -1247,6 +1252,7 @@ mod tests {
         assert_eq!(resp.brokers[0].rack.as_deref(), Some("az-1"));
         assert_eq!(resp.topics[0].partitions[0].leader_epoch, 42);
         assert!(resp.topics[0].partitions[0].offline_replicas.is_empty());
+        assert_eq!(resp.topics[0].authorized_operations, None, "v7 has no mask");
     }
 
     /// v8 adds topic_authorized_operations and cluster_authorized_operations.
@@ -1276,6 +1282,7 @@ mod tests {
         assert_eq!(resp.throttle_time_ms, 10);
         assert_eq!(resp.cluster_id.as_deref(), Some("kraft-8"));
         assert_eq!(resp.topics[0].name.as_deref(), Some("orders"));
+        assert_eq!(resp.topics[0].authorized_operations, None, "sentinel");
     }
 
     /// v9: flexible encoding, no topic_id.
@@ -1444,7 +1451,7 @@ mod tests {
         buf.put_slice(&topic_uuid);
         buf.put_u8(0); // is_internal = false
         buf.put_u8(1); // 0 partitions
-        buf.put_i32(-2147483648_i32); // topic_authorized_operations
+        buf.put_i32(272); // topic_authorized_operations: WRITE and DESCRIBE
         buf.put_u8(0); // tagged fields
 
         buf.put_i32(-2147483648_i32); // cluster_authorized_operations
@@ -1454,6 +1461,11 @@ mod tests {
         assert_eq!(resp.topics.len(), 1);
         assert_eq!(resp.topics[0].name.as_deref(), Some("events"));
         assert_eq!(resp.topics[0].topic_id, Some(topic_uuid));
+        let ops = resp.topics[0].authorized_operations.unwrap();
+        assert_eq!(
+            ops.iter().collect::<Vec<_>>(),
+            [AclOperation::Write, AclOperation::Describe]
+        );
     }
 
     /// v10: all-zero topic_id is treated as absent.
@@ -1548,7 +1560,7 @@ mod tests {
         buf.put_slice(&[0xAB; 16]); // topic_id UUID
         buf.put_u8(0); // is_internal = false
         buf.put_u8(1); // 0 partitions
-        buf.put_i32(-2147483648_i32); // topic_authorized_operations
+        buf.put_i32(256); // topic_authorized_operations: DESCRIBE
         buf.put_u8(0); // tagged fields
 
         // NO cluster_authorized_operations for v11+
@@ -1558,6 +1570,8 @@ mod tests {
         assert_eq!(resp.topics.len(), 1);
         assert_eq!(resp.topics[0].name.as_deref(), Some("foo"));
         assert_eq!(resp.topics[0].topic_id, Some([0xAB; 16]));
+        let ops = resp.topics[0].authorized_operations.unwrap();
+        assert_eq!(ops.iter().collect::<Vec<_>>(), [AclOperation::Describe]);
     }
 
     /// v9 encode with specific topics encodes each as a struct with tagged fields.
@@ -1574,6 +1588,31 @@ mod tests {
         let mut buf2 = BytesMut::new();
         request.encode_versioned(9, &mut buf2).unwrap();
         assert_eq!(buf, buf2);
+    }
+
+    /// The topic-operations flag is carried from v8 and is the only byte it
+    /// changes; v4-v7 cannot carry it.
+    #[rstest]
+    fn test_metadata_request_topic_operations_flag(
+        #[values(4, 5, 6, 7, 8, 9, 10, 11, 12, 13)] version: i16,
+    ) {
+        let mut request = MetadataRequest::for_topics(vec!["orders"]);
+        let mut without = BytesMut::new();
+        request.encode_versioned(version, &mut without).unwrap();
+        request.include_topic_authorized_operations = true;
+        let mut with = BytesMut::new();
+        request.encode_versioned(version, &mut with).unwrap();
+        assert_eq!(with.len(), without.len());
+        let diff: Vec<usize> = (0..with.len()).filter(|&i| with[i] != without[i]).collect();
+        if version < 8 {
+            assert!(diff.is_empty(), "v{version}");
+            return;
+        }
+        // The flag is the last field: before the tagged fields from v9.
+        let at = with.len() - if version >= 9 { 2 } else { 1 };
+        assert_eq!(diff, [at], "v{version}");
+        assert_eq!((without[at], with[at]), (0, 1), "v{version}");
+        assert_eq!(with[at - 1], 0, "v{version}: creation stays forbidden");
     }
 
     /// Encode v8 adds two more boolean bytes.
@@ -1653,6 +1692,7 @@ mod tests {
                 name: Some("my-topic".to_string()),
             }]),
             allow_auto_topic_creation: true,
+            include_topic_authorized_operations: false,
         };
         let mut buf = BytesMut::new();
         request.encode_versioned(9, &mut buf).unwrap();
@@ -1686,6 +1726,7 @@ mod tests {
                 name: Some("test-topic".to_string()),
             }]),
             allow_auto_topic_creation: false,
+            include_topic_authorized_operations: false,
         };
         let mut buf_v8 = BytesMut::new();
         request.encode_versioned(8, &mut buf_v8).unwrap();
@@ -1708,6 +1749,7 @@ mod tests {
                 name: Some("t".to_string()),
             }]),
             allow_auto_topic_creation: true,
+            include_topic_authorized_operations: false,
         };
         let mut buf = BytesMut::new();
         request.encode_versioned(version, &mut buf).unwrap();
@@ -1724,6 +1766,7 @@ mod tests {
                 name: Some("t".to_string()),
             }]),
             allow_auto_topic_creation: false,
+            include_topic_authorized_operations: false,
         };
         let mut buf = BytesMut::new();
         request.encode_versioned(version, &mut buf).unwrap();

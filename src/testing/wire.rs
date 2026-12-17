@@ -256,6 +256,8 @@ pub(crate) struct MetadataReq {
     pub topics: Option<Vec<String>>,
     /// Whether the client permits the broker to create missing topics.
     pub allow_auto_topic_creation: bool,
+    /// Whether the client asked for each topic's authorized operations.
+    pub include_topic_authorized_operations: bool,
 }
 
 impl MetadataReq {
@@ -290,14 +292,13 @@ impl MetadataReq {
             }
         };
         let allow_auto_topic_creation = bool::decode(buf)?;
-        // include_topic_authorized_operations — the client always sends false
-        // and ignores the result, so it is read only to keep the cursor aligned.
-        let _ = bool::decode(buf)?;
+        let include_topic_authorized_operations = bool::decode(buf)?;
         skip_tagged_fields(buf)?;
         Ok(Self {
             topics,
             ids,
             allow_auto_topic_creation,
+            include_topic_authorized_operations,
         })
     }
 }

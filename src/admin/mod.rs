@@ -76,13 +76,13 @@ use crate::telemetry::{ClientType, Telemetry};
 
 pub use crate::consumer::TopicPartition;
 pub use crate::protocol::{
-    AclBinding, AclBindingFilter, AclOperation, AclPatternType, AclPermissionType, AclResourceType,
-    ConfigResourceType, DescribedStreamsGroup, ElectionType, FeatureUpdateKey, FeatureUpgradeType,
-    FinalizedFeature, ListedConfigResource, ScramCredentialDeletion, ScramCredentialUpsertion,
-    ShareGroupDescription, ShareGroupMember, ShareTopicAssignment, StreamsAssignment,
-    StreamsEndpoint, StreamsGroupMember, StreamsKeyValue, StreamsNode, StreamsSubtopology,
-    StreamsTaskIds, StreamsTaskOffset, StreamsTopicInfo, StreamsTopology,
-    StreamsTopologyDescription, SupportedFeature,
+    AclBinding, AclBindingFilter, AclOperation, AclOperations, AclOperationsIter, AclPatternType,
+    AclPermissionType, AclResourceType, ConfigResourceType, DescribedStreamsGroup, ElectionType,
+    FeatureUpdateKey, FeatureUpgradeType, FinalizedFeature, ListedConfigResource,
+    ScramCredentialDeletion, ScramCredentialUpsertion, ShareGroupDescription, ShareGroupMember,
+    ShareTopicAssignment, StreamsAssignment, StreamsEndpoint, StreamsGroupMember, StreamsKeyValue,
+    StreamsNode, StreamsSubtopology, StreamsTaskIds, StreamsTaskOffset, StreamsTopicInfo,
+    StreamsTopology, StreamsTopologyDescription, SupportedFeature,
 };
 
 /// Declare an operation's options struct: a `timeout` plus the listed

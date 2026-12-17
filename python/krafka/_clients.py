@@ -366,16 +366,22 @@ class AdminClient:
         """The cluster's topic names, sorted."""
         return await self._native.list_topics()
 
-    async def describe_topics(self, names: Iterable[str]) -> dict[str, TopicDescription]:
+    async def describe_topics(
+        self, names: Iterable[str], *, include_authorized_operations: bool = False
+    ) -> dict[str, TopicDescription]:
         """Partitions, leaders and replicas of each topic. A missing topic raises
-        :class:`krafka.UnknownTopicError`. Looking a topic up never creates it."""
-        return await self._native.describe_topics(list(names))
+        :class:`krafka.UnknownTopicError`. Looking a topic up never creates it.
+        With ``include_authorized_operations``, each description's
+        ``authorized_operations`` names what the principal may do."""
+        return await self._native.describe_topics(list(names), include_authorized_operations)
 
-    async def describe_topic(self, name: str) -> TopicDescription:
+    async def describe_topic(
+        self, name: str, *, include_authorized_operations: bool = False
+    ) -> TopicDescription:
         """One topic's partitions, leaders and replicas, from one named request.
         A missing topic raises :class:`krafka.UnknownTopicError`; looking it up
         never creates it."""
-        return (await self._native.describe_topics([name]))[name]
+        return (await self._native.describe_topics([name], include_authorized_operations))[name]
 
     async def describe_cluster(self) -> ClusterDescription:
         """The cluster id, the controller and the brokers."""

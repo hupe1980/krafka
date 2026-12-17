@@ -12,8 +12,8 @@ use crate::protocol::{
     ListedConfigResource, versions,
 };
 
-use super::AdminClient;
 use super::driver::{Mode, Target, answer, exchange, negotiate};
+use super::{AclOperations, AdminClient};
 
 /// A resource that has configuration: a topic, a broker, a broker's loggers,
 /// a group, or a client-metrics subscription.
@@ -317,8 +317,9 @@ pub struct ClusterDescription {
     pub controller_id: BrokerId,
     /// Brokers in the cluster.
     pub brokers: Vec<ClusterBroker>,
-    /// Authorized operations bitfield, when requested.
-    pub authorized_operations: Option<i32>,
+    /// Operations the principal may perform on the cluster; `None` unless
+    /// requested and reported.
+    pub authorized_operations: Option<AclOperations>,
 }
 
 /// A broker in a [`ClusterDescription`].
@@ -558,7 +559,7 @@ impl AdminClient {
                         is_fenced: b.is_fenced,
                     })
                     .collect(),
-                authorized_operations: include.then_some(response.cluster_authorized_operations),
+                authorized_operations: response.cluster_authorized_operations.filter(|_| include),
             })
         })
         .await

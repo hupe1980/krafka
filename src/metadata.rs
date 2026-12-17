@@ -754,6 +754,7 @@ impl Scope<'_> {
                         .collect(),
                 ),
                 allow_auto_topic_creation: false,
+                include_topic_authorized_operations: false,
             }),
         }
     }
@@ -2456,6 +2457,7 @@ mod tests {
                     name: Some((*name).to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![MetadataPartitionResponse {
                         error_code: ErrorCode::None,
                         partition_index: 0,
@@ -2773,6 +2775,7 @@ mod tests {
                     name: Some(topic.to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![],
                 }],
             }
@@ -2834,6 +2837,7 @@ mod tests {
                         name: Some(name.to_string()),
                         topic_id: None,
                         is_internal: false,
+                        authorized_operations: None,
                         partitions: vec![MetadataPartitionResponse {
                             error_code: ErrorCode::None,
                             partition_index: 0,
@@ -2924,6 +2928,7 @@ mod tests {
                         name: Some(name.to_string()),
                         topic_id: None,
                         is_internal: false,
+                        authorized_operations: None,
                         partitions: vec![MetadataPartitionResponse {
                             error_code: ErrorCode::None,
                             partition_index: 0,
@@ -2956,6 +2961,7 @@ mod tests {
                     name: Some(topic_name.to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![],
                 }],
             }
@@ -3040,6 +3046,7 @@ mod tests {
                     name: Some("topic-a".to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![MetadataPartitionResponse {
                         error_code: ErrorCode::None,
                         partition_index: 0,
@@ -3081,6 +3088,7 @@ mod tests {
                     name: Some("topic-a".to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![],
                 }],
             },
@@ -3129,6 +3137,7 @@ mod tests {
                     name: Some("unknown-topic".to_string()),
                     topic_id: None,
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![],
                 }],
             },
@@ -3189,6 +3198,7 @@ mod tests {
                     name: Some("topic-b".to_string()),
                     topic_id: Some(uuid),
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![MetadataPartitionResponse {
                         error_code: ErrorCode::None,
                         partition_index: 0,
@@ -3236,6 +3246,7 @@ mod tests {
                     name: Some("topic-b".to_string()),
                     topic_id: Some(uuid),
                     is_internal: false,
+                    authorized_operations: None,
                     partitions: vec![],
                 }],
             },
@@ -3309,6 +3320,7 @@ mod tests {
                 name: Some("t".into()),
                 topic_id: None,
                 is_internal: false,
+                authorized_operations: None,
                 partitions,
             }],
         }

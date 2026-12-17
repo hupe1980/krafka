@@ -1120,6 +1120,26 @@ impl FakeBroker {
         self.with_state(|s| s.create_topic(name, partitions))
     }
 
+    /// Script the operations the broker reports for `topic`; `None` makes it
+    /// omit them. A set without [`AclOperation::Describe`] makes the broker
+    /// refuse to describe the topic with `TOPIC_AUTHORIZATION_FAILED`.
+    /// Returns `false` if the topic does not exist.
+    ///
+    /// [`AclOperation::Describe`]: crate::admin::AclOperation::Describe
+    pub fn set_topic_authorized_operations(
+        &self,
+        topic: &str,
+        operations: Option<crate::admin::AclOperations>,
+    ) -> bool {
+        self.with_state(|s| match s.topics.get_mut(topic) {
+            Some(t) => {
+                t.authorized_operations = operations;
+                true
+            }
+            None => false,
+        })
+    }
+
     /// Delete a topic and everything stored for it. Returns `false` if it did
     /// not exist.
     ///

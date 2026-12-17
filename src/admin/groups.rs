@@ -14,8 +14,8 @@ use crate::protocol::{
     decode_consumer_protocol_subscription, versions,
 };
 
-use super::AdminClient;
 use super::driver::{Mode, Target, answer, exchange, negotiate};
+use super::{AclOperations, AdminClient};
 
 /// Group type, as ListGroups v5+ and the describe calls report it.
 #[non_exhaustive]
@@ -76,8 +76,9 @@ pub struct ConsumerGroupDescription {
     pub assignment_epoch: Option<i32>,
     /// Group members.
     pub members: Vec<ConsumerGroupMember>,
-    /// Authorized operations bitfield, when requested.
-    pub authorized_operations: Option<i32>,
+    /// Operations the principal may perform on the group; `None` unless
+    /// requested and reported.
+    pub authorized_operations: Option<AclOperations>,
 }
 
 /// A member of a consumer group.
@@ -384,7 +385,7 @@ async fn describe_groups(
                             member_type: Some(m.member_type),
                         })
                         .collect(),
-                    authorized_operations: include_ops.then_some(g.authorized_operations),
+                    authorized_operations: g.authorized_operations.filter(|_| include_ops),
                 };
                 if description.members.is_empty() {
                     classic.push(description.group_id.clone());
@@ -471,7 +472,7 @@ fn classic_description(
         group_epoch: None,
         assignment_epoch: None,
         members,
-        authorized_operations: include_ops.then_some(g.authorized_operations),
+        authorized_operations: g.authorized_operations.filter(|_| include_ops),
     }
 }
 

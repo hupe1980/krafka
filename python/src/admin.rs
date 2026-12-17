@@ -102,6 +102,7 @@ pub struct TopicDescription {
     topic_id: String,
     is_internal: bool,
     partitions: Vec<Py<PartitionDescription>>,
+    authorized_operations: Option<Py<pyo3::types::PyFrozenSet>>,
 }
 
 #[pymethods]
@@ -284,12 +285,13 @@ impl AdminClient {
         &self,
         py: Python<'py>,
         names: Vec<String>,
+        include_authorized_operations: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let admin = started(py, &self.slot, "admin client")?;
+        let options = DescribeTopicsOptions::default()
+            .include_authorized_operations(include_authorized_operations);
         let future = async move {
-            let results = admin
-                .describe_topics(names, DescribeTopicsOptions::default())
-                .await?;
+            let results = admin.describe_topics(names, options).await?;
             let mut described = Vec::with_capacity(results.len());
             let mut failed = HashMap::new();
             for (name, result) in results {
@@ -326,6 +328,13 @@ impl AdminClient {
                     topic_id: hex(&topic.topic_id),
                     is_internal: topic.is_internal,
                     partitions,
+                    authorized_operations: topic
+                        .authorized_operations
+                        .map(|ops| {
+                            pyo3::types::PyFrozenSet::new(py, ops.iter().map(|op| op.as_str()))
+                                .map(Bound::unbind)
+                        })
+                        .transpose()?,
                 };
                 out.insert(topic.name, Py::new(py, description)?);
             }

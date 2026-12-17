@@ -12,7 +12,7 @@ use bytes::Bytes;
 
 use super::wire;
 use crate::error::ErrorCode;
-use crate::protocol::ApiKey;
+use crate::protocol::{AclOperation, AclOperations, ApiKey};
 
 /// Batches a partition leader remembers per producer for de-duplication,
 /// matching Kafka's `ProducerStateEntry.NUM_BATCHES_TO_RETAIN`.
@@ -545,6 +545,31 @@ pub struct TopicState {
     pub partitions: Vec<PartitionState>,
     /// Topic config overrides; unset keys take their defaults.
     pub configs: BTreeMap<String, String>,
+    /// What the broker reports as the client's operations on the topic;
+    /// `None` omits them. Without `Describe` the topic is refused with
+    /// `TOPIC_AUTHORIZATION_FAILED`, as Kafka's authorizer does.
+    pub authorized_operations: Option<AclOperations>,
+}
+
+impl TopicState {
+    /// Every operation a Kafka topic supports, which a broker without an
+    /// authorizer reports.
+    pub const ALL_OPERATIONS: [AclOperation; 8] = [
+        AclOperation::Read,
+        AclOperation::Write,
+        AclOperation::Create,
+        AclOperation::Delete,
+        AclOperation::Alter,
+        AclOperation::Describe,
+        AclOperation::DescribeConfigs,
+        AclOperation::AlterConfigs,
+    ];
+
+    /// Whether the client may describe the topic.
+    pub(crate) fn describable(&self) -> bool {
+        self.authorized_operations
+            .is_none_or(|ops| ops.contains(AclOperation::Describe))
+    }
 }
 
 /// One transactional producer, as the transaction coordinator sees it.
@@ -1587,6 +1612,7 @@ impl ClusterState {
                 topic_id,
                 partitions: partition_states,
                 configs: BTreeMap::new(),
+                authorized_operations: Some(TopicState::ALL_OPERATIONS.into_iter().collect()),
             },
         );
         true

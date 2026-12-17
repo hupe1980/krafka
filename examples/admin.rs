@@ -10,7 +10,7 @@
 //! ```
 
 use krafka::Kafka;
-use krafka::admin::NewTopic;
+use krafka::admin::{AclOperation, DescribeTopicsOptions, NewTopic};
 
 const TOPIC: &str = "krafka-admin-example";
 
@@ -50,8 +50,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let topics = admin.list_topics(Default::default()).await?;
     println!("{} topics", topics.len());
 
-    let description = admin.describe_topic(TOPIC, Default::default()).await?;
-    println!("{TOPIC}:");
+    let options = DescribeTopicsOptions::default().include_authorized_operations(true);
+    let description = admin.describe_topic(TOPIC, options).await?;
+    let writable = description
+        .authorized_operations
+        .map(|ops| ops.contains(AclOperation::Write));
+    println!("{TOPIC} (writable: {writable:?}):");
     for partition in &description.partitions {
         println!(
             "  partition {} leader={:?} replicas={:?} isr={:?}",

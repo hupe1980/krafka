@@ -58,6 +58,17 @@ async def test_describe_topic_never_creates_a_missing_topic() -> None:
         assert "ordrs" not in await admin.list_topics()
 
 
+@run_async
+async def test_describe_topic_reports_operations_when_asked() -> None:
+    async with FakeBroker() as broker, krafka.AdminClient(broker.config) as admin:
+        broker.create_topic("orders", 1)
+        assert (await admin.describe_topic("orders")).authorized_operations is None
+        described = await admin.describe_topic("orders", include_authorized_operations=True)
+        ops = described.authorized_operations
+        assert ops is not None and {"WRITE", "DESCRIBE"} <= ops
+        assert not ops & {"UNKNOWN", "ANY", "ALL"}
+
+
 def test_new_topic_validates_its_arguments() -> None:
     with pytest.raises(krafka.ConfigError, match="num_partitions"):
         krafka.NewTopic("t", partitions=0)

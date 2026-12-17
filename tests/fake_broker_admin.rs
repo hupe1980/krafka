@@ -102,6 +102,115 @@ async fn describing_a_missing_topic_never_creates_it() {
     assert!(broker.topic_id("created-by-send").is_some());
 }
 
+fn ops(operations: &[AclOperation]) -> AclOperations {
+    operations.iter().copied().collect()
+}
+
+fn operations_of(
+    described: &std::collections::HashMap<String, Result<TopicDescription, KrafkaError>>,
+    name: &str,
+) -> Option<AclOperations> {
+    described[name].as_ref().unwrap().authorized_operations
+}
+
+/// The feature request's pipeline check on a broker without
+/// `DescribeTopicPartitions`: one Metadata request reports each topic's
+/// operations, keeps each topic's error and creates nothing.
+#[tokio::test]
+async fn metadata_describe_reports_the_operations_asked_for() {
+    let broker = FakeBroker::start().await.unwrap();
+    for topic in ["reader", "writer", "silent", "hidden"] {
+        broker.create_topic(topic, 1);
+    }
+    broker.set_topic_authorized_operations("reader", Some(ops(&[AclOperation::Describe])));
+    broker.set_topic_authorized_operations(
+        "writer",
+        Some(ops(&[AclOperation::Write, AclOperation::Describe])),
+    );
+    broker.set_topic_authorized_operations("silent", None);
+    broker.set_topic_authorized_operations("hidden", Some(ops(&[AclOperation::Read])));
+    let (_client, admin) = creating_handle_without_describe_partitions(&broker).await;
+
+    broker.clear_requests();
+    let described = admin
+        .describe_topics(
+            ["reader", "writer", "silent", "hidden", "missing"],
+            DescribeTopicsOptions::default().include_authorized_operations(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.request_count(ApiKey::Metadata),
+        1,
+        "one named request"
+    );
+    assert_eq!(broker.request_count(ApiKey::DescribeTopicPartitions), 0);
+
+    let reader = operations_of(&described, "reader").expect("reported");
+    assert!(reader.contains(AclOperation::Describe));
+    assert!(!reader.contains(AclOperation::Write));
+    assert_eq!(
+        operations_of(&described, "writer"),
+        Some(ops(&[AclOperation::Write, AclOperation::Describe]))
+    );
+    assert_eq!(operations_of(&described, "silent"), None, "omitted mask");
+    assert_eq!(
+        code_of(&described["hidden"]),
+        Some(ErrorCode::TopicAuthorizationFailed)
+    );
+    assert_eq!(
+        code_of(&described["missing"]),
+        Some(ErrorCode::UnknownTopicOrPartition)
+    );
+    assert!(
+        broker.topic_id("missing").is_none(),
+        "a describe created the topic"
+    );
+
+    let plain = admin
+        .describe_topic("writer", DescribeTopicsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(plain.authorized_operations, None, "not asked");
+}
+
+/// `DescribeTopicPartitions` always carries the mask; it is reported only
+/// when asked.
+#[tokio::test]
+async fn partition_describe_reports_operations_only_when_asked() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("writer", 2);
+    broker.set_topic_authorized_operations(
+        "writer",
+        Some(ops(&[AclOperation::Write, AclOperation::Describe])),
+    );
+    broker.create_topic("open", 1);
+    let (_client, admin) = admin(&broker).await;
+
+    broker.clear_requests();
+    let plain = admin
+        .describe_topic("writer", DescribeTopicsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(plain.partitions.len(), 2);
+    assert_eq!(plain.authorized_operations, None, "not asked");
+
+    let asked = admin
+        .describe_topics(
+            ["writer", "open"],
+            DescribeTopicsOptions::default().include_authorized_operations(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        operations_of(&asked, "writer"),
+        Some(ops(&[AclOperation::Write, AclOperation::Describe]))
+    );
+    let open = operations_of(&asked, "open").expect("no authorizer reports every operation");
+    assert!(open.contains(AclOperation::Write) && open.contains(AclOperation::AlterConfigs));
+    assert_eq!(broker.request_count(ApiKey::Metadata), 0);
+}
+
 #[tokio::test]
 async fn partition_lookups_never_create_the_topic() {
     let broker = FakeBroker::start().await.unwrap();

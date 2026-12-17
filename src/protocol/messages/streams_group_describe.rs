@@ -40,7 +40,7 @@ use crate::protocol::{check_compact_array_len, decode_capacity, encode_compact_a
 pub struct StreamsGroupDescribeRequest {
     /// The IDs of the groups to describe.
     pub group_ids: Vec<String>,
-    /// Whether to include the authorized-operations bitfield.
+    /// Whether to report each group's authorized operations.
     pub include_authorized_operations: bool,
     /// Request the full graph on Kafka 4.4+.
     pub include_topology_description: bool,
@@ -57,7 +57,7 @@ impl StreamsGroupDescribeRequest {
         }
     }
 
-    /// Request the authorized-operations bitfield alongside each group.
+    /// Report each group's authorized operations.
     #[must_use]
     pub fn with_authorized_operations(mut self, include: bool) -> Self {
         self.include_authorized_operations = include;
@@ -351,11 +351,9 @@ pub struct DescribedStreamsGroup {
     pub topology: Option<StreamsTopology>,
     /// Members of the group.
     pub members: Vec<StreamsGroupMember>,
-    /// Authorized-operations bitfield.
-    ///
-    /// `i32::MIN` is the broker's "not requested" sentinel, which is what you
-    /// get unless the request set `include_authorized_operations`.
-    pub authorized_operations: i32,
+    /// Operations the principal may perform on the group; `None` unless
+    /// `include_authorized_operations` was set and the broker reported them.
+    pub authorized_operations: Option<super::AclOperations>,
     /// Full processor graph, including global stores (Kafka 4.4+).
     pub topology_description: StreamsTopologyDescription,
     /// Assignor for the next assignment, when reported.
@@ -617,7 +615,7 @@ impl StreamsGroupDescribeResponse {
                 members.push(read_member(buf)?);
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let (topology_description, assignor_name) = if v1 {
                 (read_description(buf)?, KafkaString::decode_compact(buf)?.0)
             } else {

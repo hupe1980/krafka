@@ -74,8 +74,8 @@ pub struct DescribeClusterResponse {
     pub controller_id: i32,
     /// Brokers in the cluster.
     pub brokers: Vec<DescribeClusterBroker>,
-    /// Cluster authorized operations (bitfield).
-    pub cluster_authorized_operations: i32,
+    /// Cluster authorized operations, when reported.
+    pub cluster_authorized_operations: Option<super::AclOperations>,
 }
 
 /// Broker info in DescribeCluster response.
@@ -120,7 +120,7 @@ impl DescribeClusterResponse {
             });
         }
 
-        let cluster_authorized_operations = i32::decode(buf)?;
+        let cluster_authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
         let _ = TaggedFields::decode(buf)?;
 
         Ok(Self {
@@ -162,7 +162,7 @@ impl DescribeClusterResponse {
             });
         }
 
-        let cluster_authorized_operations = i32::decode(buf)?;
+        let cluster_authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
         let _ = TaggedFields::decode(buf)?;
 
         Ok(Self {
@@ -205,7 +205,7 @@ impl DescribeClusterResponse {
             });
         }
 
-        let cluster_authorized_operations = i32::decode(buf)?;
+        let cluster_authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
         let _ = TaggedFields::decode(buf)?;
 
         Ok(Self {

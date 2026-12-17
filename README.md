@@ -222,7 +222,7 @@ the `test-broker` ones run without Kafka.
 | [`concurrent`](examples/concurrent/main.rs) | per-partition concurrency that commits finished records (`test-broker`) |
 | [`share_consumer`](examples/share_consumer.rs) | KIP-932 acknowledgements |
 | [`exactly_once`](examples/exactly_once.rs) | consume-transform-produce with `send_offsets` |
-| [`admin`](examples/admin.rs) | describe the cluster; create, describe and delete a topic |
+| [`admin`](examples/admin.rs) | describe the cluster; create a topic, describe it with its permissions, delete it |
 | [`metrics`](examples/metrics.rs) / [`tracing`](examples/tracing.rs) | Prometheus text; spans with `tracing-subscriber` |
 | [`authentication`](examples/authentication.rs) | TLS and SASL from `KAFKA_*` variables or `client.properties` |
 | [`oauth_oidc`](examples/oauth_oidc.rs) / [`msk_iam`](examples/msk_iam.rs) | OIDC tokens; MSK IAM with EKS Pod Identity |

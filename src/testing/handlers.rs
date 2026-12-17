@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{ErrorCode, Result};
-use crate::protocol::ApiKey;
+use crate::protocol::{AclOperations, ApiKey};
 use crate::protocol::{Decode, Encode, KafkaString, TaggedField, TryEncode};
 
 use super::state::{
@@ -1116,7 +1116,18 @@ fn metadata(
         write_empty_tagged_fields(out)?;
     }
     for name in &requested {
-        match state.topics.get(name) {
+        let topic = state.topics.get(name);
+        if topic.is_some_and(|t| !t.describable()) {
+            write_error(out, ErrorCode::TopicAuthorizationFailed);
+            write_compact_nullable_string(out, Some(name))?;
+            out.put_slice(&[0u8; 16]);
+            out.put_u8(0);
+            write_compact_array_len(out, 0)?;
+            out.put_i32(i32::MIN); // topic_authorized_operations
+            write_empty_tagged_fields(out)?;
+            continue;
+        }
+        match topic {
             None => {
                 write_error(out, ErrorCode::UnknownTopicOrPartition);
                 write_compact_nullable_string(out, Some(name))?;
@@ -1145,7 +1156,11 @@ fn metadata(
                     write_compact_i32_array(out, &[])?; // offline_replicas
                     write_empty_tagged_fields(out)?;
                 }
-                out.put_i32(i32::MIN); // topic_authorized_operations, not requested
+                out.put_i32(if req.include_topic_authorized_operations {
+                    AclOperations::to_wire(topic.authorized_operations)
+                } else {
+                    i32::MIN
+                });
                 write_empty_tagged_fields(out)?;
             }
         }

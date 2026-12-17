@@ -184,6 +184,142 @@ impl AclOperation {
     pub fn to_i8(self) -> i8 {
         self as i8
     }
+
+    /// Kafka's name for the operation, e.g. `WRITE`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "UNKNOWN",
+            Self::Any => "ANY",
+            Self::All => "ALL",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+            Self::Create => "CREATE",
+            Self::Delete => "DELETE",
+            Self::Alter => "ALTER",
+            Self::Describe => "DESCRIBE",
+            Self::ClusterAction => "CLUSTER_ACTION",
+            Self::DescribeConfigs => "DESCRIBE_CONFIGS",
+            Self::AlterConfigs => "ALTER_CONFIGS",
+            Self::IdempotentWrite => "IDEMPOTENT_WRITE",
+            Self::CreateTokens => "CREATE_TOKENS",
+            Self::DescribeTokens => "DESCRIBE_TOKENS",
+            Self::TwoPhaseCommit => "TWO_PHASE_COMMIT",
+        }
+    }
+}
+
+impl std::fmt::Display for AclOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The operations a principal may perform on a resource, as a describe
+/// reports them.
+///
+/// Holds only concrete operations: `Unknown`, `Any` and `All` are never
+/// members, and codes this client does not know are dropped.
+///
+/// ```
+/// use krafka::admin::{AclOperation, AclOperations};
+///
+/// let ops: AclOperations = [AclOperation::Write, AclOperation::Describe].into_iter().collect();
+/// assert!(ops.contains(AclOperation::Write));
+/// assert!(!ops.contains(AclOperation::Read));
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AclOperations(u16);
+
+impl AclOperations {
+    /// Bits of the concrete operations, `Read` (3) to `TwoPhaseCommit` (15).
+    const KNOWN: u16 = 0xFFF8;
+    /// The value Kafka sends when it reports no operations.
+    pub(crate) const OMITTED: i32 = i32::MIN;
+
+    /// The empty set.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Decode a response bitfield; `None` when the broker omitted it.
+    pub(crate) fn from_wire(bits: i32) -> Option<Self> {
+        // Truncation keeps bits 0-15; KNOWN then drops 0-2.
+        (bits != Self::OMITTED).then_some(Self(bits as u16 & Self::KNOWN))
+    }
+
+    /// Encode as a response bitfield; `None` is the omission value.
+    pub(crate) fn to_wire(ops: Option<Self>) -> i32 {
+        ops.map_or(Self::OMITTED, |o| i32::from(o.0))
+    }
+
+    /// Whether `operation` is in the set.
+    pub fn contains(self, operation: AclOperation) -> bool {
+        Self::bit(operation) & self.0 != 0
+    }
+
+    /// Number of operations in the set.
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Whether the set is empty.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The operations, in Kafka's code order.
+    pub fn iter(self) -> AclOperationsIter {
+        AclOperationsIter(self.0)
+    }
+
+    fn bit(operation: AclOperation) -> u16 {
+        (1_u16 << operation.to_i8()) & Self::KNOWN
+    }
+}
+
+impl FromIterator<AclOperation> for AclOperations {
+    fn from_iter<I: IntoIterator<Item = AclOperation>>(iter: I) -> Self {
+        Self(iter.into_iter().fold(0, |bits, op| bits | Self::bit(op)))
+    }
+}
+
+impl IntoIterator for AclOperations {
+    type Item = AclOperation;
+    type IntoIter = AclOperationsIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over an [`AclOperations`] set.
+#[derive(Debug, Clone)]
+pub struct AclOperationsIter(u16);
+
+impl Iterator for AclOperationsIter {
+    type Item = AclOperation;
+
+    fn next(&mut self) -> Option<AclOperation> {
+        if self.0 == 0 {
+            return None;
+        }
+        let code = self.0.trailing_zeros();
+        self.0 &= self.0 - 1;
+        Some(AclOperation::from_i8(code as i8))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.0.count_ones() as usize;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for AclOperationsIter {}
+
+impl std::fmt::Debug for AclOperations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
 }
 
 /// ACL permission type.
@@ -961,6 +1097,46 @@ mod tests {
 
     use bytes::BytesMut;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::omitted(i32::MIN, None)]
+    #[case::describe(256, Some(vec![AclOperation::Describe]))]
+    #[case::write_describe(272, Some(vec![AclOperation::Write, AclOperation::Describe]))]
+    #[case::reserved_only(0b111, Some(vec![]))]
+    #[case::unknown_codes((1 << 16) | (1 << 30) | 16, Some(vec![AclOperation::Write]))]
+    #[case::negative_not_sentinel(-1, Some(vec![
+        AclOperation::Read, AclOperation::Write, AclOperation::Create, AclOperation::Delete,
+        AclOperation::Alter, AclOperation::Describe, AclOperation::ClusterAction,
+        AclOperation::DescribeConfigs, AclOperation::AlterConfigs, AclOperation::IdempotentWrite,
+        AclOperation::CreateTokens, AclOperation::DescribeTokens, AclOperation::TwoPhaseCommit,
+    ]))]
+    fn acl_operations_from_wire(#[case] bits: i32, #[case] expected: Option<Vec<AclOperation>>) {
+        let ops = AclOperations::from_wire(bits);
+        assert_eq!(ops.map(|o| o.iter().collect::<Vec<_>>()), expected);
+        if let Some(ops) = ops {
+            assert_eq!(ops.len(), ops.iter().len());
+            for reserved in [AclOperation::Unknown, AclOperation::Any, AclOperation::All] {
+                assert!(!ops.contains(reserved));
+            }
+        }
+    }
+
+    #[test]
+    fn acl_operations_round_trip_and_ignore_reserved() {
+        let ops: AclOperations = [AclOperation::All, AclOperation::Write, AclOperation::Any]
+            .into_iter()
+            .collect();
+        assert_eq!(ops.iter().collect::<Vec<_>>(), [AclOperation::Write]);
+        assert_eq!(AclOperations::to_wire(Some(ops)), 16);
+        assert_eq!(AclOperations::to_wire(None), i32::MIN);
+        assert_eq!(AclOperations::from_wire(16), Some(ops));
+        assert!(AclOperations::empty().is_empty());
+        assert_eq!(format!("{ops:?}"), "{Write}");
+        assert_eq!(
+            AclOperation::DescribeConfigs.to_string(),
+            "DESCRIBE_CONFIGS"
+        );
+    }
 
     #[test]
     fn test_acl_resource_type() {

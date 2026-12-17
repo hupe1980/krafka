@@ -8,6 +8,7 @@ use bytes::{Bytes, BytesMut};
 
 use super::Cx;
 use crate::error::{ErrorCode, Result};
+use crate::protocol::AclOperations;
 use crate::testing::state::{PartitionState, ReassignmentState};
 
 /// Bytes reported as each fake log directory's capacity (1 TiB).
@@ -764,8 +765,10 @@ pub(super) fn describe_topic_partitions(
         let code = match (cx.forced, topic) {
             (Some(code), _) => code,
             (None, None) => ErrorCode::UnknownTopicOrPartition,
+            (None, Some(t)) if !t.describable() => ErrorCode::TopicAuthorizationFailed,
             (None, Some(_)) => ErrorCode::None,
         };
+        let topic = topic.filter(|_| code.is_ok());
         w.error(code);
         w.nullable_string(Some(name))?;
         w.uuid(&topic.map_or([0; 16], |t| t.topic_id));
@@ -792,7 +795,10 @@ pub(super) fn describe_topic_partitions(
             w.i32_array(&offline)?;
             w.tags()?;
         }
-        w.i32(i32::MIN); // topic_authorized_operations
+        // Kafka computes the mask on every DescribeTopicPartitions response.
+        w.i32(topic.map_or(i32::MIN, |t| {
+            AclOperations::to_wire(t.authorized_operations)
+        }));
         w.tags()?;
     }
     match &next_cursor {

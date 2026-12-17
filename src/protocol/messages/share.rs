@@ -224,11 +224,9 @@ pub struct ShareGroupDescription {
     pub assignor_name: String,
     /// Members of the group.
     pub members: Vec<ShareGroupMember>,
-    /// Authorized-operations bitfield.
-    ///
-    /// `i32::MIN` is the broker's "not requested" sentinel, which is what you
-    /// get unless the request set `include_authorized_operations`.
-    pub authorized_operations: i32,
+    /// Operations the principal may perform on the group; `None` unless
+    /// `include_authorized_operations` was set and the broker reported them.
+    pub authorized_operations: Option<super::AclOperations>,
 }
 
 /// A member of a share group (KIP-932).
@@ -348,7 +346,7 @@ impl ShareGroupDescribeResponse {
                     assignment,
                 });
             }
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?; // group tagged fields
             groups.push(ShareGroupDescription {
                 error_code,

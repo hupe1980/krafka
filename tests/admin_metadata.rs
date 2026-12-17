@@ -14,8 +14,8 @@ use krafka::__private::metadata::ClusterMetadata;
 use krafka::__private::network::{ConnectionConfig, ConnectionPool};
 use krafka::Kafka;
 use krafka::admin::{
-    AdminClient, AlterConsumerGroupOffsetsOptions, ConfigResource, ConsumerGroupLagOptions,
-    CreateTopicsOptions, DescribeClusterOptions, DescribeConfigsOptions,
+    AclOperation, AdminClient, AlterConsumerGroupOffsetsOptions, ConfigResource,
+    ConsumerGroupLagOptions, CreateTopicsOptions, DescribeClusterOptions, DescribeConfigsOptions,
     DescribeConsumerGroupsOptions, ListConsumerGroupOffsetsOptions, ListOffsetsOptions, NewTopic,
     OffsetSpec, TopicPartition,
 };
@@ -1258,6 +1258,10 @@ async fn describe_cluster_names_the_controller_and_every_broker() {
         .describe_cluster(DescribeClusterOptions::default().include_authorized_operations(true))
         .await
         .unwrap();
-    let describe = 1 << 8;
-    assert_ne!(cluster.authorized_operations.unwrap() & describe, 0);
+    let ops = cluster.authorized_operations.expect("requested");
+    assert!(ops.contains(AclOperation::Describe));
+    assert!(
+        !ops.contains(AclOperation::All),
+        "reserved codes are never members"
+    );
 }

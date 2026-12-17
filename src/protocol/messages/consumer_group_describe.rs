@@ -103,8 +103,8 @@ pub struct ConsumerGroupDescribeGroup {
     pub assignor_name: String,
     /// Members.
     pub members: Vec<ConsumerGroupDescribeMember>,
-    /// Authorized operations bitfield.
-    pub authorized_operations: i32,
+    /// Authorized operations, when reported.
+    pub authorized_operations: Option<super::AclOperations>,
 }
 
 /// ConsumerGroupDescribe response (API Key 69). Flexible from v0.
@@ -213,7 +213,7 @@ impl ConsumerGroupDescribeResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?;
 
             groups.push(ConsumerGroupDescribeGroup {
@@ -300,7 +300,7 @@ impl ConsumerGroupDescribeResponse {
                 });
             }
 
-            let authorized_operations = i32::decode(buf)?;
+            let authorized_operations = super::AclOperations::from_wire(i32::decode(buf)?);
             let _ = TaggedFields::decode(buf)?;
 
             groups.push(ConsumerGroupDescribeGroup {

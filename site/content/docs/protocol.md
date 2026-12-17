@@ -73,17 +73,17 @@ services.
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
 |---|---|---|---|---|---|---|---|---|
-| `apache/kafka-native:3.9.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:4.0.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:4.1.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:4.2.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:4.3.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:4.4.0` | PLAINTEXT | untested | untested | untested | untested | untested | untested | — |
-| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
-| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
-| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-16 |
-| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-16 |
-| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-16 |
+| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
+| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
+| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
+| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-17 |
+| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-17 |
+| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-17 |
+| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
+| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
+| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-17 |
+| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-17 |
+| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-17 |
 <!-- broker-evidence:end -->
 
 `just broker-record` refreshes the evidence with Docker; `just claims-check`
@@ -102,7 +102,7 @@ the name-based versions up to v9.
 | Produce | 3 | 13 | v3 transactions, v9 flexible encoding, v11 ZStd compression, v13 topic UUIDs (KIP-516) |
 | Fetch | 4 | 18 | v4 isolation level, v7 fetch sessions (KIP-227), v9 leader epoch (KIP-320), v11 closest-replica (KIP-392), v12 flexible, v13 topic UUIDs (KIP-516), v15 remove ReplicaId (KIP-903), v17 directory ID (KIP-853), v18 high-watermark (KIP-1166) |
 | ListOffsets | 1 | 11 | v1 timestamp queries, v2 isolation level, v4 leader epoch, v6 flexible, v7 max_timestamp, v8 tiered-storage, v9 KIP-1005, v10 KIP-1075 timeout, v11 KIP-1023 |
-| Metadata | 4 | 13 | v4 `allow_auto_topic_creation` (v1–v3 cannot forbid creation and are never sent), v7 leader epoch, v8 authorized-ops, v9 flexible, v10 topic UUIDs, v12 topic-ID lookup, v13 top-level error_code |
+| Metadata | 4 | 13 | v4 `allow_auto_topic_creation` (v1–v3 cannot forbid creation and are never sent), v7 leader epoch, v8 topic authorized operations, v9 flexible, v10 topic UUIDs, v12 topic-ID lookup, v13 top-level error_code |
 | OffsetCommit | 2 | 10 | v2 retention, v5 drops retention_time, v6 leader epoch, v8 flexible, v9 KIP-848 member_epoch, v10 topic UUIDs (KIP-848) |
 | OffsetFetch | 1 | 10 | v1 group coordinator, v2 top-level error, v6 flexible, v8 batched groups, v9 KIP-848 member_epoch, v10 topic UUIDs (KIP-848) |
 | FindCoordinator | 1 | 6 | v1 key_type, v3 flexible, v4 batched coordinator lookups (KIP-699), v6 share groups (KIP-932) |

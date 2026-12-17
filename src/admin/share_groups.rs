@@ -66,8 +66,13 @@ impl AdminClient {
                         .groups
                         .into_iter()
                         .map(|g| {
-                            let result =
-                                answer(g.error_code, g.error_message.clone()).map(|()| g.clone());
+                            let result = answer(g.error_code, g.error_message.clone()).map(|()| {
+                                let mut g = g.clone();
+                                g.authorized_operations = g
+                                    .authorized_operations
+                                    .filter(|_| include_authorized_operations);
+                                g
+                            });
                             (g.group_id, result)
                         })
                         .collect())

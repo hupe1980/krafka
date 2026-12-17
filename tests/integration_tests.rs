@@ -2126,6 +2126,20 @@ async fn test_admin_describe_topics() {
     assert_eq!(t1.partitions.len(), 2, "topic1 should have 2 partitions");
     assert_eq!(t2.partitions.len(), 3, "topic2 should have 3 partitions");
 
+    // Without an authorizer the broker reports every topic operation, and only
+    // when asked.
+    assert_eq!(t1.authorized_operations, None, "not asked");
+    let asked = admin
+        .describe_topic(
+            topic1,
+            krafka::admin::DescribeTopicsOptions::default().include_authorized_operations(true),
+        )
+        .await
+        .expect("Failed to describe topic1");
+    let ops = asked.authorized_operations.expect("operations reported");
+    assert!(ops.contains(krafka::admin::AclOperation::Write));
+    assert!(ops.contains(krafka::admin::AclOperation::Describe));
+
     // Clean up
     admin
         .delete_topics(

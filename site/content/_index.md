@@ -44,6 +44,10 @@ q = "Can describing a Kafka topic create it?"
 a = "Not in krafka. `describe_topic`, `describe_topics` and other admin lookups always tell the broker not to create the topic, even when `allow_auto_create_topics` is on. A missing topic returns `UnknownTopicOrPartition`."
 
 [[extra.faq]]
+q = "How do I check whether my Kafka principal may write to a topic?"
+a = "Describe the topic with `include_authorized_operations(true)` and test `authorized_operations` for `AclOperation::Write`. It works on Kafka and, through Metadata, on Redpanda (tested with v26.2). `None` means the broker did not report operations, not that they were denied. See [checking permissions](https://hupe1980.github.io/krafka/docs/admin/#checking-permissions)."
+
+[[extra.faq]]
 q = "Does Kafka consumer polling wait for every broker?"
 a = "No. In krafka, `poll()` can return records from one broker while others wait for data. Each consumer keeps at most one fetch per broker across polls."
 

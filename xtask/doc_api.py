@@ -61,6 +61,7 @@ ALLOWLIST = {
     # std / core
     "unwrap", "expect", "unwrap_err", "unwrap_or", "unwrap_or_else",
     "unwrap_or_default", "map_err", "map", "and_then", "ok", "ok_or_else", "clone",
+    "is_some_and",
     "to_string", "into", "iter", "collect", "push", "insert", "get", "len",
     "await", "as_str", "as_ref", "parse", "join", "spawn", "lock", "read",
     "write", "send", "recv", "next", "filter", "filter_map", "for_each", "unwrap_or_err",

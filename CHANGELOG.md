@@ -13,6 +13,33 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-18
+
+### Breaking
+
+- Authorized operations are `Option<AclOperations>`, a typed set of known
+  operations, on topic, cluster, consumer group, share group and streams group
+  describes. `None` means not reported. The omission sentinel and the reserved
+  UNKNOWN, ANY and ALL codes are no longer exposed.
+- `describe_topics` reports operations only with `include_authorized_operations(true)`,
+  also on DescribeTopicPartitions, which always sends them.
+
+### Added
+
+- `DescribeTopicsOptions::include_authorized_operations`. It works on brokers
+  without DescribeTopicPartitions, such as Redpanda, through Metadata v8+.
+  Python: `describe_topic(s)(..., include_authorized_operations=True)`.
+- `AclOperation` displays its Kafka name, e.g. `WRITE`.
+- `FakeBroker::set_topic_authorized_operations` and `TopicState::authorized_operations`
+  script a topic's operations. A set without DESCRIBE makes the topic
+  `TOPIC_AUTHORIZATION_FAILED`.
+
+### Changed
+
+- Without DescribeTopicPartitions, `describe_topics` sends its own named
+  Metadata request and keeps each topic's error. It no longer adds the topics to
+  the handle's metadata cache.
+
 ## [0.39.0] — 2026-12-17
 
 ### Breaking
@@ -2083,7 +2110,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/hupe1980/krafka/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/hupe1980/krafka/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/hupe1980/krafka/compare/v0.37.1...v0.38.0
 [0.37.1]: https://github.com/hupe1980/krafka/compare/v0.37.0...v0.37.1
