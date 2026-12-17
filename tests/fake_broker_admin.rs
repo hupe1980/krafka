@@ -46,6 +46,105 @@ fn tp(topic: &str, partition: i32) -> TopicPartition {
     TopicPartition::new(topic, partition)
 }
 
+// ── Read-only lookups ───────────────────────────────────────────────────
+
+/// A handle whose producer may create topics, on a broker that creates them
+/// on request and has no `DescribeTopicPartitions`, so every admin lookup
+/// goes through named Metadata.
+async fn creating_handle_without_describe_partitions(broker: &FakeBroker) -> (Kafka, AdminClient) {
+    broker.set_node_api_versions(0, ApiKey::DescribeTopicPartitions, None);
+    let client = Kafka::builder(broker.bootstrap_servers())
+        .allow_auto_create_topics(true)
+        .connect()
+        .await
+        .unwrap();
+    let admin = client.admin();
+    (client, admin)
+}
+
+#[tokio::test]
+async fn describing_a_missing_topic_never_creates_it() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("orders", 3);
+    let (client, admin) = creating_handle_without_describe_partitions(&broker).await;
+
+    broker.clear_requests();
+    let orders = admin
+        .describe_topic("orders", DescribeTopicsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(orders.partitions.len(), 3);
+    assert_eq!(
+        broker.request_count(ApiKey::Metadata),
+        1,
+        "one named request"
+    );
+    assert_eq!(broker.request_count(ApiKey::DescribeTopicPartitions), 0);
+
+    let missing = admin
+        .describe_topic("ordrs", DescribeTopicsOptions::default())
+        .await;
+    assert_eq!(code_of(&missing), Some(ErrorCode::UnknownTopicOrPartition));
+    assert!(
+        broker.topic_id("ordrs").is_none(),
+        "a lookup created the topic"
+    );
+
+    assert!(
+        admin
+            .describe_topic("", DescribeTopicsOptions::default())
+            .await
+            .is_err()
+    );
+
+    // The same handle still lets its producer create a topic.
+    produce(&client, "created-by-send", 1).await;
+    assert!(broker.topic_id("created-by-send").is_some());
+}
+
+#[tokio::test]
+async fn partition_lookups_never_create_the_topic() {
+    let broker = FakeBroker::start().await.unwrap();
+    let (_client, admin) = creating_handle_without_describe_partitions(&broker).await;
+
+    let listed = admin
+        .list_offsets(
+            [(tp("ordrs", 0), OffsetSpec::Latest)],
+            ListOffsetsOptions::default().timeout(Duration::from_secs(1)),
+        )
+        .await;
+    assert!(
+        listed.map_or(true, |offsets| offsets.values().all(Result::is_err)),
+        "a missing topic has no offsets"
+    );
+    assert!(
+        broker.topic_id("ordrs").is_none(),
+        "a lookup created the topic"
+    );
+}
+
+#[tokio::test]
+async fn metadata_below_v4_is_refused_before_sending() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("orders", 1);
+    let (_client, admin) = admin(&broker).await;
+
+    // The broker comes back advertising only versions that cannot forbid
+    // creation; the client's next connection reads that range.
+    broker.set_api_versions(ApiKey::Metadata, 0, 3);
+    broker.set_node_api_versions(0, ApiKey::DescribeTopicPartitions, None);
+    broker.crash(0);
+    broker.restart(0);
+    broker.clear_requests();
+
+    let error = admin
+        .describe_topic("orders", DescribeTopicsOptions::default())
+        .await
+        .unwrap_err();
+    assert!(error.is_unsupported_version(), "got: {error}");
+    assert_eq!(broker.request_count(ApiKey::Metadata), 0);
+}
+
 // ── Partitions and logs ─────────────────────────────────────────────────
 
 #[tokio::test]

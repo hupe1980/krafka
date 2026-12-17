@@ -568,6 +568,9 @@ impl AdminClient {
     ///
     /// Returns a result per topic; a missing topic is
     /// `Err(KrafkaError::Broker { code: ErrorCode::UnknownTopicOrPartition, .. })`.
+    /// Only the named topics are fetched, never the catalog, and no lookup
+    /// creates a topic, whatever
+    /// [`allow_auto_create_topics`](crate::KafkaBuilder::allow_auto_create_topics) says.
     ///
     /// # Errors
     ///
@@ -604,6 +607,31 @@ impl AdminClient {
             .await)
     }
 
+    /// Describe one topic. A missing topic is
+    /// `Err(KrafkaError::Broker { code: ErrorCode::UnknownTopicOrPartition, .. })`.
+    ///
+    /// Sends one named request and never creates the topic; see
+    /// [`describe_topics`](Self::describe_topics).
+    ///
+    /// # Errors
+    ///
+    /// As [`describe_topics`](Self::describe_topics), plus the topic's own error.
+    pub async fn describe_topic(
+        &self,
+        topic: &str,
+        options: DescribeTopicsOptions,
+    ) -> Result<TopicDescription> {
+        self.describe_topics([topic], options)
+            .await?
+            .remove(topic)
+            .unwrap_or_else(|| {
+                Err(KrafkaError::broker(
+                    ErrorCode::UnknownTopicOrPartition,
+                    format!("topic {topic} was not described"),
+                ))
+            })
+    }
+
     /// Describe topics from a metadata fetch, for brokers without
     /// `DescribeTopicPartitions`.
     async fn describe_topics_from_metadata(
@@ -611,7 +639,7 @@ impl AdminClient {
         names: Vec<String>,
     ) -> Result<Vec<(String, Result<TopicDescription>)>> {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.metadata.force_refresh(Some(&refs)).await?;
+        self.metadata.lookup(&refs).await?;
         Ok(names
             .into_iter()
             .map(|name| {

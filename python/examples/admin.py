@@ -13,7 +13,7 @@ from krafka.testing import FakeBroker
 async def run(bootstrap: str) -> None:
     async with krafka.AdminClient({"bootstrap.servers": bootstrap}) as admin:
         await admin.create_topics([krafka.NewTopic("inventory", partitions=3)])
-        description = (await admin.describe_topics(["inventory"]))["inventory"]
+        description = await admin.describe_topic("inventory")
         for partition in description.partitions:
             print(f"partition {partition.partition}: leader {partition.leader}")
         await admin.delete_topics(["inventory"])

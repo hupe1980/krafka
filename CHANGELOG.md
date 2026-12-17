@@ -13,6 +13,21 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.39.0] — 2026-12-17
+
+### Breaking
+
+- Admin lookups never create topics. `describe_topics` and the leader lookups
+  behind partition operations ignore `allow_auto_create_topics`, which now
+  applies to producers and consumers only.
+- Metadata v1–v3 are no longer sent: they cannot forbid topic creation. A broker
+  without Metadata v4+ fails with `is_unsupported_version()`.
+
+### Added
+
+- `AdminClient::describe_topic` (Rust and Python) describes one topic with one
+  request.
+
 ## [0.38.0] — 2026-12-17
 
 ### Breaking
@@ -2068,7 +2083,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/hupe1980/krafka/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/hupe1980/krafka/compare/v0.37.1...v0.38.0
 [0.37.1]: https://github.com/hupe1980/krafka/compare/v0.37.0...v0.37.1
 [0.37.0]: https://github.com/hupe1980/krafka/compare/v0.36.0...v0.37.0

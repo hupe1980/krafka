@@ -467,8 +467,7 @@ impl Call<'_> {
             .into_iter()
             .collect();
         if !unroutable.is_empty() {
-            self.bounded(metadata.force_refresh(Some(&unroutable)))
-                .await;
+            self.bounded(metadata.lookup(&unroutable)).await;
         }
 
         // A coordinator page contains a single key type. The original targets
@@ -784,7 +783,7 @@ impl Routing {
         if !self.stale_topics.is_empty() {
             let topics: Vec<String> = self.stale_topics.drain().collect();
             let names: Vec<&str> = topics.iter().map(String::as_str).collect();
-            call.bounded(metadata.force_refresh(Some(&names))).await;
+            call.bounded(metadata.lookup(&names)).await;
         } else if self.stale_controller {
             call.bounded(metadata.refresh_brokers()).await;
         }

@@ -427,9 +427,10 @@ api_versions! {
         { "Kafka 4.0 removed v0. v4 adds leader-epoch validation, v9 the last tiered \
            offset (KIP-1005), v10 the async remote list with TimeoutMs (KIP-1075)." };
 
-    "Metadata" [3] => METADATA_MIN = 1 ..= METADATA_MAX = 13,
-        "v9 flexible, v10 topic UUIDs, v12 topic_id lookup, v13 top-level error_code (KIP-1102)",
-        { "v0 lacks essential fields and is never sent. v10's topic UUIDs are what \
+    "Metadata" [3] => METADATA_MIN = 4 ..= METADATA_MAX = 13,
+        "v4 allow_auto_topic_creation, v9 flexible, v10 topic UUIDs, v12 topic_id lookup, v13 top-level error_code (KIP-1102)",
+        { "v0–v3 cannot forbid topic creation, so a named lookup there could create \
+           the topic; they are never sent. v10's topic UUIDs are what \
            makes KIP-848 topic-name resolution possible; v13's top-level error_code \
            is how a broker signals REBOOTSTRAP_REQUIRED." };
 

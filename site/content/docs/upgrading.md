@@ -1,12 +1,32 @@
 +++
-title = "Upgrading to 0.38"
-description = "Choose the krafka API for listing Kafka topics, fetching partition routes or reading cached metadata. Find replacements for older Rust APIs."
+title = "Upgrading to 0.39"
+description = "Upgrade krafka: admin lookups that never create Kafka topics, describe_topic, metadata APIs and replacements for older Rust APIs, release by release."
 weight = 22
 
 [extra]
 slug_id = "upgrading"
 seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
+
+## From 0.38
+
+### Admin lookups never create topics
+
+`describe_topics` and the leader lookups behind partition operations never
+create a topic, whatever `allow_auto_create_topics` says. Create topics
+explicitly:
+
+```rust,compile
+use krafka::admin::{CreateTopicsOptions, NewTopic};
+
+admin
+    .create_topics([NewTopic::new("orders", 3, 1)?], CreateTopicsOptions::default())
+    .await?;
+```
+
+Check one topic with `admin.describe_topic("orders", Default::default())`.
+A broker without Metadata v4+ fails with `is_unsupported_version()`. Every
+supported broker has it.
 
 ## From 0.37
 

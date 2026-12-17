@@ -136,13 +136,14 @@ Set `isolation.level` to `read_committed` on consumers of the output.
 async with krafka.AdminClient(config) as admin:
     await admin.create_topics([krafka.NewTopic("orders", partitions=3, replication_factor=3)])
     print(await admin.list_topics())
-    description = (await admin.describe_topics(["orders"]))["orders"]
+    description = await admin.describe_topic("orders")
     cluster = await admin.describe_cluster()
     await admin.delete_topics(["orders"])
 ```
 
 A failed topic raises its error with the topic name first in the message; an existing topic
-is `BrokerError` with `code == 36`.
+is `BrokerError` with `code == 36`. `describe_topic` and `describe_topics` raise
+`UnknownTopicError` for a missing topic and never create it.
 
 ## Errors
 

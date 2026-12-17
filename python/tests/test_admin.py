@@ -48,6 +48,16 @@ async def test_describe_topics_follows_the_partition_cursor() -> None:
         assert len(described["narrow"].partitions) == 1
 
 
+@run_async
+async def test_describe_topic_never_creates_a_missing_topic() -> None:
+    async with FakeBroker() as broker, krafka.AdminClient(broker.config) as admin:
+        broker.create_topic("orders", 2)
+        assert len((await admin.describe_topic("orders")).partitions) == 2
+        with pytest.raises(krafka.UnknownTopicError):
+            await admin.describe_topic("ordrs")
+        assert "ordrs" not in await admin.list_topics()
+
+
 def test_new_topic_validates_its_arguments() -> None:
     with pytest.raises(krafka.ConfigError, match="num_partitions"):
         krafka.NewTopic("t", partitions=0)

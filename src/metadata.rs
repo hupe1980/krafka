@@ -37,7 +37,7 @@ use parking_lot::Mutex as SyncMutex;
 use tokio::sync::{Notify, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::error::{ErrorCode, KrafkaError, Result};
+use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::network::{BrokerConnection, ConnectionPool};
 use crate::protocol::{
     ApiKey, MetadataRequest, MetadataRequestTopic, MetadataResponse, VersionedDecode,
@@ -691,8 +691,12 @@ struct PendingFetch {
     catalog: Vec<CatalogQuery>,
     /// Somebody asked for every topic.
     full: bool,
-    /// Topics asked for by name.
+    /// Topics asked for by name, which the broker may create when the handle
+    /// allows it.
     topics: AHashSet<String>,
+    /// Topics asked for by name that must never be created: admin lookups.
+    lookups: AHashSet<String>,
+    lookup_waiters: Vec<oneshot::Sender<Result<()>>>,
     // Kafka ignores names when a request contains IDs. Keep separate batches.
     ids: AHashSet<[u8; 16]>,
     id_waiters: Vec<oneshot::Sender<Result<()>>>,
@@ -708,6 +712,7 @@ impl PendingFetch {
             && !self.full
             && !self.rebootstrap
             && self.waiters.is_empty()
+            && self.lookup_waiters.is_empty()
             && self.id_waiters.is_empty()
     }
 }
@@ -715,7 +720,10 @@ impl PendingFetch {
 enum Scope<'a> {
     Catalog(&'a mut [CatalogQuery]),
     All,
+    /// Names the broker may create when the handle allows it.
     Names(&'a AHashSet<String>),
+    /// Names the broker must never create.
+    Lookup(&'a AHashSet<String>),
     Ids(&'a AHashSet<[u8; 16]>),
 }
 
@@ -729,6 +737,9 @@ impl Scope<'_> {
                 request.allow_auto_topic_creation = auto_create && !names.is_empty();
                 Ok(request)
             }
+            Self::Lookup(names) => Ok(MetadataRequest::for_topics(
+                names.iter().map(String::as_str).collect(),
+            )),
             Self::Ids(_) if version < 12 => Err(KrafkaError::broker(
                 ErrorCode::UnsupportedVersion,
                 "topic ID lookup requires Metadata v12",
@@ -775,7 +786,7 @@ impl Scope<'_> {
                     cache
                 });
             }
-            Self::Names(names) => response
+            Self::Names(names) | Self::Lookup(names) => response
                 .topics
                 .retain(|t| t.name.as_ref().is_some_and(|n| names.contains(n))),
             Self::Ids(ids) => response
@@ -1071,6 +1082,31 @@ impl ClusterMetadata {
     /// fetch per backoff interval. Mirrors `Metadata.requestUpdate()`.
     pub async fn force_refresh(&self, topics: Option<&[&str]>) -> Result<()> {
         self.request(topics, true).await
+    }
+
+    /// Fetch metadata for `topics` in a request that forbids the broker to
+    /// create any of them, whatever [`with_auto_create_topics`] says. Always
+    /// fetches, like [`force_refresh`](Self::force_refresh).
+    ///
+    /// Admin lookups use this: describing or routing to a topic must not bring
+    /// it into existence.
+    ///
+    /// [`with_auto_create_topics`]: Self::with_auto_create_topics
+    pub(crate) async fn lookup(&self, topics: &[&str]) -> Result<()> {
+        self.touch_topics(topics);
+        let receiver = {
+            let mut pending = self.inner.pending.lock();
+            pending
+                .lookups
+                .extend(topics.iter().map(|name| (*name).to_string()));
+            let (sender, receiver) = oneshot::channel();
+            pending.lookup_waiters.push(sender);
+            receiver
+        };
+        self.wake_writer();
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(KrafkaError::closed("the metadata writer has stopped")))
     }
 
     /// Hand a request to the writer and wait for the fetch that covers it.
@@ -1744,13 +1780,21 @@ impl Inner {
                 }
             };
 
-            let version = conn
-                .negotiate_api_version(
-                    ApiKey::Metadata,
-                    crate::protocol::versions::METADATA_MAX,
-                    crate::protocol::versions::METADATA_MIN,
-                )
-                .unwrap_or(crate::protocol::versions::METADATA_MIN);
+            // Never guess a version: below v4 a named lookup cannot forbid
+            // topic creation.
+            let (min, max) = (
+                crate::protocol::versions::METADATA_MIN,
+                crate::protocol::versions::METADATA_MAX,
+            );
+            let Some(version) = conn.negotiate_api_version(ApiKey::Metadata, max, min) else {
+                return Err(KrafkaError::protocol_kind(
+                    ProtocolErrorKind::UnknownApiVersion,
+                    format!(
+                        "broker {} supports no Metadata version in v{min}..=v{max}",
+                        conn.address()
+                    ),
+                ));
+            };
 
             let request = scope.request(version, self.auto_create_topics)?;
             let mut response = conn
@@ -1952,7 +1996,12 @@ impl Inner {
     /// Fail every waiting request: the handle is gone.
     fn fail_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock());
-        for waiter in pending.waiters.into_iter().chain(pending.id_waiters) {
+        for waiter in pending
+            .waiters
+            .into_iter()
+            .chain(pending.lookup_waiters)
+            .chain(pending.id_waiters)
+        {
             let _ = waiter.send(Err(KrafkaError::closed("cluster metadata was dropped")));
         }
     }
@@ -2023,6 +2072,13 @@ async fn run_writer(inner: Arc<Inner>) {
                 .rebootstrap("a broker reported a misrouted connection (REBOOTSTRAP_REQUIRED)")
                 .await;
         }
+        // A full fetch names no topic, and a handle that cannot create
+        // topics sends the same request for both kinds of name: either way one
+        // fetch answers the lookups too.
+        if batch.full || !inner.auto_create_topics {
+            batch.topics.extend(std::mem::take(&mut batch.lookups));
+            batch.waiters.append(&mut batch.lookup_waiters);
+        }
         let named = if batch.full {
             Scope::All
         } else {
@@ -2030,6 +2086,7 @@ async fn run_writer(inner: Arc<Inner>) {
         };
         for (scope, waiters) in [
             (named, batch.waiters),
+            (Scope::Lookup(&batch.lookups), batch.lookup_waiters),
             (Scope::Ids(&batch.ids), batch.id_waiters),
         ] {
             if waiters.iter().all(oneshot::Sender::is_closed) {
@@ -2417,13 +2474,89 @@ mod tests {
     fn broker_discovery_sends_empty_topics_and_discards_unsolicited_entries() {
         let names = AHashSet::new();
         let mut scope = Scope::Names(&names);
-        let request = scope.request(1, true).unwrap();
+        let request = scope.request(4, true).unwrap();
         assert!(request.topics.unwrap().is_empty());
         assert!(!request.allow_auto_topic_creation);
         let mut reply = ok_topics_response(&["unsolicited"]);
         scope.restrict(&mut reply);
         assert!(reply.topics.is_empty());
         assert_eq!(reply.brokers.len(), 1);
+    }
+
+    /// A lookup forbids creation on every version that can say so, even when
+    /// the handle allows it; ordinary names follow the handle.
+    #[test]
+    fn a_lookup_scope_forbids_creation_on_every_version() {
+        let names: AHashSet<String> = ["t".to_string()].into_iter().collect();
+        for version in
+            crate::protocol::versions::METADATA_MIN..=crate::protocol::versions::METADATA_MAX
+        {
+            for (scope, permits) in [(Scope::Lookup(&names), false), (Scope::Names(&names), true)] {
+                let request = scope.request(version, true).unwrap();
+                assert_eq!(request.allow_auto_topic_creation, permits, "v{version}");
+                let mut wire = bytes::BytesMut::new();
+                request.encode_versioned(version, &mut wire).unwrap();
+            }
+        }
+    }
+
+    /// Names the broker may create and names it must not, asked for at once
+    /// on a handle that allows creation, go out in separate requests.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn a_lookup_never_rides_in_a_request_that_may_create() {
+        use crate::testing::{ApiKey, FakeBroker};
+        let broker = FakeBroker::start_in_memory(1);
+        let kafka = broker
+            .kafka()
+            .allow_auto_create_topics(true)
+            .connect()
+            .await
+            .unwrap();
+        let metadata = kafka.metadata();
+        broker.clear_requests();
+
+        let (created, looked_up) = tokio::join!(
+            metadata.force_refresh(Some(&["made"])),
+            metadata.lookup(&["absent"])
+        );
+        created.unwrap();
+        looked_up.unwrap();
+
+        assert!(broker.topic_id("made").is_some());
+        assert!(
+            broker.topic_id("absent").is_none(),
+            "a lookup created its topic"
+        );
+        assert_eq!(broker.request_count(ApiKey::Metadata), 2);
+        assert_eq!(
+            metadata.topic_error("absent"),
+            Some(ErrorCode::UnknownTopicOrPartition)
+        );
+    }
+
+    /// On a handle that cannot create topics both kinds of name share one
+    /// request.
+    #[cfg(feature = "test-broker")]
+    #[tokio::test]
+    async fn lookups_join_the_batch_when_the_handle_cannot_create() {
+        use crate::testing::{ApiKey, FakeBroker};
+        let broker = FakeBroker::start_in_memory(1);
+        broker.create_topic("a", 1);
+        broker.create_topic("b", 1);
+        let kafka = broker.kafka().connect().await.unwrap();
+        let metadata = kafka.metadata();
+        broker.clear_requests();
+
+        let (a, b) = tokio::join!(
+            metadata.force_refresh(Some(&["a"])),
+            metadata.lookup(&["b"])
+        );
+        a.unwrap();
+        b.unwrap();
+
+        assert_eq!(broker.request_count(ApiKey::Metadata), 1);
+        assert!(metadata.topic("a").is_some() && metadata.topic("b").is_some());
     }
 
     #[test]

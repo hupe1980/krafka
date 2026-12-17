@@ -50,15 +50,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let topics = admin.list_topics(Default::default()).await?;
     println!("{} topics", topics.len());
 
-    for (name, description) in admin.describe_topics([TOPIC], Default::default()).await? {
-        let description = description?;
-        println!("{name}:");
-        for partition in &description.partitions {
-            println!(
-                "  partition {} leader={:?} replicas={:?} isr={:?}",
-                partition.partition, partition.leader, partition.replicas, partition.isr
-            );
-        }
+    let description = admin.describe_topic(TOPIC, Default::default()).await?;
+    println!("{TOPIC}:");
+    for partition in &description.partitions {
+        println!(
+            "  partition {} leader={:?} replicas={:?} isr={:?}",
+            partition.partition, partition.leader, partition.replicas, partition.isr
+        );
     }
 
     for (name, result) in admin.delete_topics([TOPIC], Default::default()).await? {

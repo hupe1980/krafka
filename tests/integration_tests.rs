@@ -999,6 +999,56 @@ async fn test_auto_create_topics_materialises_the_topic() {
     producer.close().await.unwrap();
 }
 
+/// The same willingness on the handle never reaches an admin lookup: the
+/// broker creates on request, yet describing or listing offsets of a missing
+/// topic leaves it missing.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_admin_lookups_never_create_topics() {
+    use krafka::admin::{
+        DescribeTopicsOptions, ListOffsetsOptions, ListTopicsOptions, OffsetSpec, TopicPartition,
+    };
+    use krafka::error::{ErrorCode, KrafkaError};
+
+    let topic = "never-created-by-a-lookup";
+    let bootstrap_servers = kafka();
+    let admin = krafka::Kafka::builder(&bootstrap_servers)
+        .allow_auto_create_topics(true)
+        .connect()
+        .await
+        .expect("Failed to connect")
+        .admin();
+
+    let described = admin
+        .describe_topic(topic, DescribeTopicsOptions::default())
+        .await;
+    assert!(
+        matches!(
+            described,
+            Err(KrafkaError::Broker {
+                code: ErrorCode::UnknownTopicOrPartition,
+                ..
+            })
+        ),
+        "got: {described:?}"
+    );
+    let _ = admin
+        .list_offsets(
+            [(TopicPartition::new(topic, 0), OffsetSpec::Latest)],
+            ListOffsetsOptions::default().timeout(Duration::from_secs(3)),
+        )
+        .await;
+
+    let topics = admin
+        .list_topics(ListTopicsOptions::default())
+        .await
+        .expect("list topics");
+    assert!(
+        !topics.iter().any(|t| t == topic),
+        "a lookup created {topic}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Docker"]
 async fn test_standalone_subscription_picks_up_a_topic_created_later() {

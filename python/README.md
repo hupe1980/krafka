@@ -81,6 +81,7 @@ async with krafka.TransactionalProducer(config, "orders-tx") as producer:
 async with krafka.AdminClient(config) as admin:
     await admin.create_topics([krafka.NewTopic("orders", partitions=3, replication_factor=3)])
     print(await admin.list_topics())
+    print(await admin.describe_topic("orders"))  # never creates a missing topic
 ```
 
 ## Errors

@@ -465,7 +465,7 @@ let producer = krafka::Kafka::builder("localhost:9092")
     .await?;
 ```
 
-The broker must also set `auto.create.topics.enable=true`. The flag is **off by default**, unlike the Java producer, so a misspelled topic fails instead of being created. It applies to every client built from the `Kafka` handle.
+The broker must also set `auto.create.topics.enable=true`. The flag is **off by default**, unlike the Java producer, so a misspelled topic fails instead of being created. It applies to the producers and consumers built from the `Kafka` handle. Admin lookups never create a topic.
 
 ## Error Handling
 

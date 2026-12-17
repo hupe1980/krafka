@@ -368,8 +368,14 @@ class AdminClient:
 
     async def describe_topics(self, names: Iterable[str]) -> dict[str, TopicDescription]:
         """Partitions, leaders and replicas of each topic. A missing topic raises
-        :class:`krafka.UnknownTopicError`."""
+        :class:`krafka.UnknownTopicError`. Looking a topic up never creates it."""
         return await self._native.describe_topics(list(names))
+
+    async def describe_topic(self, name: str) -> TopicDescription:
+        """One topic's partitions, leaders and replicas, from one named request.
+        A missing topic raises :class:`krafka.UnknownTopicError`; looking it up
+        never creates it."""
+        return (await self._native.describe_topics([name]))[name]
 
     async def describe_cluster(self) -> ClusterDescription:
         """The cluster id, the controller and the brokers."""

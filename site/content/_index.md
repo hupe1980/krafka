@@ -40,6 +40,10 @@ q = "Does connecting to Kafka load every topic?"
 a = "No. krafka discovers brokers first and fetches partition metadata on demand. Listing topics scans the catalog without caching every partition."
 
 [[extra.faq]]
+q = "Can describing a Kafka topic create it?"
+a = "Not in krafka. `describe_topic`, `describe_topics` and other admin lookups always tell the broker not to create the topic, even when `allow_auto_create_topics` is on. A missing topic returns `UnknownTopicOrPartition`."
+
+[[extra.faq]]
 q = "Does Kafka consumer polling wait for every broker?"
 a = "No. In krafka, `poll()` can return records from one broker while others wait for data. Each consumer keeps at most one fetch per broker across polls."
 

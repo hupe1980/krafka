@@ -1,6 +1,6 @@
 +++
 title = "Admin Client"
-description = "Manage Kafka from Rust: topics, partitions, configs, ACLs, quotas, consumer and share group offsets, transactions, features and the KRaft quorum."
+description = "Manage Kafka from Rust: create and describe topics without auto-creation, partitions, configs, ACLs, quotas, group offsets, transactions and the KRaft quorum."
 weight = 60
 
 [extra]
@@ -192,7 +192,29 @@ let results = admin
 `list_topics` scans the catalog and returns sorted names without caching every
 partition. Set `include_internal(true)` to include internal topics. `describe_topics` returns partitions,
 leaders, replicas and ISR — and, on brokers with `DescribeTopicPartitions`
-(KIP-966), eligible leader replicas:
+(KIP-966), eligible leader replicas. It fetches only the named topics.
+
+Admin lookups never create a topic. Describing a missing topic, listing its
+offsets or routing to it returns `UnknownTopicOrPartition`. This holds even when
+the handle sets `allow_auto_create_topics(true)`, which applies only to
+producers and consumers.
+
+`describe_topic` checks one topic with one request:
+
+```rust,compile
+use krafka::admin::DescribeTopicsOptions;
+use krafka::error::{ErrorCode, KrafkaError};
+
+match admin.describe_topic("orders", DescribeTopicsOptions::default()).await {
+    Ok(topic) => println!("orders: {} partitions", topic.partitions.len()),
+    Err(KrafkaError::Broker { code: ErrorCode::UnknownTopicOrPartition, .. }) => {
+        eprintln!("orders does not exist");
+    }
+    Err(e) => return Err(e.into()),
+}
+```
+
+`describe_topics` describes several at once, with a result per topic:
 
 ```rust,compile
 use krafka::admin::DescribeTopicsOptions;

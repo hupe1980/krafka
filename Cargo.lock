@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "krafka"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "krafka-python"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "bytes",
  "futures",

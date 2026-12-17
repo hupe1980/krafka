@@ -28,8 +28,8 @@ pub struct MetadataRequestTopic {
 impl MetadataRequest {
     /// Create a request for all topics.
     ///
-    /// `topics: None`. `encode_v0` converts this to an empty array (v0 is
-    /// non-nullable); `encode_v1`+ emits a null array.
+    /// `topics: None` encodes as a null array, which every supported version
+    /// reads as "all topics" and which never creates a topic.
     pub fn all_topics() -> Self {
         Self {
             topics: None,
@@ -77,18 +77,14 @@ impl MetadataRequest {
             .collect()
     }
 
-    /// Encode for version 1-3 (topics is nullable; `None` → null array = "all topics").
-    pub fn encode_v1(&self, buf: &mut impl BufMut) -> Result<()> {
+    /// Encode for version 4-7: a nullable topic array (`None` means every
+    /// topic) and `allow_auto_topic_creation`, which v4 introduced. Versions
+    /// 1-3 lack the flag, so the client never sends them.
+    pub fn encode_v4(&self, buf: &mut impl BufMut) -> Result<()> {
         match &self.topics {
             None => KafkaArray::<KafkaString>::null().try_encode(buf)?,
             Some(topics) => KafkaArray::new(Self::topic_names(topics)?).try_encode(buf)?,
         }
-        Ok(())
-    }
-
-    /// Encode for version 4-7.
-    pub fn encode_v4(&self, buf: &mut impl BufMut) -> Result<()> {
-        self.encode_v1(buf)?;
         buf.put_u8(if self.allow_auto_topic_creation { 1 } else { 0 });
         Ok(())
     }
@@ -296,45 +292,9 @@ pub struct MetadataPartitionResponse {
 }
 
 impl MetadataResponse {
-    /// Decode from version 1.
-    ///
-    /// v1 adds broker rack, controller_id, and topic is_internal.
-    pub fn decode_v1(buf: &mut impl Buf) -> Result<Self> {
-        let brokers = decode_array::<MetadataBrokerV1, _>(buf)?;
-        let controller_id = i32::decode(buf)?;
-        let topics = decode_array::<MetadataTopicResponseV1, _>(buf)?;
-        Ok(Self {
-            throttle_time_ms: 0,
-            brokers,
-            cluster_id: None,
-            controller_id,
-            topics,
-            error_code: ErrorCode::None,
-        })
-    }
-
-    /// Decode from version 2.
-    ///
-    /// v2 adds cluster_id.
-    pub fn decode_v2(buf: &mut impl Buf) -> Result<Self> {
-        let brokers = decode_array::<MetadataBrokerV1, _>(buf)?;
-        let cluster_id = KafkaString::decode(buf)?.0;
-        let controller_id = i32::decode(buf)?;
-        let topics = decode_array::<MetadataTopicResponseV1, _>(buf)?;
-        Ok(Self {
-            throttle_time_ms: 0,
-            brokers,
-            cluster_id,
-            controller_id,
-            topics,
-            error_code: ErrorCode::None,
-        })
-    }
-
-    /// Decode from version 3-4.
-    ///
-    /// v3 adds throttle_time_ms. v4 only changes the request (allow_auto_topic_creation).
-    pub fn decode_v3(buf: &mut impl Buf) -> Result<Self> {
+    /// Decode from version 4. The response is v3's: throttle time, cluster ID
+    /// and controller; v4 changed only the request.
+    pub fn decode_v4(buf: &mut impl Buf) -> Result<Self> {
         Self::decode_v3_plus::<MetadataTopicResponseV1>(buf)
     }
 
@@ -962,7 +922,6 @@ impl From<MetadataTopicResponseV10> for MetadataTopicResponse {
 impl VersionedEncode for MetadataRequest {
     fn encode_versioned(&self, version: i16, buf: &mut impl BufMut) -> Result<()> {
         match version {
-            1..=3 => self.encode_v1(buf)?,
             4..=7 => self.encode_v4(buf)?,
             8 => self.encode_v8(buf)?,
             9 => self.encode_v9(buf)?,
@@ -978,9 +937,7 @@ impl VersionedEncode for MetadataRequest {
 impl VersionedDecode for MetadataResponse {
     fn decode_versioned(version: i16, buf: &mut impl Buf) -> Result<Self> {
         match version {
-            1 => Self::decode_v1(buf),
-            2 => Self::decode_v2(buf),
-            3..=4 => Self::decode_v3(buf),
+            4 => Self::decode_v4(buf),
             5..=6 => Self::decode_v5(buf),
             7 => Self::decode_v7(buf),
             8 => Self::decode_v8(buf),
@@ -1058,14 +1015,14 @@ mod tests {
         assert!(request.topics.is_none());
     }
 
-    /// v1+: topics is nullable — `None` encodes as null array (length -1).
+    /// `None` encodes as a null array (length -1), and a catalog request
+    /// never permits creation.
     #[test]
-    fn test_metadata_request_all_topics_encode_v1() {
+    fn test_metadata_request_all_topics_encode_v4() {
         let request = MetadataRequest::all_topics();
         let mut buf = BytesMut::new();
-        request.encode_v1(&mut buf).unwrap();
-        // v1+: null array (-1 length) means "all topics"
-        assert_eq!(i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]), -1);
+        request.encode_v4(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0xff, 0xff, 0xff, 0xff, 0]);
     }
 
     #[test]
@@ -1083,26 +1040,34 @@ mod tests {
         assert!(request.encode_versioned(0, &mut buf).is_err());
     }
 
+    /// Versions 1-3 cannot carry `allow_auto_topic_creation`, so neither
+    /// direction of the codec accepts them.
     #[test]
-    fn test_versioned_encode_metadata_request_v1() {
-        let request = MetadataRequest::all_topics();
-        let mut buf = BytesMut::new();
-        request.encode_versioned(1, &mut buf).unwrap();
-        let mut expected = BytesMut::new();
-        request.encode_v1(&mut expected).unwrap();
-        assert_eq!(buf, expected);
+    fn test_versioned_metadata_rejects_versions_without_the_creation_flag() {
+        let request = MetadataRequest::for_topics(vec!["t"]);
+        for version in 1..=3 {
+            assert!(
+                request
+                    .encode_versioned(version, &mut BytesMut::new())
+                    .is_err()
+            );
+            let mut empty = bytes::Bytes::new();
+            assert!(MetadataResponse::decode_versioned(version, &mut empty).is_err());
+        }
     }
 
-    /// v1 and v4 encode differently for all_topics(): null array vs nullable array with allow_auto_topic_creation.
+    /// v4 is the first version that can forbid creation.
     #[test]
-    fn test_versioned_encode_metadata_v1_vs_v4_all_topics() {
-        let request = MetadataRequest::all_topics();
-        let mut buf_v1 = BytesMut::new();
-        request.encode_versioned(1, &mut buf_v1).unwrap();
-        let mut buf_v4 = BytesMut::new();
-        request.encode_versioned(4, &mut buf_v4).unwrap();
-        // v1 and v4 should produce different output (v4 adds allow_auto_topic_creation)
-        assert_ne!(buf_v1, buf_v4);
+    fn test_metadata_request_v4_encodes_the_creation_flag() {
+        let mut request = MetadataRequest::for_topics(vec!["t"]);
+        let mut forbid = BytesMut::new();
+        request.encode_versioned(4, &mut forbid).unwrap();
+        assert_eq!(forbid.last(), Some(&0));
+        request.allow_auto_topic_creation = true;
+        let mut permit = BytesMut::new();
+        request.encode_versioned(4, &mut permit).unwrap();
+        assert_eq!(permit.last(), Some(&1));
+        assert_eq!(forbid.len(), permit.len());
     }
 
     #[test]
@@ -1155,97 +1120,7 @@ mod tests {
         assert!(MetadataResponse::decode_versioned(0, &mut buf.freeze()).is_err());
     }
 
-    /// Build a v1 Metadata response on the wire:
-    /// brokers (with rack) + controller_id + topics (with is_internal).
-    #[test]
-    fn test_metadata_response_decode_v1() {
-        let mut buf = BytesMut::new();
-        // 1 broker
-        buf.put_i32(1);
-        buf.put_i32(1); // node_id
-        let host = b"broker1";
-        buf.put_i16(host.len() as i16);
-        buf.put_slice(host);
-        buf.put_i32(9092); // port
-        let rack = b"us-east-1a";
-        buf.put_i16(rack.len() as i16);
-        buf.put_slice(rack); // rack
-        // controller_id
-        buf.put_i32(1);
-        // 1 topic
-        buf.put_i32(1);
-        buf.put_i16(0); // error_code
-        let topic = b"test";
-        buf.put_i16(topic.len() as i16);
-        buf.put_slice(topic);
-        buf.put_u8(0); // is_internal = false
-        // 1 partition
-        buf.put_i32(1);
-        buf.put_i16(0); // error_code
-        buf.put_i32(0); // partition_index
-        buf.put_i32(1); // leader_id
-        buf.put_i32(1); // replicas count
-        buf.put_i32(1); // replica
-        buf.put_i32(1); // isr count
-        buf.put_i32(1); // isr
-
-        let resp = MetadataResponse::decode_versioned(1, &mut buf.freeze()).unwrap();
-        assert_eq!(resp.brokers.len(), 1);
-        assert_eq!(resp.brokers[0].rack.as_deref(), Some("us-east-1a"));
-        assert_eq!(resp.controller_id, 1);
-        assert_eq!(resp.cluster_id, None);
-        assert_eq!(resp.throttle_time_ms, 0);
-        assert_eq!(resp.topics[0].partitions[0].leader_epoch, -1);
-    }
-
-    /// v2 adds cluster_id.
-    #[test]
-    fn test_metadata_response_decode_v2() {
-        let mut buf = BytesMut::new();
-        // 1 broker
-        buf.put_i32(1);
-        buf.put_i32(1);
-        let host = b"broker1";
-        buf.put_i16(host.len() as i16);
-        buf.put_slice(host);
-        buf.put_i32(9092);
-        let rack = b"rack-a";
-        buf.put_i16(rack.len() as i16);
-        buf.put_slice(rack);
-        // cluster_id
-        let cid = b"abc-cluster";
-        buf.put_i16(cid.len() as i16);
-        buf.put_slice(cid);
-        // controller_id
-        buf.put_i32(1);
-        // 0 topics
-        buf.put_i32(0);
-
-        let resp = MetadataResponse::decode_versioned(2, &mut buf.freeze()).unwrap();
-        assert_eq!(resp.cluster_id.as_deref(), Some("abc-cluster"));
-        assert_eq!(resp.brokers[0].rack.as_deref(), Some("rack-a"));
-    }
-
-    /// v3 adds throttle_time_ms.
-    #[test]
-    fn test_metadata_response_decode_v3() {
-        let mut buf = BytesMut::new();
-        buf.put_i32(50); // throttle_time_ms
-        // 0 brokers
-        buf.put_i32(0);
-        // cluster_id = null
-        buf.put_i16(-1);
-        // controller_id
-        buf.put_i32(-1);
-        // 0 topics
-        buf.put_i32(0);
-
-        let resp = MetadataResponse::decode_versioned(3, &mut buf.freeze()).unwrap();
-        assert_eq!(resp.throttle_time_ms, 50);
-        assert_eq!(resp.cluster_id, None);
-    }
-
-    /// v4 response is same wire format as v3.
+    /// v4: throttle time, cluster ID and controller.
     #[test]
     fn test_metadata_response_decode_v4() {
         let mut buf = BytesMut::new();
@@ -1632,18 +1507,6 @@ mod tests {
         assert_eq!(buf_v11, buf_v12);
     }
 
-    /// Encode v4 adds allow_auto_topic_creation byte on top of v1.
-    #[test]
-    fn test_metadata_request_encode_v4_adds_auto_create() {
-        let request = MetadataRequest::all_topics();
-        let mut buf_v1 = BytesMut::new();
-        request.encode_v1(&mut buf_v1).unwrap();
-        let mut buf_v4 = BytesMut::new();
-        request.encode_v4(&mut buf_v4).unwrap();
-        // v4 = v1 + 1 byte (allow_auto_topic_creation)
-        assert_eq!(buf_v4.len(), buf_v1.len() + 1);
-    }
-
     /// v10 encode adds 16-byte topic_id per entry vs v9.
     #[test]
     fn test_metadata_request_encode_v10_adds_topic_id() {
@@ -1781,16 +1644,6 @@ mod tests {
     }
 
     // ---- Story 1.6: Metadata ----
-
-    #[test]
-    fn test_metadata_request_v1_encodes_null_topics() {
-        let request = MetadataRequest::all_topics();
-        let mut buf = BytesMut::new();
-        request.encode_versioned(1, &mut buf).unwrap();
-        let mut r = buf.freeze();
-        // v1: null array = -1 (all topics)
-        assert_eq!(i32::decode(&mut r).unwrap(), -1);
-    }
 
     #[test]
     fn test_metadata_request_v9_flexible_encoding() {

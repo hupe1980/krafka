@@ -28,8 +28,8 @@ For Python asyncio, install [krafka from PyPI](https://pypi.org/project/krafka/)
 - **Outages retry, refusals stop.** A broker, DNS or identity-provider outage
   is retried inside the client, and a refused credential fails at once;
   `is_retriable()` and `is_fatal()` tell the two apart.
-- **On-demand metadata.** Connecting discovers brokers. Listing topics
-  returns names without caching every partition.
+- **On-demand, read-only metadata.** Connecting discovers brokers. Listing
+  topics skips the partition cache, and admin lookups never create a topic.
 - **Independent fetches.** `poll()` and `recv()` return ready records while
   other brokers wait or retry. Fetches can overlap batch processing.
 - **Current protocol.** The API version table is diffed against Kafka's
@@ -222,7 +222,7 @@ the `test-broker` ones run without Kafka.
 | [`concurrent`](examples/concurrent/main.rs) | per-partition concurrency that commits finished records (`test-broker`) |
 | [`share_consumer`](examples/share_consumer.rs) | KIP-932 acknowledgements |
 | [`exactly_once`](examples/exactly_once.rs) | consume-transform-produce with `send_offsets` |
-| [`admin`](examples/admin.rs) | describe the cluster; create and delete a topic |
+| [`admin`](examples/admin.rs) | describe the cluster; create, describe and delete a topic |
 | [`metrics`](examples/metrics.rs) / [`tracing`](examples/tracing.rs) | Prometheus text; spans with `tracing-subscriber` |
 | [`authentication`](examples/authentication.rs) | TLS and SASL from `KAFKA_*` variables or `client.properties` |
 | [`oauth_oidc`](examples/oauth_oidc.rs) / [`msk_iam`](examples/msk_iam.rs) | OIDC tokens; MSK IAM with EKS Pod Identity |
