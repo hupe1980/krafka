@@ -248,9 +248,10 @@ pub(crate) fn node_endpoints_field(endpoints: &[(i32, &str, i32)]) -> Result<Tag
 
 /// Metadata request, v8 wire format.
 ///
-/// Mirrors `MetadataRequest::encode_v8`.
+/// Metadata v12 and v13 select topics by name or by UUID.
 #[derive(Debug, Clone)]
 pub(crate) struct MetadataReq {
+    pub ids: Vec<[u8; 16]>,
     /// Requested topics; `None` means "every topic in the cluster".
     pub topics: Option<Vec<String>>,
     /// Whether the client permits the broker to create missing topics.
@@ -263,12 +264,8 @@ impl MetadataReq {
     /// v12 differs from v8 in three ways that matter here: compact
     /// encodings throughout, a 16-byte `TopicId` before each topic name, and
     /// the removal of `IncludeClusterAuthorizedOperations`.
-    ///
-    /// A topic entry may carry a UUID instead of a name (that is the point of
-    /// v12), but krafka only ever *requests* by name, so a null name is
-    /// reported rather than silently resolved — the fake broker should not
-    /// invent behaviour the client does not exercise.
     pub(crate) fn read_v12(buf: &mut impl Buf) -> Result<Self> {
+        let mut ids = Vec::new();
         let topics = match read_compact_nullable_array_len(buf)? {
             None => None,
             Some(count) => {
@@ -282,15 +279,12 @@ impl MetadataReq {
                     }
                     let mut topic_id = [0u8; 16];
                     buf.copy_to_slice(&mut topic_id);
-                    let name = read_compact_nullable_string(buf)?.ok_or_else(|| {
-                        crate::error::KrafkaError::protocol_kind(
-                            crate::error::ProtocolErrorKind::InvalidValue,
-                            "fake broker: Metadata v12 topic lookup by UUID is not modelled; \
-                             krafka always requests by name",
-                        )
-                    })?;
+                    if let Some(name) = read_compact_nullable_string(buf)? {
+                        names.push(name);
+                    } else {
+                        ids.push(topic_id);
+                    }
                     skip_tagged_fields(buf)?;
-                    names.push(name);
                 }
                 Some(names)
             }
@@ -302,6 +296,7 @@ impl MetadataReq {
         skip_tagged_fields(buf)?;
         Ok(Self {
             topics,
+            ids,
             allow_auto_topic_creation,
         })
     }

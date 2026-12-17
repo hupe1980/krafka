@@ -192,9 +192,12 @@ One writer task per `Kafka` handle owns the cluster view: brokers
 (`(topic, partition) → broker`). Readers load the current snapshot without
 locking.
 
-- Callers ask the writer for topics and wait for the fetch that covers them;
-  concurrent requests merge into one `Metadata` request, spaced by an
-  exponential, jittered backoff.
+- Bootstrap sends an empty topic array to discover brokers, the controller
+  and cluster ID. A null array requests every topic and is reserved for
+  explicit enumeration, including client-side pattern matching.
+- The writer batches topic names separately from topic IDs. KIP-848 resolves
+  missing assignment IDs through Metadata v12+ even for broker-side patterns.
+  After successful discovery the first topic lookup can start immediately.
 - Leader hints from Fetch and Produce responses (KIP-951) and rebootstraps go
   through the same writer, so no update overwrites one it did not see.
 - Within one topic ID a cached leader epoch never goes backwards (KIP-320); a

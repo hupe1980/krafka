@@ -304,13 +304,10 @@ impl GroupCoordinator {
         self.member_epoch
             .store(response.member_epoch, Ordering::Release);
 
-        let Some(ref assignment) = response.assignment else {
-            // A null assignment means "unchanged"; an accepted epoch confirms
-            // membership. Topic ids that did not resolve earlier may resolve
-            // now.
-            if !self.target_assignment.read().is_empty() {
-                self.resolve_target_assignment();
-            } else if response.member_epoch > 0 {
+        if let Some(assignment) = &response.assignment {
+            *self.target_assignment.write() = assignment.topic_partitions.clone();
+        } else if self.target_assignment.read().is_empty() {
+            if response.member_epoch > 0 {
                 let mut inner = self.inner.write();
                 if inner.state != GroupState::Stable {
                     inner.state = GroupState::Stable;
@@ -319,20 +316,21 @@ impl GroupCoordinator {
                 }
             }
             return Ok(());
-        };
+        }
 
-        *self.target_assignment.write() = assignment.topic_partitions.clone();
-        let mut unresolved = self.resolve_target_assignment();
-        if unresolved {
-            if let Err(e) = self.metadata.refresh().await {
+        // A null assignment means unchanged. Retry any misses from an earlier
+        // heartbeat, including broker-side patterns where no names are known.
+        let missing = self.resolve_target_assignment();
+        if !missing.is_empty() {
+            if let Err(e) = self.metadata.refresh_ids(missing).await {
                 warn!(
                     "Metadata refresh for topic ids of group '{}' failed: {}",
                     self.group_id, e
                 );
             }
-            unresolved = self.resolve_target_assignment();
-        }
-        if unresolved {
+            if self.resolve_target_assignment().is_empty() {
+                return Ok(());
+            }
             warn!(
                 "KIP-848 assignment for group '{}' names topic ids that metadata does not \
                  resolve; they are assigned once it does",
@@ -343,14 +341,14 @@ impl GroupCoordinator {
     }
 
     /// Resolve the stored target assignment's topic ids to names and install
-    /// it. Returns whether some ids are still unknown.
+    /// it. Returns the IDs still unknown.
     ///
     /// Resolution tries the metadata cache, then the local id → name cache
     /// that survives a metadata flush.
-    fn resolve_target_assignment(&self) -> bool {
+    fn resolve_target_assignment(&self) -> Vec<[u8; 16]> {
         let target = self.target_assignment.read().clone();
         let mut assignment = MemberAssignment::empty();
-        let mut unresolved = false;
+        let mut unresolved = Vec::new();
         {
             let mut cache = self.topic_names_cache.write();
             for tp in &target {
@@ -360,7 +358,7 @@ impl GroupCoordinator {
                 } else if let Some(name) = cache.get(&tp.topic_id) {
                     assignment.add(name.clone(), tp.partitions.clone());
                 } else {
-                    unresolved = true;
+                    unresolved.push(tp.topic_id);
                 }
             }
         }

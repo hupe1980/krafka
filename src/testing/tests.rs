@@ -1873,30 +1873,26 @@ async fn a_departing_kip848_member_hands_its_partitions_back() {
 
 /// `max_response_size` must bound the frame the reader accepts.
 ///
-/// A 1 KiB ceiling against a metadata response describing 128 partitions: the
-/// connection must fail rather than accept the oversized frame. If the setting
-/// never reached `Decoder::with_max_size`, the client would connect happily.
-///
-/// The partition count matters: with eight partitions the response fits
-/// inside 1 KiB and the test would pass for the wrong reason.
+/// Bootstrap fits in 1 KiB even with 128 partitions. Explicit enumeration
+/// must hit the configured frame limit on the very same connection.
 #[tokio::test]
 async fn transport_max_response_size_reaches_the_frame_decoder() {
     let broker = FakeBroker::start().await.unwrap();
     for topic in ["alpha", "bravo", "charlie", "delta"] {
         broker.create_topic(topic, 32);
     }
-
-    let result = crate::Kafka::builder(broker.bootstrap_servers())
+    let kafka = crate::Kafka::builder(broker.bootstrap_servers())
         .request_timeout(SHORT_REQUEST_TIMEOUT)
         .connect_timeout(SHORT_CONNECT_TIMEOUT)
-        // 1 KiB is the enforced minimum, and far below a metadata response
-        // describing 128 partitions.
         .max_response_size(1024)
         .connect()
-        .await;
-
-    let err =
-        result.expect_err("a 1 KiB response ceiling must reject a 128-partition metadata response");
+        .await
+        .expect("broker discovery fits in 1 KiB");
+    let err = kafka
+        .metadata()
+        .refresh()
+        .await
+        .expect_err("a 1 KiB response ceiling must reject a 128-partition metadata response");
     let message = err.to_string();
     assert!(
         message.contains("exceeds maximum")
@@ -1906,22 +1902,42 @@ async fn transport_max_response_size_reaches_the_frame_decoder() {
     );
 }
 
-/// The same cluster, with the default ceiling, must connect — otherwise the
-/// test above would pass for the wrong reason (a broken fake broker, an
-/// unrelated connect failure).
+/// The same response fits under the default limit.
 #[tokio::test]
 async fn transport_default_response_size_still_connects() {
     let broker = FakeBroker::start().await.unwrap();
     for topic in ["alpha", "bravo", "charlie", "delta"] {
         broker.create_topic(topic, 32);
     }
-
-    crate::Kafka::builder(broker.bootstrap_servers())
+    let kafka = crate::Kafka::builder(broker.bootstrap_servers())
         .request_timeout(SHORT_REQUEST_TIMEOUT)
         .connect_timeout(SHORT_CONNECT_TIMEOUT)
         .connect()
         .await
-        .expect("the default ceiling must not reject a normal metadata response");
+        .unwrap();
+    kafka.metadata().refresh().await.unwrap();
+    assert_eq!(kafka.metadata().topics_arc().len(), 4);
+}
+
+#[tokio::test]
+async fn concurrent_metadata_names_and_ids_are_separate_and_scoped() {
+    let broker = FakeBroker::start().await.unwrap();
+    for topic in ["named", "assigned", "unrelated"] {
+        broker.create_topic(topic, 1);
+    }
+    let kafka = broker.kafka().connect().await.unwrap();
+    let metadata = kafka.metadata();
+    let id = broker.topic_id("assigned").unwrap();
+    let (a, b) = tokio::join!(
+        metadata.refresh_for_topics(Some(&["named"])),
+        metadata.refresh_ids(vec![id, [255; 16]])
+    );
+    a.unwrap();
+    b.unwrap();
+    assert!(metadata.topic("named").is_some());
+    assert_eq!(metadata.topic_name_for_id(&id).as_deref(), Some("assigned"));
+    assert!(metadata.topic("unrelated").is_none());
+    assert_eq!(broker.request_count(ApiKey::Metadata), 3);
 }
 
 /// `max_connections` must bound the pool, not just live in the config struct.

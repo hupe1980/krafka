@@ -2629,3 +2629,30 @@ async fn independent_fetch_keeps_a_partially_buffered_broker_responsive() {
     assert_eq!(records.first().map(|r| r.offset), Some(2));
     consumer.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn discovery_and_named_subscriptions_exclude_unrelated_topics() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 2);
+    broker.create_topic("unrelated", 100);
+    let kafka = broker.kafka().connect().await.unwrap();
+    let consumer = kafka
+        .consumer("scope")
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .group_protocol(GroupProtocol::Consumer)
+        .build()
+        .await
+        .unwrap();
+    let initial = consumer.fetch_metadata(None).await.unwrap();
+    assert_eq!(initial.brokers.len(), 1);
+    assert!(initial.topics.is_empty());
+    consumer.subscribe(["events"]).await.unwrap();
+    produce_to(&broker, "events", 0, 1).await;
+    assert_eq!(consumer.poll(T).await.unwrap().len(), 1);
+    let cached = consumer.fetch_metadata(None).await.unwrap();
+    assert_eq!(cached.topics.len(), 1);
+    assert_eq!(cached.topics[0].name, "events");
+    let all = kafka.admin().list_topics(Default::default()).await.unwrap();
+    assert!(all.iter().any(|name| name == "unrelated"));
+    consumer.close().await.unwrap();
+}

@@ -1058,7 +1058,19 @@ fn metadata(
     // Requested topics that do not exist are created when the cluster is in
     // auto-create mode and the client asked for it, mirroring a broker with
     // `auto.create.topics.enable=true`.
+    let mut unknown_ids = Vec::new();
     let requested: Vec<String> = match &req.topics {
+        _ if !req.ids.is_empty() => req
+            .ids
+            .iter()
+            .filter_map(|&id| {
+                let name = topic_name_for_id(state, id);
+                if name.is_none() {
+                    unknown_ids.push(id);
+                }
+                name
+            })
+            .collect(),
         Some(names) => {
             for name in names {
                 if !state.topics.contains_key(name)
@@ -1093,7 +1105,16 @@ fn metadata(
     write_compact_nullable_string(out, Some(&state.cluster_id))?;
     out.put_i32(state.controller_id);
 
-    write_compact_array_len(out, requested.len())?;
+    write_compact_array_len(out, requested.len() + unknown_ids.len())?;
+    for id in unknown_ids {
+        write_error(out, ErrorCode::UnknownTopicId);
+        write_compact_nullable_string(out, None)?;
+        out.put_slice(&id);
+        out.put_u8(0);
+        write_compact_array_len(out, 0)?;
+        out.put_i32(i32::MIN);
+        write_empty_tagged_fields(out)?;
+    }
     for name in &requested {
         match state.topics.get(name) {
             None => {

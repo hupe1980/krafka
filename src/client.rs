@@ -503,9 +503,9 @@ impl KafkaBuilder {
         self
     }
 
-    /// How long a topic's metadata stays cached without being used, or
-    /// `None` to keep it forever (Java `metadata.max.idle.ms`).
-    /// Default: 5 min.
+    /// Evict topics idle longer than this on the next partial metadata
+    /// refresh (Java `metadata.max.idle.ms`). Defaults to five minutes.
+    /// `None` disables idle eviction. No background timer runs.
     pub fn metadata_topic_cache_ttl(mut self, ttl: Option<Duration>) -> Self {
         self.metadata_topic_cache_ttl = ttl;
         self
@@ -643,8 +643,9 @@ impl KafkaBuilder {
         self
     }
 
-    /// Validate the settings, open the pool and bootstrap the cluster
-    /// metadata.
+    /// Validate settings and discover brokers, the controller and cluster ID.
+    /// Topic metadata is fetched on demand. Listing topics and client-side
+    /// patterns explicitly request the full catalog.
     ///
     /// # Errors
     ///
@@ -717,7 +718,7 @@ impl KafkaBuilder {
         });
         // Each wave of seeds can spend a full connection timeout. Share one
         // request budget across all waves and the first Metadata response.
-        tokio::time::timeout(self.request_timeout, metadata.refresh())
+        tokio::time::timeout(self.request_timeout, metadata.refresh_brokers())
             .await
             .map_err(|_| KrafkaError::timeout("initial cluster discovery"))??;
 

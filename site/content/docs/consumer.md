@@ -331,6 +331,13 @@ The level applies to fetches, offset resolution (`ListOffsets`) and lag.
 
 ### Metadata and topic creation
 
+`connect()` discovers brokers without loading topics. `fetch_metadata(None)`
+returns a snapshot of the shared handle’s cache, which starts with no topics.
+Use `fetch_metadata(Some("orders"))` for one topic or `admin().list_topics(...)`
+for the full catalog. A client-side pattern also loads the catalog. On a
+large cluster, a broker-side subscription pattern lets Kafka do the matching
+and the client look up just the assigned topic IDs.
+
 `metadata_topic_cache_ttl` (default 5 minutes) and `allow_auto_create_topics`
 (default `false`) are set on the `Kafka` builder and behave as for the
 producer — see [Metadata Topic Cache TTL](@/docs/producer.md#metadata-topic-cache-ttl)

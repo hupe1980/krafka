@@ -383,8 +383,10 @@ impl Partitioner for RegionPartitioner {
 ## Metadata Topic Cache TTL
 
 Topic metadata idle for longer than `metadata_topic_cache_ttl` (default
-5 minutes, Java `metadata.max.idle.ms`) is evicted; producing to a topic or
-refreshing it resets the timer. `None` disables eviction.
+5 minutes, Java `metadata.max.idle.ms`) is evicted on the next partial
+metadata refresh. An idle client has no eviction timer. Producing to a topic
+or refreshing it resets its age. `None` disables eviction. Connecting loads
+only the broker directory, so unrelated topics cost no cache space at startup.
 
 ```rust,compile
 use krafka::producer::Producer;

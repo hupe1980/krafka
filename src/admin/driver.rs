@@ -534,7 +534,7 @@ impl Call<'_> {
                 Target::Controller => {
                     if metadata.controller().is_none() && !controller_refreshed {
                         controller_refreshed = true;
-                        self.bounded(metadata.force_refresh(Some(&[]))).await;
+                        self.bounded(metadata.refresh_brokers()).await;
                     }
                     match metadata.controller() {
                         Some(c) => Lookup::Found(Node {
@@ -550,7 +550,7 @@ impl Call<'_> {
                 Target::Broker(id) => {
                     if metadata.broker(*id).is_none() && !routing.brokers_refreshed {
                         routing.brokers_refreshed = true;
-                        self.bounded(metadata.force_refresh(Some(&[]))).await;
+                        self.bounded(metadata.refresh_brokers()).await;
                     }
                     match metadata.broker(*id) {
                         Some(b) => Lookup::Found(Node {
@@ -612,7 +612,7 @@ impl Call<'_> {
         let metadata = &self.admin.metadata;
         let mut brokers = metadata.brokers();
         if brokers.is_empty() {
-            self.bounded(metadata.refresh()).await;
+            self.bounded(metadata.refresh_brokers()).await;
             brokers = metadata.brokers();
         }
         let healthy: Vec<_> = brokers
@@ -786,7 +786,7 @@ impl Routing {
             let names: Vec<&str> = topics.iter().map(String::as_str).collect();
             call.bounded(metadata.force_refresh(Some(&names))).await;
         } else if self.stale_controller {
-            call.bounded(metadata.force_refresh(Some(&[]))).await;
+            call.bounded(metadata.refresh_brokers()).await;
         }
         self.stale_controller = false;
     }

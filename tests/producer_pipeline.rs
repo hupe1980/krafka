@@ -802,7 +802,16 @@ mod page_tests {
             Control::Delay(Duration::from_millis(250))
         });
         let mut page = Page::new(vec![r; 2]);
-        let (admission, closed) = tokio::join!(biased;page.admit(&p,deadline()),p.close());
+        // The first admission now includes a cold topic lookup. Close
+        // only after the broker sees the first record in flight.
+        let close = async {
+            assert!(
+                b.wait_for_requests(ApiKey::Produce, 1, Duration::from_secs(2))
+                    .await
+            );
+            p.close().await
+        };
+        let (admission, closed) = tokio::join!(page.admit(&p, deadline()), close);
         closed.unwrap();
         assert!(admission.is_err());
         page.settle().await;

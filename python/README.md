@@ -65,6 +65,10 @@ as `bytes` (or `None` for a null), `headers` as `(name, bytes | None)` pairs and
 in milliseconds. Each broker fetches independently. A poll timeout leaves
 outstanding requests available to the next poll.
 
+Connecting loads the broker list. A producer or consumer using named topics
+loads their metadata on demand. Listing all topics or matching a pattern
+locally loads the full catalog.
+
 ## Transactions
 
 ```python

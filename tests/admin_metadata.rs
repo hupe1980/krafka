@@ -53,6 +53,8 @@ async fn m1_recreated_topic_is_not_fenced_by_the_old_topics_epoch() {
         .await
         .unwrap();
     let meta = krafka::__private::kafka_metadata(&client);
+    assert!(meta.topic("t").is_none(), "bootstrap must be broker-only");
+    meta.refresh_for_topics(Some(&["t"])).await.unwrap();
     assert_eq!(meta.leader("t", 0), Some(0));
     assert_eq!(meta.leader_epoch("t", 0), Some(5));
     let old_id = meta.topic_id_for_name("t");

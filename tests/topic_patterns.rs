@@ -655,6 +655,9 @@ async fn a_broker_pattern_is_sent_and_follows_new_topics() {
         "pat-a assigned by the coordinator",
     )
     .await;
+    let cached = consumer.fetch_metadata(None).await.unwrap();
+    assert_eq!(cached.topics.len(), 1);
+    assert_eq!(cached.topics[0].name, "pat-a");
     let join = broker
         .consumer_group_heartbeats()
         .into_iter()

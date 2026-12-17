@@ -13,6 +13,13 @@ not a complete record.
 
 ## [Unreleased]
 
+### Fixed
+
+- [#93](https://github.com/hupe1980/krafka/issues/93) — Connecting discovers
+  brokers without caching the entire cluster. KIP-848 resolves missing topic
+  IDs directly. `fetch_metadata(None)` shows only cached topics. Use
+  `list_topics` for a complete listing.
+
 ## [0.37.1] — 2026-12-17
 
 ### Fixed

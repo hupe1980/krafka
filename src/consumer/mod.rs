@@ -685,7 +685,8 @@ impl Consumer {
     }
 
     /// A snapshot of cluster metadata. With `Some(topic)` the topic is
-    /// refreshed first; with `None` the cache is returned as is.
+    /// refreshed first. `None` returns the shared cache, initially empty of
+    /// topics. Use the admin client's `list_topics` for full discovery.
     pub async fn fetch_metadata(&self, topic: Option<&str>) -> Result<FetchMetadataResult> {
         if let Some(name) = topic {
             validate_topic_name(name)?;

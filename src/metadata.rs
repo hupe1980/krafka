@@ -11,8 +11,8 @@
 //! Every [`ClusterMetadata`](crate::metadata::ClusterMetadata) has one writer task. Callers never fetch
 //! metadata themselves: they ask the writer for topics (optionally forcing a
 //! fetch the cache-age check would skip) and wait for the answer. The writer
-//! unions everything requested since its last fetch into one `Metadata`
-//! request, applies the retry backoff between fetches, and is the only code
+//! coalesces requests by name or by ID into separate `Metadata`
+//! requests, applies the retry backoff between fetches, and is the only code
 //! that builds a new snapshot from a response. Leader hints and rebootstraps
 //! go through the same serialized write path, so no update can overwrite
 //! another one it did not see. Readers load the current snapshot without
@@ -40,7 +40,8 @@ use tracing::{debug, info, warn};
 use crate::error::{ErrorCode, KrafkaError, Result};
 use crate::network::{BrokerConnection, ConnectionPool};
 use crate::protocol::{
-    ApiKey, MetadataRequest, MetadataResponse, VersionedDecode, VersionedEncode,
+    ApiKey, MetadataRequest, MetadataRequestTopic, MetadataResponse, VersionedDecode,
+    VersionedEncode,
 };
 use crate::util::BackoffPolicy;
 use crate::{BrokerId, PartitionId};
@@ -682,6 +683,9 @@ struct PendingFetch {
     full: bool,
     /// Topics asked for by name.
     topics: AHashSet<String>,
+    // Kafka ignores names when a request contains IDs. Keep separate batches.
+    ids: AHashSet<[u8; 16]>,
+    id_waiters: Vec<oneshot::Sender<Result<()>>>,
     /// Callers waiting for the fetch that covers their request.
     waiters: Vec<oneshot::Sender<Result<()>>>,
     /// A rebootstrap was requested.
@@ -690,7 +694,54 @@ struct PendingFetch {
 
 impl PendingFetch {
     fn is_empty(&self) -> bool {
-        !self.full && !self.rebootstrap && self.waiters.is_empty()
+        !self.full && !self.rebootstrap && self.waiters.is_empty() && self.id_waiters.is_empty()
+    }
+}
+
+enum Scope<'a> {
+    All,
+    Names(&'a AHashSet<String>),
+    Ids(&'a AHashSet<[u8; 16]>),
+}
+
+impl Scope<'_> {
+    fn request(&self, version: i16, auto_create: bool) -> Result<MetadataRequest> {
+        match self {
+            Self::All => Ok(MetadataRequest::all_topics()),
+            Self::Names(names) => {
+                let mut request =
+                    MetadataRequest::for_topics(names.iter().map(String::as_str).collect());
+                request.allow_auto_topic_creation = auto_create && !names.is_empty();
+                Ok(request)
+            }
+            Self::Ids(_) if version < 12 => Err(KrafkaError::broker(
+                ErrorCode::UnsupportedVersion,
+                "topic ID lookup requires Metadata v12",
+            )),
+            Self::Ids(ids) => Ok(MetadataRequest {
+                topics: Some(
+                    ids.iter()
+                        .map(|&id| MetadataRequestTopic {
+                            topic_id: Some(id),
+                            name: None,
+                        })
+                        .collect(),
+                ),
+                allow_auto_topic_creation: false,
+            }),
+        }
+    }
+
+    fn restrict(&self, response: &mut MetadataResponse) {
+        match self {
+            Self::All => {}
+            Self::Names(names) => response
+                .topics
+                .retain(|t| t.name.as_ref().is_some_and(|n| names.contains(n))),
+            Self::Ids(ids) => response
+                .topics
+                .retain(|t| t.name.is_some() && t.topic_id.is_some_and(|id| ids.contains(&id))),
+        }
     }
 }
 
@@ -916,6 +967,25 @@ impl ClusterMetadata {
     /// How long cached metadata may be used before a refresh.
     pub(crate) fn max_age(&self) -> Duration {
         self.inner.max_age
+    }
+
+    /// Metadata v1+ distinguishes an empty array (brokers only) from null
+    /// (every topic). Force a request even though no topic needs refreshing.
+    pub(crate) async fn refresh_brokers(&self) -> Result<()> {
+        self.force_refresh(Some(&[])).await
+    }
+
+    pub(crate) async fn refresh_ids(&self, ids: Vec<[u8; 16]>) -> Result<()> {
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = self.inner.pending.lock();
+            pending.ids.extend(ids);
+            pending.id_waiters.push(sender);
+        }
+        self.wake_writer();
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(KrafkaError::closed("the metadata writer has stopped")))
     }
 
     /// Fetch metadata for every topic in the cluster.
@@ -1559,14 +1629,19 @@ impl Inner {
 
     /// One fetch, as the writer runs it: count it toward the failure streak
     /// and the backoff.
-    async fn refresh(&self, topics: Option<&[String]>) -> Result<()> {
+    async fn refresh(&self, scope: &Scope<'_>) -> Result<()> {
         self.metadata_attempt_start
             .lock()
             .get_or_insert_with(Instant::now);
-        let result = self.refresh_attempt(topics).await;
+        // Bootstrap names no topics. The first send or subscribe needs its
+        // own lookup immediately, without paying a retry delay on success.
+        let bootstrap = matches!(scope, Scope::Names(names) if names.is_empty())
+            && self.cache.load().generation == 0;
+        let result = self.refresh_attempt(scope).await;
         if let Some(policy) = self.retry_backoff.as_ref() {
             let mut backoff = self.refresh_backoff.lock();
             match &result {
+                Ok(()) if bootstrap => *backoff = RefreshBackoffState::new(),
                 Ok(()) => backoff.record_success(policy),
                 Err(_) => backoff.record_failure(policy),
             }
@@ -1579,7 +1654,7 @@ impl Inner {
     /// Rebootstraps (with [`MetadataRecoveryStrategy::Rebootstrap`]) when the
     /// failure streak exceeds the trigger, when no known broker is reachable,
     /// and on `REBOOTSTRAP_REQUIRED` — at most once per fetch.
-    async fn refresh_attempt(&self, topics: Option<&[String]>) -> Result<()> {
+    async fn refresh_attempt(&self, scope: &Scope<'_>) -> Result<()> {
         let rebootstrap_enabled = self.recovery_strategy == MetadataRecoveryStrategy::Rebootstrap;
         let mut rebootstrapped = false;
         if self.needs_rebootstrap() {
@@ -1616,24 +1691,13 @@ impl Inner {
                 )
                 .unwrap_or(crate::protocol::versions::METADATA_MIN);
 
-            // `allow_auto_topic_creation` rides only on the topic-specific
-            // form; an all-topics request names nothing to create.
-            let request = match topics {
-                Some(names) => {
-                    let mut request =
-                        MetadataRequest::for_topics(names.iter().map(String::as_str).collect());
-                    request.allow_auto_topic_creation = self.auto_create_topics;
-                    request
-                }
-                None => MetadataRequest::all_topics(),
-            };
-
+            let request = scope.request(version, self.auto_create_topics)?;
             let mut response = conn
                 .send_request(ApiKey::Metadata, version, |buf| {
                     request.encode_versioned(version, buf)
                 })
                 .await?;
-            let metadata = MetadataResponse::decode_versioned(version, &mut response)?;
+            let mut metadata = MetadataResponse::decode_versioned(version, &mut response)?;
 
             if metadata.error_code == ErrorCode::RebootstrapRequired
                 && rebootstrap_enabled
@@ -1654,7 +1718,8 @@ impl Inner {
             // Any successful response proves a broker is reachable.
             *self.metadata_attempt_start.lock() = None;
 
-            if self.apply(metadata, topics.is_none(), reset_epoch)? {
+            scope.restrict(&mut metadata);
+            if self.apply(metadata, matches!(scope, Scope::All), reset_epoch)? {
                 return Ok(());
             }
         }
@@ -1826,7 +1891,7 @@ impl Inner {
     /// Fail every waiting request: the handle is gone.
     fn fail_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock());
-        for waiter in pending.waiters {
+        for waiter in pending.waiters.into_iter().chain(pending.id_waiters) {
             let _ = waiter.send(Err(KrafkaError::closed("cluster metadata was dropped")));
         }
     }
@@ -1897,21 +1962,28 @@ async fn run_writer(inner: Arc<Inner>) {
                 .rebootstrap("a broker reported a misrouted connection (REBOOTSTRAP_REQUIRED)")
                 .await;
         }
-        if batch.waiters.iter().all(oneshot::Sender::is_closed) {
-            continue;
-        }
-
-        let topics: Option<Vec<String>> = if batch.full {
-            None
+        let named = if batch.full {
+            Scope::All
         } else {
-            Some(batch.topics.into_iter().collect())
+            Scope::Names(&batch.topics)
         };
-        let result = inner.refresh(topics.as_deref()).await;
-        if let Err(e) = &result {
-            debug!(error = %e, "metadata fetch failed");
-        }
-        for waiter in batch.waiters {
-            let _ = waiter.send(result.clone());
+        for (scope, waiters) in [
+            (named, batch.waiters),
+            (Scope::Ids(&batch.ids), batch.id_waiters),
+        ] {
+            if waiters.iter().all(oneshot::Sender::is_closed) {
+                continue;
+            }
+            if let Some(wait) = inner.backoff_remaining() {
+                tokio::time::sleep(wait).await;
+            }
+            let result = inner.refresh(&scope).await;
+            if let Err(e) = &result {
+                debug!(error = %e, "metadata fetch failed");
+            }
+            for waiter in waiters {
+                let _ = waiter.send(result.clone());
+            }
         }
     }
 }
@@ -2263,6 +2335,19 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn broker_discovery_sends_empty_topics_and_discards_unsolicited_entries() {
+        let names = AHashSet::new();
+        let scope = Scope::Names(&names);
+        let request = scope.request(1, true).unwrap();
+        assert!(request.topics.unwrap().is_empty());
+        assert!(!request.allow_auto_topic_creation);
+        let mut reply = ok_topics_response(&["unsolicited"]);
+        scope.restrict(&mut reply);
+        assert!(reply.topics.is_empty());
+        assert_eq!(reply.brokers.len(), 1);
     }
 
     fn ttl_metadata(ttl: Duration) -> ClusterMetadata {

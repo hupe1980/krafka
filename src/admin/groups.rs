@@ -300,7 +300,7 @@ impl AdminClient {
     /// The IDs of every known broker, fetching the broker list when empty.
     pub(super) async fn broker_ids(&self, call: &super::driver::Call<'_>) -> Result<Vec<BrokerId>> {
         if self.metadata.brokers().is_empty() {
-            tokio::time::timeout(call.remaining(), self.metadata.refresh())
+            tokio::time::timeout(call.remaining(), self.metadata.refresh_brokers())
                 .await
                 .map_err(|_| KrafkaError::timeout("fetching the broker list"))??;
         }
