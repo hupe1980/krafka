@@ -175,6 +175,9 @@ async fn a_group_less_pattern_follows_topic_creation_and_deletion() {
         .subscribe_pattern(TopicPattern::new("pat-.*").unwrap())
         .await
         .unwrap();
+    let cached = consumer.fetch_metadata(None).await.unwrap();
+    assert_eq!(cached.topics.len(), 1);
+    assert_eq!(cached.topics[0].name, "pat-a");
     assert_eq!(
         assigned_topics(&consumer.assignment().await),
         HashSet::from(["pat-a".to_string()])

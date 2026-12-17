@@ -1,6 +1,6 @@
 +++
-title = "Upgrading to 0.37"
-description = "Upgrade krafka by release: 0.37 retriable identity-provider outages; 0.36 automatic group protocol, unsigned sizes, typed record builder, histograms."
+title = "Upgrading to 0.38"
+description = "Choose the krafka API for listing Kafka topics, fetching partition routes or reading cached metadata. Find replacements for older Rust APIs."
 weight = 22
 
 [extra]
@@ -8,10 +8,18 @@ slug_id = "upgrading"
 seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
 
-Each section lists the breaking changes of one release as before/after pairs.
-Upgrade one minor version at a time; the compiler finds most of these, and the
-tables below give the replacement. The full list of changes is in the
-[CHANGELOG](https://github.com/hupe1980/krafka/blob/main/CHANGELOG.md).
+## From 0.37
+
+### Choose the metadata you need
+
+A new connection starts with an empty topic cache. Listing names leaves
+unrelated partitions out of the cache.
+
+| Goal | Rust API |
+| --- | --- |
+| List topic names | `kafka.admin().list_topics(Default::default()).await?` |
+| Get partition routes | `consumer.fetch_metadata(Some("orders")).await?` |
+| Inspect the shared cache | `consumer.fetch_metadata(None).await?` |
 
 ## From 0.36
 

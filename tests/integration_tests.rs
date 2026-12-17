@@ -462,12 +462,12 @@ async fn test_admin_client() {
 
     let bootstrap_servers = kafka();
 
-    let admin = krafka::Kafka::builder(&bootstrap_servers)
+    let kafka = krafka::Kafka::builder(&bootstrap_servers)
         .client_id("test-admin")
         .connect()
         .await
-        .expect("Failed to create admin client")
-        .admin();
+        .expect("Failed to create admin client");
+    let admin = kafka.admin();
 
     // Create a topic
     let topic_name = "admin-test-topic";
@@ -490,6 +490,16 @@ async fn test_admin_client() {
         topics.iter().any(|t| t == topic_name),
         "Topic not found in list"
     );
+    let snapshot = kafka.consumer_without_group().build().await.unwrap();
+    assert!(
+        snapshot
+            .fetch_metadata(None)
+            .await
+            .unwrap()
+            .topics
+            .is_empty()
+    );
+    snapshot.close().await.unwrap();
 
     // Describe cluster
     let cluster = admin
@@ -4047,11 +4057,19 @@ async fn produce_values(bootstrap_servers: &str, topic: &str, values: &[String])
         .build()
         .await
         .expect("producer builds");
-    for value in values {
-        let _ = producer
-            .send(krafka::Record::new(topic, value.clone().into_bytes()))
-            .await
-            .expect("send acknowledged");
+    for chunk in values.chunks(512) {
+        let mut deliveries = Vec::with_capacity(chunk.len());
+        for value in chunk {
+            deliveries.push(
+                producer
+                    .enqueue(krafka::Record::new(topic, value.as_bytes().to_vec()))
+                    .await
+                    .expect("record queued"),
+            );
+        }
+        for delivery in deliveries {
+            let _ = delivery.await.expect("send acknowledged");
+        }
     }
     producer.close().await.expect("producer closes");
 }

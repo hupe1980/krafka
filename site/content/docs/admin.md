@@ -189,8 +189,8 @@ let results = admin
 
 ### Listing and describing topics
 
-`list_topics` fetches metadata and returns the names; internal topics are left
-out unless `include_internal(true)`. `describe_topics` returns partitions,
+`list_topics` scans the catalog and returns sorted names without caching every
+partition. Set `include_internal(true)` to include internal topics. `describe_topics` returns partitions,
 leaders, replicas and ISR — and, on brokers with `DescribeTopicPartitions`
 (KIP-966), eligible leader replicas:
 

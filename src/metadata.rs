@@ -676,9 +676,19 @@ impl MetadataCache {
     }
 }
 
+/// A fresh catalog view. Only a subscription needs partition routes.
+/// Each waiter receives its own selection from the same broker response.
+struct CatalogQuery {
+    pattern: Option<crate::consumer::TopicPattern>,
+    include_internal: bool,
+    names: Vec<String>,
+    reply: oneshot::Sender<Result<Vec<String>>>,
+}
+
 /// Topics requested from the writer since its last fetch.
 #[derive(Default)]
 struct PendingFetch {
+    catalog: Vec<CatalogQuery>,
     /// Somebody asked for every topic.
     full: bool,
     /// Topics asked for by name.
@@ -694,11 +704,16 @@ struct PendingFetch {
 
 impl PendingFetch {
     fn is_empty(&self) -> bool {
-        !self.full && !self.rebootstrap && self.waiters.is_empty() && self.id_waiters.is_empty()
+        self.catalog.is_empty()
+            && !self.full
+            && !self.rebootstrap
+            && self.waiters.is_empty()
+            && self.id_waiters.is_empty()
     }
 }
 
 enum Scope<'a> {
+    Catalog(&'a mut [CatalogQuery]),
     All,
     Names(&'a AHashSet<String>),
     Ids(&'a AHashSet<[u8; 16]>),
@@ -707,7 +722,7 @@ enum Scope<'a> {
 impl Scope<'_> {
     fn request(&self, version: i16, auto_create: bool) -> Result<MetadataRequest> {
         match self {
-            Self::All => Ok(MetadataRequest::all_topics()),
+            Self::All | Self::Catalog(_) => Ok(MetadataRequest::all_topics()),
             Self::Names(names) => {
                 let mut request =
                     MetadataRequest::for_topics(names.iter().map(String::as_str).collect());
@@ -732,9 +747,34 @@ impl Scope<'_> {
         }
     }
 
-    fn restrict(&self, response: &mut MetadataResponse) {
+    fn restrict(&mut self, response: &mut MetadataResponse) {
         match self {
             Self::All => {}
+            Self::Catalog(queries) => {
+                // A reset may have invalidated an earlier attempt.
+                for query in queries.iter_mut() {
+                    query.names.clear();
+                }
+                response.topics.retain(|topic| {
+                    let Some(name) = &topic.name else {
+                        return false;
+                    };
+                    let mut cache = false;
+                    for query in queries.iter_mut() {
+                        if (topic.is_internal && !query.include_internal)
+                            || query.pattern.as_ref().is_some_and(|p| !p.matches(name))
+                            || query.reply.is_closed()
+                        {
+                            continue;
+                        }
+                        if query.pattern.is_some() || topic.error_code.is_ok() {
+                            query.names.push(name.clone());
+                        }
+                        cache |= query.pattern.is_some();
+                    }
+                    cache
+                });
+            }
             Self::Names(names) => response
                 .topics
                 .retain(|t| t.name.as_ref().is_some_and(|n| names.contains(n))),
@@ -967,6 +1007,27 @@ impl ClusterMetadata {
     /// How long cached metadata may be used before a refresh.
     pub(crate) fn max_age(&self) -> Duration {
         self.inner.max_age
+    }
+
+    /// Enumerate names without turning the entire catalog into cached routes.
+    pub(crate) async fn catalog(
+        &self,
+        pattern: Option<crate::consumer::TopicPattern>,
+        include_internal: bool,
+    ) -> Result<Vec<String>> {
+        let (reply, receiver) = oneshot::channel();
+        self.inner.pending.lock().catalog.push(CatalogQuery {
+            pattern,
+            include_internal,
+            names: Vec::new(),
+            reply,
+        });
+        self.wake_writer();
+        let mut names = receiver
+            .await
+            .map_err(|_| KrafkaError::closed("metadata writer stopped"))??;
+        names.sort_unstable();
+        Ok(names)
     }
 
     /// Metadata v1+ distinguishes an empty array (brokers only) from null
@@ -1629,7 +1690,7 @@ impl Inner {
 
     /// One fetch, as the writer runs it: count it toward the failure streak
     /// and the backoff.
-    async fn refresh(&self, scope: &Scope<'_>) -> Result<()> {
+    async fn refresh(&self, mut scope: Scope<'_>) -> Result<()> {
         self.metadata_attempt_start
             .lock()
             .get_or_insert_with(Instant::now);
@@ -1637,7 +1698,7 @@ impl Inner {
         // own lookup immediately, without paying a retry delay on success.
         let bootstrap = matches!(scope, Scope::Names(names) if names.is_empty())
             && self.cache.load().generation == 0;
-        let result = self.refresh_attempt(scope).await;
+        let result = self.refresh_attempt(&mut scope).await;
         if let Some(policy) = self.retry_backoff.as_ref() {
             let mut backoff = self.refresh_backoff.lock();
             match &result {
@@ -1654,7 +1715,7 @@ impl Inner {
     /// Rebootstraps (with [`MetadataRecoveryStrategy::Rebootstrap`]) when the
     /// failure streak exceeds the trigger, when no known broker is reachable,
     /// and on `REBOOTSTRAP_REQUIRED` — at most once per fetch.
-    async fn refresh_attempt(&self, scope: &Scope<'_>) -> Result<()> {
+    async fn refresh_attempt(&self, scope: &mut Scope<'_>) -> Result<()> {
         let rebootstrap_enabled = self.recovery_strategy == MetadataRecoveryStrategy::Rebootstrap;
         let mut rebootstrapped = false;
         if self.needs_rebootstrap() {
@@ -1956,7 +2017,7 @@ async fn run_writer(inner: Arc<Inner>) {
             tokio::time::sleep(wait).await;
         }
 
-        let batch = std::mem::take(&mut *inner.pending.lock());
+        let mut batch = std::mem::take(&mut *inner.pending.lock());
         if batch.rebootstrap && inner.broker_rebootstrap_allowed() {
             inner
                 .rebootstrap("a broker reported a misrouted connection (REBOOTSTRAP_REQUIRED)")
@@ -1977,12 +2038,27 @@ async fn run_writer(inner: Arc<Inner>) {
             if let Some(wait) = inner.backoff_remaining() {
                 tokio::time::sleep(wait).await;
             }
-            let result = inner.refresh(&scope).await;
+            let result = inner.refresh(scope).await;
             if let Err(e) = &result {
                 debug!(error = %e, "metadata fetch failed");
             }
             for waiter in waiters {
                 let _ = waiter.send(result.clone());
+            }
+        }
+        batch.catalog.retain(|query| !query.reply.is_closed());
+        if !batch.catalog.is_empty() {
+            if let Some(wait) = inner.backoff_remaining() {
+                tokio::time::sleep(wait).await;
+            }
+            let result = inner.refresh(Scope::Catalog(&mut batch.catalog)).await;
+            let cache = inner.cache.load();
+            for mut query in batch.catalog {
+                // A transient topic error can preserve an existing route.
+                if query.pattern.is_some() {
+                    query.names.retain(|name| cache.topics.contains_key(name));
+                }
+                let _ = query.reply.send(result.clone().map(|()| query.names));
             }
         }
     }
@@ -2340,7 +2416,7 @@ mod tests {
     #[test]
     fn broker_discovery_sends_empty_topics_and_discards_unsolicited_entries() {
         let names = AHashSet::new();
-        let scope = Scope::Names(&names);
+        let mut scope = Scope::Names(&names);
         let request = scope.request(1, true).unwrap();
         assert!(request.topics.unwrap().is_empty());
         assert!(!request.allow_auto_topic_creation);
@@ -2348,6 +2424,35 @@ mod tests {
         scope.restrict(&mut reply);
         assert!(reply.topics.is_empty());
         assert_eq!(reply.brokers.len(), 1);
+    }
+
+    #[test]
+    fn catalog_waiters_share_a_scan_but_only_live_patterns_cache_routes() {
+        let (list, _list_rx) = oneshot::channel();
+        let (first, _first_rx) = oneshot::channel();
+        let (second, _second_rx) = oneshot::channel();
+        let (abandoned, rx) = oneshot::channel();
+        drop(rx);
+        let mut queries = [
+            (None, list),
+            (Some("a"), first),
+            (Some("b"), second),
+            (Some(".*"), abandoned),
+        ]
+        .map(|(pattern, reply)| CatalogQuery {
+            pattern: pattern.map(|p| crate::consumer::TopicPattern::new(p).unwrap()),
+            include_internal: pattern.is_none(),
+            names: Vec::new(),
+            reply,
+        });
+        let mut response = ok_topics_response(&["a", "b", "c", "__internal"]);
+        response.topics[3].is_internal = true;
+        Scope::Catalog(&mut queries).restrict(&mut response);
+        assert_eq!(queries[0].names, ["a", "b", "c", "__internal"]);
+        assert_eq!(queries[1].names, ["a"]);
+        assert_eq!(queries[2].names, ["b"]);
+        assert!(queries[3].names.is_empty());
+        assert_eq!(response.topics.len(), 2);
     }
 
     fn ttl_metadata(ttl: Duration) -> ClusterMetadata {

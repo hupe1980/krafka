@@ -213,12 +213,12 @@ impl Consumer {
                 })
             }));
             let address = self.metadata.broker(broker).map(|b| b.address().to_owned());
-            let destination = address.clone();
-            let positions = (!wait.is_zero() && self.pool.max_total_connections().is_none())
+            let (address, connection) = client.pool.prepare_fetch(broker, address, &client.slot);
+            let positions = (!wait.is_zero() && address.is_some())
                 .then(|| targets.iter().map(|t| (t.version, t.offset)).collect());
             let task = pending.tasks.spawn(async move {
                 let response = client
-                    .fetch_from_broker(broker, destination, &targets, wait)
+                    .fetch_from_broker(broker, connection, &targets, wait)
                     .await;
                 (broker, targets, response)
             });
@@ -616,7 +616,7 @@ impl FetchClient {
     async fn fetch_from_broker(
         &self,
         broker_id: BrokerId,
-        address: Option<String>,
+        connection: impl Future<Output = Result<Arc<crate::network::BrokerConnection>>>,
         targets: &[FetchTarget],
         max_wait: Duration,
     ) -> Result<BrokerFetch> {
@@ -624,12 +624,7 @@ impl FetchClient {
         self.metrics.record_fetch();
         let _timer = self.metrics.fetch_latency.start();
 
-        let address = address
-            .ok_or_else(|| KrafkaError::unavailable(format!("broker {broker_id} not found")))?;
-        let conn = self
-            .pool
-            .get_fetch_connection(broker_id, &address, &self.slot)
-            .await?;
+        let conn = connection.await?;
 
         let mut topic_order: Vec<String> = Vec::new();
         let mut by_topic: HashMap<String, Vec<FetchPartitionRequest>> = HashMap::new();

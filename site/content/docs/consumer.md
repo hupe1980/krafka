@@ -334,9 +334,9 @@ The level applies to fetches, offset resolution (`ListOffsets`) and lag.
 `connect()` discovers brokers without loading topics. `fetch_metadata(None)`
 returns a snapshot of the shared handle’s cache, which starts with no topics.
 Use `fetch_metadata(Some("orders"))` for one topic or `admin().list_topics(...)`
-for the full catalog. A client-side pattern also loads the catalog. On a
-large cluster, a broker-side subscription pattern lets Kafka do the matching
-and the client look up just the assigned topic IDs.
+for topic names. Listings and local patterns transfer the full catalog.
+Listings cache no routes and local patterns cache only matches. A broker-side
+pattern avoids the scan by looking up assigned topic IDs.
 
 `metadata_topic_cache_ttl` (default 5 minutes) and `allow_auto_create_topics`
 (default `false`) are set on the `Kafka` builder and behave as for the
@@ -981,8 +981,8 @@ When a partition drains, the next fetch can overlap batch processing.
 A seek or revocation invalidates stale responses. Pausing preserves buffered
 records and suspends delivery until resume. If a seek or resume needs data
 outside a pending long poll, the consumer replaces that request on a new
-private connection. With `max_connections` set, the socket is shared and the
-new request can wait for the old one to finish.
+private connection. When the connection budget forces a shared socket,
+the replacement can wait for the previous request to finish.
 
 After a failed Fetch, polling retries when the partition’s backoff expires,
 even if another broker is still waiting for data. Shorter poll deadlines

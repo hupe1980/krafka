@@ -13,16 +13,22 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.38.0] — 2026-12-17
+
+### Breaking
+
+- `fetch_metadata(None)` returns cached topics only. Connecting or calling
+  `list_topics` no longer populates the cache with every partition. Use
+  `fetch_metadata(Some("orders"))` for routes or `list_topics` for names.
+
 ### Fixed
 
-- [#93](https://github.com/hupe1980/krafka/issues/93) — Connecting discovers
-  brokers without caching the entire cluster. KIP-848 resolves missing topic
-  IDs directly. `fetch_metadata(None)` shows only cached topics. Use
-  `list_topics` for a complete listing.
-- [#92](https://github.com/hupe1980/krafka/issues/92) — An idle broker no
-  longer delays a failed Fetch retry. Seeking or resuming can interrupt an
-  obsolete long poll on a private connection. Explicit connection caps keep
-  the shared socket and may delay that replacement.
+- [#93](https://github.com/hupe1980/krafka/issues/93) — Client-side patterns
+  cache only matching routes. KIP-848 resolves missing topic IDs directly.
+- [#92](https://github.com/hupe1980/krafka/issues/92) — Fetch retries and
+  leader recovery proceed while other brokers wait. Seeking or resuming
+  can interrupt a private long poll. Capped pools use spare capacity for
+  private connections after reserving shared broker capacity.
 
 ## [0.37.1] — 2026-12-17
 
@@ -2062,7 +2068,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.37.1...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/hupe1980/krafka/compare/v0.37.1...v0.38.0
 [0.37.1]: https://github.com/hupe1980/krafka/compare/v0.37.0...v0.37.1
 [0.37.0]: https://github.com/hupe1980/krafka/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/hupe1980/krafka/compare/v0.35.0...v0.36.0

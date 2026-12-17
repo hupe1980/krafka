@@ -1,7 +1,7 @@
 //! Connection pool for managing broker connections.
 //!
-//! - **One shared data connection per broker**. Unless a pool cap is set,
-//!   each consumer uses a private socket per broker for long polls.
+//! - **One shared data connection per broker**. Consumers use private long
+//!   polls when the budget leaves enough room for shared broker connections.
 //!   Each group member gets its own connection to its coordinator ([`ConnectionPurpose::Coordination`], one per
 //!   [`CoordinationSlot`]) so its heartbeats never queue behind fetches and
 //!   produces, nor behind another member's `JoinGroup` the broker parks for a
@@ -206,6 +206,24 @@ impl PoolState {
     fn counted_connections(&self) -> usize {
         self.by_key.values().filter(|c| c.is_alive()).count() + self.dialing.len()
     }
+
+    /// Count missing data lanes only on a capped private dial. A broker
+    /// already connected or dialing on slot zero needs no reservation.
+    fn missing_data_lanes(&self) -> usize {
+        let connected = self
+            .by_key
+            .iter()
+            .filter(|((address, _, slot), c)| {
+                *slot == 0 && c.is_alive() && self.nodes.contains_key(address)
+            })
+            .count();
+        let dialing = self
+            .dialing
+            .keys()
+            .filter(|(address, _, slot)| *slot == 0 && self.nodes.contains_key(address))
+            .count();
+        self.nodes.len().saturating_sub(connected + dialing)
+    }
 }
 
 /// What a caller does after looking at the pool state.
@@ -216,6 +234,21 @@ enum DialStart {
     Wait(oneshot::Receiver<Result<Arc<BrokerConnection>>>),
     /// A new connection would exceed the cap.
     CapReached(usize),
+}
+
+impl DialStart {
+    async fn finish(self, address: &str) -> Result<Arc<BrokerConnection>> {
+        match self {
+            Self::Ready(conn) => Ok(conn),
+            Self::Wait(rx) => rx.await.map_err(|_| {
+                KrafkaError::network(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    format!("connection attempt to {address} was abandoned"),
+                ))
+            })?,
+            Self::CapReached(limit) => Err(connection_cap_error(limit, address)),
+        }
+    }
 }
 
 /// A pool of connections to Kafka brokers.
@@ -431,18 +464,33 @@ impl ConnectionPool {
         }
     }
 
-    /// Keep a consumer's long polls off the shared FIFO socket. With an
-    /// explicit pool cap, preserve the shared connection budget instead.
-    pub(crate) async fn get_fetch_connection(
-        &self,
+    /// Reserve the lane before the task starts. Only a private reservation
+    /// makes the request interruptible. The dial itself remains asynchronous.
+    pub(crate) fn prepare_fetch(
+        self: &Arc<Self>,
         broker: BrokerId,
-        address: &str,
+        address: Option<String>,
         slot: &CoordinationSlot,
-    ) -> Result<Arc<BrokerConnection>> {
-        if self.max_total_connections.is_some() {
-            return self.get_connection_by_id(broker, address).await;
-        }
-        self.get(address, ConnectionPurpose::Data, slot.id).await
+    ) -> (
+        Option<String>,
+        impl Future<Output = Result<Arc<BrokerConnection>>> + use<>,
+    ) {
+        let start = address
+            .as_deref()
+            .map(|addr| self.begin_get(addr, ConnectionPurpose::Data, slot.id));
+        let shared = matches!(start, Some(Ok(DialStart::CapReached(_))));
+        let pool = shared.then(|| Arc::clone(self));
+        let private = if shared { None } else { address.clone() };
+        let connection = async move {
+            match (pool, address, start) {
+                (Some(pool), Some(addr), _) => pool.get_connection_by_id(broker, &addr).await,
+                (_, Some(addr), Some(start)) => start?.finish(&addr).await,
+                _ => Err(KrafkaError::unavailable(format!(
+                    "broker {broker} not found"
+                ))),
+            }
+        };
+        (private, connection)
     }
 
     /// Get or create the data connection to a broker by ID.
@@ -478,33 +526,27 @@ impl ConnectionPool {
         purpose: ConnectionPurpose,
         slot: u64,
     ) -> Result<Arc<BrokerConnection>> {
-        let key = (address.to_string(), purpose, slot);
+        let start = self.begin_get(address, purpose, slot)?;
+        if let DialStart::CapReached(limit) = start
+            && purpose == ConnectionPurpose::Coordination
         {
-            let s = self.state.read();
-            if let Some(conn) = s.by_key.get(&key)
-                && conn.is_usable()
-            {
-                return Ok(conn.clone());
-            }
+            self.record_coordination_fallback(address, limit);
+            return self
+                .begin_get(address, ConnectionPurpose::Data, 0)?
+                .finish(address)
+                .await;
         }
+        start.finish(address).await
+    }
 
-        let rx = match self.start_dial(key)? {
-            DialStart::Ready(conn) => return Ok(conn),
-            DialStart::Wait(rx) => rx,
-            DialStart::CapReached(limit) => {
-                if purpose == ConnectionPurpose::Coordination {
-                    self.record_coordination_fallback(address, limit);
-                    return Box::pin(self.get(address, ConnectionPurpose::Data, 0)).await;
-                }
-                return Err(connection_cap_error(limit, address));
-            }
-        };
-        rx.await.map_err(|_| {
-            KrafkaError::network(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                format!("connection attempt to {address} was abandoned"),
-            ))
-        })?
+    fn begin_get(&self, address: &str, purpose: ConnectionPurpose, slot: u64) -> Result<DialStart> {
+        let key = (address.to_string(), purpose, slot);
+        if let Some(conn) = self.state.read().by_key.get(&key)
+            && conn.is_usable()
+        {
+            return Ok(DialStart::Ready(conn.clone()));
+        }
+        self.start_dial(key)
     }
 
     /// Under the write lock: reuse, join a running dial, fail fast inside the
@@ -545,7 +587,13 @@ impl ConnectionPool {
         }
 
         if let Some(limit) = self.max_total_connections
-            && s.counted_connections() >= limit
+            && s.counted_connections()
+                + if key.2 == 0 {
+                    0
+                } else {
+                    s.missing_data_lanes()
+                }
+                >= limit
         {
             return Ok(DialStart::CapReached(limit));
         }

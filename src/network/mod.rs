@@ -3,7 +3,7 @@
 //! - [`BrokerConnection`](crate::network::BrokerConnection): one socket to one broker, FIFO, with KIP-219
 //!   muting, close on the first request timeout, TLS and SASL.
 //! - [`ConnectionPool`](crate::network::ConnectionPool): one shared data socket per broker, private fetch sockets
-//!   for uncapped consumers, and one coordination
+//!   when capacity permits, and one coordination
 //!   connection per group member ([`ConnectionPurpose`](crate::network::ConnectionPurpose),
 //!   [`CoordinationSlot`](crate::network::CoordinationSlot)), one dial per
 //!   call with per-address reconnect backoff, and an optional connection cap.

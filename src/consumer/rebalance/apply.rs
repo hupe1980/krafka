@@ -407,24 +407,18 @@ impl Consumer {
             (pattern.clone(), state.generation)
         };
 
-        if let Err(e) = self.metadata.refresh().await {
-            debug!(error = %e, pattern = pattern.as_str(), "topic pattern evaluation failed");
-            let mut state = self.state.lock();
-            if state.generation == generation {
-                state.pattern_retry_at =
-                    Some(Instant::now() + crate::metadata::DEFAULT_RETRY_BACKOFF_MAX);
+        let matched = match self.metadata.catalog(Some(pattern.clone()), false).await {
+            Ok(names) => names,
+            Err(e) => {
+                debug!(error = %e, pattern = pattern.as_str(), "topic pattern evaluation failed");
+                let mut state = self.state.lock();
+                if state.generation == generation {
+                    state.pattern_retry_at =
+                        Some(Instant::now() + crate::metadata::DEFAULT_RETRY_BACKOFF_MAX);
+                }
+                return if force { Err(e) } else { Ok(()) };
             }
-            return if force { Err(e) } else { Ok(()) };
-        }
-
-        let mut matched: Vec<String> = self
-            .metadata
-            .topics_arc()
-            .iter()
-            .filter(|topic| !topic.is_internal && pattern.matches(&topic.name))
-            .map(|topic| topic.name.clone())
-            .collect();
-        matched.sort();
+        };
 
         let changed = {
             let mut state = self.state.lock();

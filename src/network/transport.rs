@@ -233,8 +233,8 @@ impl TransportConfig {
         self.connections_max_idle
     }
 
-    /// The total-connection cap, if any. A cap puts consumer fetches on
-    /// shared data connections.
+    /// The total-connection cap, if any. Private connections use capacity
+    /// left after reserving a shared socket per known broker.
     #[inline]
     #[must_use]
     pub fn max_connections(&self) -> Option<usize> {

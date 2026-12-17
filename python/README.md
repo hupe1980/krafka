@@ -1,12 +1,10 @@
 # krafka
 
-An async Apache Kafka client for Python, written in Rust, with no librdkafka:
-`krafka` is an asyncio producer, transactional producer, consumer (classic and KIP-848 groups),
-admin client and in-process fake broker, built on the Rust crate
-[krafka](https://crates.io/crates/krafka). It supports Apache Kafka 3.9+ and Redpanda.
+**krafka is an asyncio client for Apache Kafka 3.9+ and Redpanda.**
+The [Rust client](https://crates.io/crates/krafka) handles Kafka I/O outside
+the GIL. Use Python to produce records, run transactions, join classic or
+KIP-848 groups and manage topics.
 
-- **asyncio-native.** Every call is a coroutine. The client runs on a Tokio runtime without
-  holding the GIL, so the event loop never blocks on Kafka.
 - **No C library to install.** One abi3 wheel per platform covers CPython 3.11 and later, with
   TLS (rustls), SASL PLAIN/SCRAM/OAUTHBEARER and every compression codec built in.
 - **Typed.** The package ships type information; `mypy --strict` checks code that uses it.
@@ -62,13 +60,11 @@ async with krafka.Consumer(config, topics=["orders"]) as consumer:
 
 `await consumer.poll(timeout=1.0)` returns a batch instead. Records carry `key` and `value`
 as `bytes` (or `None` for a null), `headers` as `(name, bytes | None)` pairs and `timestamp`
-in milliseconds. Each broker fetches independently. A poll timeout leaves
-outstanding requests available to the next poll. Fetch retries follow their
-own backoff even while another broker waits for data.
+in milliseconds. A poll returns ready records while other brokers wait or
+retry. A timeout leaves outstanding fetches available to the next poll.
 
-Connecting loads the broker list. A producer or consumer using named topics
-loads their metadata on demand. Listing all topics or matching a pattern
-locally loads the full catalog.
+Connecting discovers brokers. Topic listings scan the catalog without
+caching every partition. Local patterns cache routes for matches only.
 
 ## Transactions
 

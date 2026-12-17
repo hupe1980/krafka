@@ -2862,3 +2862,111 @@ async fn independent_fetch_preserves_a_capped_shared_socket_on_seek() {
     assert_eq!(connections[0], connections[1]);
     consumer.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn catalog_listing_leaves_shared_routes_scoped() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("active", 1);
+    for n in 0..100 {
+        broker.create_topic(&format!("other-{n:03}"), 10);
+    }
+    broker.create_topic("__consumer_offsets", 1);
+    let kafka = broker.kafka().connect().await.unwrap();
+    let consumer = kafka.consumer_without_group().build().await.unwrap();
+    consumer.assign("active", vec![0]).await.unwrap();
+    let admin = kafka.admin();
+    let names = admin.list_topics(Default::default()).await.unwrap();
+    assert_eq!(names.len(), 101);
+    assert_eq!(names[0], "active");
+    assert_eq!(names[100], "other-099");
+    let cached = consumer.fetch_metadata(None).await.unwrap();
+    assert_eq!(cached.topics.len(), 1);
+    assert_eq!(cached.topics[0].name, "active");
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capped_fetch_uses_spare_capacity_for_an_interruptible_read() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let kafka = broker
+        .kafka()
+        .max_connections(Some(2))
+        .connect()
+        .await
+        .unwrap();
+    let consumer = kafka
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 1).await.unwrap();
+    assert!(
+        consumer
+            .poll(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(broker.wait_for_requests(ApiKey::Fetch, 1, T).await);
+    consumer.seek("events", 0, 0).await.unwrap();
+    let records = consumer.poll(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].offset, 0);
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capped_fetch_preserves_shared_capacity_for_every_broker() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("events", 2);
+    for p in [0, 1] {
+        broker.set_leader("events", p, p);
+        produce_to(&broker, "events", p, 1).await;
+    }
+    let kafka = broker
+        .kafka()
+        .max_connections(Some(2))
+        .connect()
+        .await
+        .unwrap();
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0, 1]).await.unwrap();
+    // Bypass ListOffsets so the second shared connection is still cold.
+    for partition in [0, 1] {
+        consumer.seek("events", partition, 0).await.unwrap();
+    }
+    let mut seen = Vec::new();
+    tokio::time::timeout(T, async {
+        while seen.len() < 2 {
+            seen.extend(
+                consumer
+                    .poll(T)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.partition),
+            );
+        }
+    })
+    .await
+    .unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1]);
+    let sockets: std::collections::HashSet<_> = broker
+        .requests()
+        .into_iter()
+        .filter(|r| r.api_key == ApiKey::Fetch || r.api_key == ApiKey::ListOffsets)
+        .map(|r| r.connection)
+        .collect();
+    assert_eq!(sockets.len(), 2);
+    consumer.close().await.unwrap();
+}

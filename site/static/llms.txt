@@ -1,6 +1,6 @@
 # krafka
 
-> A pure-Rust Apache Kafka client for Tokio, and an alternative to rust-rdkafka that links neither librdkafka nor OpenSSL: idempotent and transactional (exactly-once) producer, consumer groups (classic and KIP-848), share groups (KIP-932), admin client, and an in-process fake broker for tests. Supports Apache Kafka 3.9+ and Redpanda. The same client is on PyPI as `krafka`, an asyncio package for Python 3.11+.
+> krafka is an Apache Kafka client for Rust (Tokio) and Python (asyncio). It supports Kafka 3.9+ and Redpanda without librdkafka. It includes transactional producers, consumer groups, admin operations and a test broker.
 
 - Crate: https://crates.io/crates/krafka
 - Python package: https://pypi.org/project/krafka/

@@ -116,7 +116,7 @@ The pool keys connections by address, purpose and client slot.
 | Connection | Count | Carries |
 |---|---|---|
 | Shared data | One per broker | Produce, Metadata, ListOffsets, admin requests, ShareFetch and coordinator discovery |
-| Private data | One per consumer per broker it fetches from | Fetch long polls. With `max_connections` set these use shared data sockets instead |
+| Private data | One per consumer per broker it fetches from | Fetch long polls. Use the shared socket when the budget leaves no spare capacity |
 | `Coordination` | One per group member, to its coordinator | `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, KIP-848 and share heartbeats, `OffsetCommit`, `OffsetFetch` |
 
 ```
@@ -194,7 +194,8 @@ locking.
 
 - Bootstrap sends an empty topic array to discover brokers, the controller
   and cluster ID. A null array requests every topic and is reserved for
-  explicit enumeration, including client-side pattern matching.
+  explicit enumeration, including client-side pattern matching. Listings
+  return names. Only matching subscriptions need partition routes.
 - The writer batches topic names separately from topic IDs. KIP-848 resolves
   missing assignment IDs through Metadata v12+ even for broker-side patterns.
   After successful discovery the first topic lookup can start immediately.

@@ -121,8 +121,9 @@ position, so a crash never acknowledges a record `poll()` did not return; see
 
 Alongside the shared data connection, each consumer uses a private fetch
 connection per active broker and each group member has a coordination
-connection to its coordinator. With `max_connections` set, fetches share
-the data connection and can delay writes to the same broker.
+connection to its coordinator. Budget one shared socket per known broker
+before sizing `max_connections` for private sockets. Without spare capacity,
+fetches share the data connection and can delay writes to the same broker.
 See [Architecture](@/docs/architecture.md#connections).
 Concurrency comes from pipelining: up to `max_in_flight_requests` (default 10)
 requests per connection. There is no connections-per-broker setting, because

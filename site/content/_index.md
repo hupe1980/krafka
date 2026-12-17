@@ -5,7 +5,7 @@ template = "index.html"
 
 [extra]
 tagline = "Apache Kafka client for Rust and Tokio"
-lede = "Produce, consume and administer Apache Kafka 3.9+ from async Rust, with exactly-once transactions and an in-process test broker. No librdkafka, no OpenSSL. Also on PyPI for asyncio."
+lede = "Produce and consume records, run transactions and manage Kafka topics from Rust or Python asyncio. Supports Apache Kafka 3.9+ and Redpanda without librdkafka."
 
 [[extra.pillars]]
 title = "Build requirements"
@@ -34,6 +34,10 @@ a = "Yes. rust-rdkafka wraps the C library librdkafka; krafka is written in Rust
 [[extra.faq]]
 q = "Does krafka support KIP-848 consumer groups and share groups?"
 a = "Yes. The default `GroupProtocol::Auto` runs the KIP-848 protocol where the broker serves it (Kafka 4.0+) and the classic protocol otherwise. `ShareConsumer` joins KIP-932 share groups on Kafka 4.2+."
+
+[[extra.faq]]
+q = "Does connecting to Kafka load every topic?"
+a = "No. krafka discovers brokers first and fetches partition metadata on demand. Listing topics scans the catalog without caching every partition."
 
 [[extra.faq]]
 q = "Does Kafka consumer polling wait for every broker?"

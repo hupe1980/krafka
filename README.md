@@ -7,13 +7,13 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.95-blue.svg)](https://github.com/rust-lang/rust/releases/tag/1.95.0)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**krafka is a pure-Rust Apache Kafka client for Tokio**, and a Rust
-alternative to rust-rdkafka that links neither librdkafka nor OpenSSL. It has
-an idempotent and transactional (exactly-once) producer, consumer groups with
-the classic and KIP-848 protocols, share groups (KIP-932), an admin client,
-and an in-process fake broker for tests. It supports Apache Kafka 3.9+ and
-Redpanda, tracked against <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->. The same client ships to Python as the
-[`krafka` package](https://pypi.org/project/krafka/) for asyncio.
+**krafka is a pure-Rust Apache Kafka client for Tokio.** Produce records,
+run Kafka transactions, join classic or KIP-848 consumer groups, acknowledge
+individual records with share groups, and administer topics without librdkafka.
+
+Supports Apache Kafka 3.9+ and Redpanda. Protocol coverage tracks
+<!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-- /generated -->.
+For Python asyncio, install [krafka from PyPI](https://pypi.org/project/krafka/).
 
 ## Why krafka
 
@@ -28,12 +28,10 @@ Redpanda, tracked against <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-
 - **Outages retry, refusals stop.** A broker, DNS or identity-provider outage
   is retried inside the client, and a refused credential fails at once;
   `is_retriable()` and `is_fatal()` tell the two apart.
-- **Scoped discovery.** Connecting loads the broker list. Topic metadata arrives
-  on demand, so a client reading one topic can leave unrelated partitions
-  out of memory. Listing topics and client-side patterns request the full catalog.
-- **Independent broker fetches.** `poll()` and `recv()` return records while
-  other brokers wait for data. A failed fetch retries on its own schedule.
-  Fetches can overlap batch processing.
+- **On-demand metadata.** Connecting discovers brokers. Listing topics
+  returns names without caching every partition.
+- **Independent fetches.** `poll()` and `recv()` return ready records while
+  other brokers wait or retry. Fetches can overlap batch processing.
 - **Current protocol.** The API version table is diffed against Kafka's
   message schemas; each request negotiates its version through `ApiVersions`.
 - **Testable without Docker.** `krafka::testing::FakeBroker` runs a Kafka

@@ -548,25 +548,19 @@ impl AdminClient {
             .await)
     }
 
-    /// List the cluster's topic names from a fresh metadata fetch.
+    /// Return sorted topic names from a fresh scan without caching every partition.
     ///
     /// # Errors
     ///
     /// Fails when the metadata fetch fails or the deadline passes.
     pub async fn list_topics(&self, options: ListTopicsOptions) -> Result<Vec<String>> {
         let call = self.call("ListTopics", Mode::Read, options.timeout)?;
-        tokio::time::timeout(call.remaining(), self.metadata.refresh())
-            .await
-            .map_err(|_| KrafkaError::timeout("ListTopics"))??;
-        let mut names: Vec<String> = self
-            .metadata
-            .topics_arc()
-            .into_iter()
-            .filter(|t| options.include_internal || !t.is_internal)
-            .map(|t| t.name.clone())
-            .collect();
-        names.sort_unstable();
-        Ok(names)
+        tokio::time::timeout(
+            call.remaining(),
+            self.metadata.catalog(None, options.include_internal),
+        )
+        .await
+        .map_err(|_| KrafkaError::timeout("ListTopics"))?
     }
 
     /// Describe topics: partitions, leaders, replicas, ISR and, on brokers
