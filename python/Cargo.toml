@@ -1,7 +1,7 @@
 [package]
 name = "krafka-python"
 # Kept equal to the root package's version (`just version-check`).
-version = "0.37.0"
+version = "0.37.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Native module of the krafka Python package, an asyncio Apache Kafka client written in Rust"

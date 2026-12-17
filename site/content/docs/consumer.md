@@ -1,6 +1,6 @@
 +++
 title = "Consumer"
-description = "Kafka consumer groups in Rust: KIP-848 and classic protocols, cooperative rebalancing, offset commits, seeking, lag, static membership and compacted topics."
+description = "Read Kafka records in Rust with poll, recv or streams. Configure KIP-848 and classic consumer groups, fetch latency, offset commits and rebalancing."
 weight = 40
 
 [extra]
@@ -8,13 +8,9 @@ slug_id = "consumer"
 seo_title = "Kafka Consumer Groups in Rust: KIP-848 and Offsets"
 +++
 
-To consume a Kafka topic with a consumer group in Rust, build a consumer with
-`kafka.consumer("group-id").build()`, call `subscribe(["topic"])`, and read
-with `recv()`, `poll(timeout)` or `stream()`. krafka picks the KIP-848 consumer
-protocol on Kafka 4.0+ and the classic protocol elsewhere
-(`GroupProtocol::Auto`), commits offsets automatically or on demand, and also
-seeks, pauses, tracks lag, fetches from the closest replica and builds tables
-from compacted topics.
+Use `recv()` for one Kafka record, `poll(timeout)` for a batch or `stream()`
+for an async stream. All three [fetch independently from each broker](#fetching).
+The default group protocol is KIP-848 where supported and classic elsewhere.
 
 ## Basic Usage
 
@@ -970,10 +966,18 @@ quick redeploy of a static member does not rebalance the group.
 
 ## Fetching
 
-Each `poll()` sends one Fetch request per leader broker. Incremental fetch
-sessions (KIP-227) are always on: after the first full fetch only changed and
-removed partitions are sent. A session error resets it to a full fetch, and
-sessions are closed on the broker on rebalance, `unsubscribe()` and `close()`.
+An idle broker can hold its Fetch open while another delivers records.
+Each consumer keeps at most one pending or completed Fetch per broker.
+A timeout or `wakeup()` leaves that request available for the next call.
+
+When a partition drains, the next fetch can overlap batch processing.
+A seek or revocation invalidates stale responses. Pausing preserves buffered
+records and suspends delivery until resume.
+
+With Fetch v7+, incremental fetch sessions (KIP-227) send only changed and
+removed partitions after the first full request. A session error triggers
+a full fetch. On `unsubscribe()` and `close()` the consumer stops outstanding
+fetch tasks before closing established sessions.
 
 ### Closest-Replica Fetching (KIP-392)
 

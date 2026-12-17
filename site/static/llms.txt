@@ -14,7 +14,7 @@
 - [Configuration](https://hupe1980.github.io/krafka/docs/configuration/): every setting, its default and its Kafka property name
 - [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): librdkafka properties and API mapping
 - [Producer](https://hupe1980.github.io/krafka/docs/producer/): batching, compression, idempotence and transactions
-- [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): consumer groups, offsets, rebalances and KIP-848
+- [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): independent broker fetches, consumer groups, offsets, rebalances and KIP-848
 - [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
 - [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups and the KRaft quorum
 - [Python](https://hupe1980.github.io/krafka/docs/python/): the asyncio package

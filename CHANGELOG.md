@@ -13,6 +13,15 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.37.1] — 2026-12-17
+
+### Fixed
+
+- A consumer delivers records without waiting for idle brokers and pipelines
+  the next fetch while the application processes a batch ([#92](https://github.com/hupe1980/krafka/issues/92)).
+  By default each consumer uses a private fetch connection per active broker.
+  Setting `max_connections` keeps fetches on the shared data connection.
+
 ## [0.37.0] — 2026-12-16
 
 ### Breaking
@@ -2042,7 +2051,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.37.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.37.1...HEAD
+[0.37.1]: https://github.com/hupe1980/krafka/compare/v0.37.0...v0.37.1
 [0.37.0]: https://github.com/hupe1980/krafka/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/hupe1980/krafka/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/hupe1980/krafka/compare/v0.34.1...v0.35.0

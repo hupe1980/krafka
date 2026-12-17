@@ -28,6 +28,8 @@ Redpanda, tracked against <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-
 - **Outages retry, refusals stop.** A broker, DNS or identity-provider outage
   is retried inside the client, and a refused credential fails at once;
   `is_retriable()` and `is_fatal()` tell the two apart.
+- **Independent broker fetches.** `poll()` and `recv()` return records while
+  other brokers wait for data. Fetches can overlap batch processing.
 - **Current protocol.** The API version table is diffed against Kafka's
   message schemas; each request negotiates its version through `ApiVersions`.
 - **Testable without Docker.** `krafka::testing::FakeBroker` runs a Kafka

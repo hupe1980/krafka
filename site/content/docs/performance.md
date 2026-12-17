@@ -8,12 +8,10 @@ slug_id = "performance"
 seo_title = "Kafka Performance Tuning in Rust"
 +++
 
-krafka's defaults follow the Java client: 16 KiB batches, 5 ms linger, one
-pipelined connection per broker with up to 10 requests in flight, one Produce
-request per broker per wave, and one concurrent Fetch per leader broker per
-poll. For more throughput raise `batch_size` and `linger` and enable
-compression; for lower latency lower `linger` and `fetch_max_wait`; bound
-memory with `buffer_memory`, `max_buffered_records` and `fetch_max_bytes`.
+The producer defaults to 16 KiB batches and 5 ms linger. For more throughput,
+raise `batch_size` and `linger` and enable compression. For lower write latency,
+reduce `linger`. Bound memory with `buffer_memory`, `max_buffered_records`
+and `fetch_max_bytes`.
 
 ## Producer batching
 
@@ -55,9 +53,14 @@ let producer = krafka::Kafka::builder("localhost:9092")
 
 ## Consumer fetching
 
-A poll groups partitions by leader and fetches from every broker concurrently
-against one deadline, so an N-broker cluster costs one round trip, not N.
-Incremental fetch sessions (KIP-227) are used automatically with Fetch v7+.
+For low latency, keep `fetch_min_bytes(1)`. One record can satisfy the
+request, even while other brokers wait for data. Raising the threshold
+allows larger batches. Lowering `fetch_max_wait` limits that batching delay
+at the cost of more idle requests.
+
+Budget for one response per active broker alongside the decoded buffer.
+When a request omits a buffered partition on the same broker, the consumer
+asks for an immediate response to keep that broker available.
 
 ```rust,compile
 let consumer = kafka
@@ -116,9 +119,11 @@ position, so a crash never acknowledges a record `poll()` did not return; see
 
 ## Connections
 
-krafka opens one data connection per broker, plus one coordination connection
-per group member to its coordinator, so heartbeats never queue behind a
-long-polling fetch (see [Architecture](@/docs/architecture.md#connections)).
+Alongside the shared data connection, each consumer uses a private fetch
+connection per active broker and each group member has a coordination
+connection to its coordinator. With `max_connections` set, fetches share
+the data connection and can delay writes to the same broker.
+See [Architecture](@/docs/architecture.md#connections).
 Concurrency comes from pipelining: up to `max_in_flight_requests` (default 10)
 requests per connection. There is no connections-per-broker setting, because
 per-partition ordering relies on one socket. For more parallelism to one

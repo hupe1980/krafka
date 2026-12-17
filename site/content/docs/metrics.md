@@ -72,7 +72,7 @@ add and the longest interval wins.
 | `producer.admission` | Sends waiting to enter the buffer, including routing and capacity waits |
 | `producer.producing` | Produce requests awaiting replies, excluding fire-and-forget sends |
 | `consumer.polling` | Poll rounds, including those inside receive calls |
-| `consumer.fetching` | Fetches, including connection setup and share fetches |
+| `consumer.fetching` | Fetches, including connection setup and share fetches. A fetch can remain active between polls |
 | `consumer.decoding` | Consumer transforms and typed decoders, including asynchronous lookups |
 | `connections.throttled` | Waits for broker quota delays to expire |
 

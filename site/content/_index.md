@@ -1,5 +1,5 @@
 +++
-title = "krafka: pure-Rust Apache Kafka client for Tokio and Python asyncio"
+title = "krafka | Apache Kafka client for Rust and Python asyncio"
 description = "Pure-Rust Apache Kafka client for Tokio, without librdkafka: exactly-once transactions, KIP-848 consumer groups, share groups, admin, and Python bindings."
 template = "index.html"
 
@@ -34,6 +34,10 @@ a = "Yes. rust-rdkafka wraps the C library librdkafka; krafka is written in Rust
 [[extra.faq]]
 q = "Does krafka support KIP-848 consumer groups and share groups?"
 a = "Yes. The default `GroupProtocol::Auto` runs the KIP-848 protocol where the broker serves it (Kafka 4.0+) and the classic protocol otherwise. `ShareConsumer` joins KIP-932 share groups on Kafka 4.2+."
+
+[[extra.faq]]
+q = "Does Kafka consumer polling wait for every broker?"
+a = "No. In krafka, `poll()` can return records from one broker while others wait for data. Each consumer keeps at most one fetch per broker across polls."
 
 [[extra.faq]]
 q = "Is there a Python asyncio Kafka client built on krafka?"
@@ -124,14 +128,16 @@ async fn main() -> krafka::Result<()> {
     let consumer = kafka
         .consumer("order-processor")
         .auto_offset_reset(AutoOffsetReset::Earliest)
+        .enable_auto_commit(false)
         .build()
         .await?;
 
     consumer.subscribe(["orders"]).await?;
-    while let Some(record) = consumer.recv().await? {
+    if let Some(record) = consumer.recv().await? {
         println!("{}-{} @ {}", record.topic, record.partition, record.offset);
+        consumer.commit().await?;
     }
-    Ok(())
+    consumer.close().await
 }
 ```
 
@@ -140,6 +146,7 @@ async fn main() -> krafka::Result<()> {
 - [Broker compatibility](@/docs/protocol.md#tested-broker-operations) lists tested Kafka and Redpanda operations by version and listener.
 - [Test without Kafka](@/docs/testing.md#run-the-round-trip) shows how to verify delivery and committed offsets in process.
 - [Authentication](@/docs/authentication.md) covers TLS, SASL, [OAuth token sharing](@/docs/authentication.md#sharing-a-bearer-token) and [Amazon MSK IAM](@/docs/authentication.md#aws-msk-iam-authentication).
+- [Consumer latency](@/docs/performance.md#consumer-fetching) explains broker waits and read-ahead.
 - [Metrics](@/docs/metrics.md) covers Prometheus output, tracing spans and broker telemetry.
 - [Compression](@/docs/producer.md#compression) explains which codecs need a Cargo feature.
 - [Exactly-once transactions](@/docs/producer.md) and [consumer groups](@/docs/consumer.md) cover delivery guarantees and rebalancing.

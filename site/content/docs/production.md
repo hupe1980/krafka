@@ -61,7 +61,8 @@ default and when to change it. When something goes wrong, start from
 ## Connection and security
 
 - [ ] **One `Kafka` per cluster.** Build every client from one handle; they
-  share its connection pool.
+  share its connection pool. Budget for [private fetch and coordination
+  sockets](@/docs/architecture.md#connections).
 - [ ] **TLS and SASL.** Configure them once on the `Kafka` builder. Rotate
   certificates with `tls_reload_interval` or `refresh_tls()`
   ([Authentication](@/docs/authentication.md)).

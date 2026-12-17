@@ -1,6 +1,6 @@
 +++
 title = "Architecture"
-description = "How krafka is built: one Tokio task per client, one pipelined connection per broker, a shared metadata cache, and no C library or unsafe code."
+description = "How krafka is built: independent fetches, pipelined connections, a shared metadata cache, and no C library or unsafe code."
 weight = 140
 
 [extra]
@@ -11,8 +11,9 @@ seo_title = "Architecture of a Pure-Rust Kafka Client"
 krafka is a Kafka client written in Rust on Tokio, with no librdkafka, no
 OpenSSL and no `unsafe` code. A `Kafka` handle owns one connection pool and one
 metadata cache; every producer, consumer and admin client built from it shares
-them. Each broker gets one pipelined data connection, each group member one
-coordination connection, and each producer one send-engine task.
+them. Shared data connections carry writes and metadata requests. Consumers
+use separate connections for long polls by default. Each group member has a
+coordination connection and each producer runs one send-engine task.
 
 ## Design principles
 
@@ -90,8 +91,7 @@ krafka/src/
 ## Shared transport: the `Kafka` handle
 
 `Kafka::builder(..).connect()` creates one connection pool and one metadata
-cache. One producer and two consumers against a 5-broker cluster open 5 data
-connections, not 15:
+cache. Clients built from the same handle share both.
 
 ```rust,compile
 // One pool + one metadata cache for the whole process.
@@ -102,7 +102,7 @@ let kafka = krafka::Kafka::builder("broker1:9092,broker2:9092")
 let producer = kafka.producer().build().await?;
 let consumer = kafka.consumer("g1").build().await?;
 let admin = kafka.admin();
-// Data connections: one per broker, shared by all three clients.
+// All three clients share metadata and transport settings.
 ```
 
 `connect()` also starts the idle-connection evictor and, when configured, the
@@ -111,11 +111,12 @@ identity or a separate pool is a second handle.
 
 ## Connections
 
-The pool keys connections by address and `ConnectionPurpose`:
+The pool keys connections by address, purpose and client slot.
 
 | Connection | Count | Carries |
 |---|---|---|
-| `Data` | One per broker, shared by every client of the handle | Produce, Fetch, Metadata, ListOffsets, admin requests, `FindCoordinator`, the transactional producer's coordinator requests |
+| Shared data | One per broker | Produce, Metadata, ListOffsets, admin requests, ShareFetch and coordinator discovery |
+| Private data | One per consumer per broker it fetches from | Fetch long polls. With `max_connections` set these use shared data sockets instead |
 | `Coordination` | One per group member, to its coordinator | `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, KIP-848 and share heartbeats, `OffsetCommit`, `OffsetFetch` |
 
 ```
@@ -129,7 +130,7 @@ The pool keys connections by address and `ConnectionPurpose`:
   └───────────────────────────────────────────────────────────────┘
 ```
 
-- **Pipelining, not extra sockets.** Each connection has one FIFO request
+- **Pipelining.** Each connection has one FIFO request
   channel drained by one I/O loop, with up to `max_in_flight_requests`
   outstanding; responses are matched by correlation ID. One data connection
   per broker keeps a partition's batches in dispatch order, as in the Java
@@ -270,8 +271,9 @@ With `partitioner_rack_aware`, only partitions led in `client_rack` are chosen
 
 ## Consumer
 
-A `poll()` sends one Fetch per leader broker, concurrently, then decompresses
-and decodes the responses into `ConsumerRecord`s that slice the fetched
+Each consumer owns at most one Fetch task per broker across polls. Tasks
+perform wire I/O independently. The poll loop collects ready responses,
+checks positions and decodes records into `ConsumerRecord`s that slice the fetched
 buffers. Surplus records stay buffered for the next poll (see
 [Performance → Read-ahead](@/docs/performance.md#read-ahead)).
 
@@ -281,7 +283,7 @@ Each fetch sends only partitions whose offset or `max_bytes` changed, plus
 removed partitions in `forgotten_topics`, under the session ID and an
 incrementing session epoch. `FetchSessionIdNotFound` or
 `InvalidFetchSessionEpoch` resets the session and the next fetch is full. On
-rebalance, `unsubscribe()` and `close()`, each session is closed with a
+`unsubscribe()` and `close()`, each established session is closed with a
 final-epoch fetch.
 
 **Group membership.** The default `GroupProtocol::Auto` runs the KIP-848

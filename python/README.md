@@ -62,7 +62,8 @@ async with krafka.Consumer(config, topics=["orders"]) as consumer:
 
 `await consumer.poll(timeout=1.0)` returns a batch instead. Records carry `key` and `value`
 as `bytes` (or `None` for a null), `headers` as `(name, bytes | None)` pairs and `timestamp`
-in milliseconds.
+in milliseconds. Each broker fetches independently. A poll timeout leaves
+outstanding requests available to the next poll.
 
 ## Transactions
 
