@@ -299,10 +299,12 @@ async fn a_response_larger_than_one_poll_is_fetched_once() {
         let records = consumer.poll(T).await.unwrap();
         assert!(!records.is_empty(), "stalled after {} records", seen.len());
         seen.extend(records.into_iter().map(|r| r.offset));
+        if seen.len() < RECORDS {
+            assert_eq!(broker.request_count(ApiKey::Fetch), 1);
+        }
     }
 
     assert_eq!(seen, (0..RECORDS as i64).collect::<Vec<_>>());
-    assert_eq!(broker.request_count(ApiKey::Fetch), 1);
     let _ = consumer.close().await;
 }
 
@@ -333,7 +335,15 @@ async fn a_drained_partition_is_fetched_while_another_holds_a_response() {
         let _ = handle.await.unwrap();
     }
 
-    let consumer = kafka.consumer_without_group().build().await.unwrap();
+    // Give the single-thread runtime enough decode turns to drive the
+    // independent socket while draining this in-memory backlog.
+    let consumer = kafka
+        .consumer_without_group()
+        .max_poll_records(25)
+        .max_buffered_records(Some(25))
+        .build()
+        .await
+        .unwrap();
     consumer.assign("events", vec![0, 1]).await.unwrap();
     consumer.seek("events", 0, 0).await.unwrap();
     consumer.seek("events", 1, 0).await.unwrap();
@@ -1351,9 +1361,10 @@ async fn live_fetch_is_distinct_from_paused_and_unassigned() {
         (1, 1, 0)
     );
     drop(poll);
-    assert_eq!(consumer.metrics().consumer.fetching, Default::default());
+    assert_eq!(consumer.metrics().consumer.fetching.active, 1);
     assert_eq!(consumer.metrics().consumer.polling, Default::default());
     consumer.close().await.unwrap();
+    assert_eq!(consumer.metrics().consumer.fetching, Default::default());
 }
 
 // ── Node churn ──────────────────────────────────────────────────────────
@@ -2462,4 +2473,159 @@ async fn without_epoch_validation_the_truncated_range_is_skipped() {
     let (after, lookups) = after_truncation(false).await;
     assert_eq!(lookups, 0);
     assert!(after.is_empty(), "read {after:?}");
+}
+
+#[tokio::test]
+async fn independent_fetch_does_not_wait_for_the_idle_leader() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("events", 2);
+    broker.set_leader("events", 0, 0);
+    broker.set_leader("events", 1, 1);
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0, 1]).await.unwrap();
+    for partition in [0, 1] {
+        consumer.seek("events", partition, 0).await.unwrap();
+    }
+    let first = consumer.poll(Duration::from_secs(6));
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("early result {result:?}"),
+        seen = broker.wait_for_requests(ApiKey::Fetch, 2, T) => assert!(seen),
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        produce_to(&broker, "events", 0, 1).await;
+        assert_eq!(first.await.unwrap()[0].offset, 0);
+        produce_to(&broker, "events", 0, 1).await;
+        assert_eq!(consumer.recv().await.unwrap().unwrap().offset, 1);
+    })
+    .await
+    .expect("both records before idle Fetch completes");
+    assert!(broker.wait_for_requests(ApiKey::Fetch, 4, T).await);
+    assert!(
+        consumer
+            .poll(Duration::from_millis(20))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        broker.request_count(ApiKey::Fetch),
+        4,
+        "one idle and three busy fetches"
+    );
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_fetch_pipelines_and_fences_seek() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    produce(&broker, "events", 1).await;
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 0).await.unwrap();
+    assert_eq!(consumer.recv().await.unwrap().unwrap().offset, 0);
+    assert!(
+        broker.wait_for_requests(ApiKey::Fetch, 2, T).await,
+        "prefetch during processing"
+    );
+    produce(&broker, "events", 1).await;
+    assert_eq!(consumer.position("events", 0).await, Some(1));
+    consumer.seek("events", 0, 0).await.unwrap();
+    let records = consumer.poll(T).await.unwrap();
+    assert_eq!(records.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 1]);
+    consumer.close().await.unwrap();
+}
+
+/// A Fetch survives wakeup without holding up writes on the same Kafka
+/// handle. Pause must fence the reply even though it preserves the version.
+#[tokio::test]
+async fn independent_fetch_survives_wakeup_and_respects_pause() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    let kafka = broker.kafka().connect().await.unwrap();
+    let producer = kafka.producer().build().await.unwrap();
+    let consumer = kafka
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 0).await.unwrap();
+    let poll = consumer.poll(Duration::from_secs(6));
+    tokio::pin!(poll);
+    tokio::select! {
+        result = &mut poll => panic!("early result {result:?}"),
+        seen = broker.wait_for_requests(ApiKey::Fetch, 1, T) => assert!(seen),
+    }
+    consumer.wakeup();
+    assert!(matches!(poll.await, Err(KrafkaError::Wakeup)));
+    consumer.pause("events", &[0]).await;
+    let _ = tokio::time::timeout(T, producer.send(krafka::Record::new("events", "ready")))
+        .await
+        .expect("shared producer queued behind a held fetch")
+        .unwrap();
+    assert!(
+        consumer
+            .poll(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(consumer.position("events", 0).await, Some(0));
+    assert_eq!(consumer.fetch_position("events", 0).await, Some(0));
+    assert_eq!(broker.request_count(ApiKey::Fetch), 1);
+    consumer.resume("events", &[0]).await;
+    assert_eq!(consumer.poll(T).await.unwrap()[0].offset, 0);
+    consumer.close().await.unwrap();
+    producer.close().await.unwrap();
+}
+
+/// An idle partition must not take its broker's only request slot for a
+/// full long poll while another partition on that broker drains.
+#[tokio::test]
+async fn independent_fetch_keeps_a_partially_buffered_broker_responsive() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 2);
+    produce_to(&broker, "events", 0, 2).await;
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .max_poll_records(1)
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0, 1]).await.unwrap();
+    for partition in [0, 1] {
+        consumer.seek("events", partition, 0).await.unwrap();
+    }
+    assert_eq!(consumer.poll(T).await.unwrap()[0].offset, 0);
+    assert!(broker.wait_for_requests(ApiKey::Fetch, 2, T).await);
+    assert_eq!(consumer.recv().await.unwrap().unwrap().offset, 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let records = consumer.poll(T).await.unwrap();
+    assert_eq!(records.first().map(|r| r.offset), Some(2));
+    consumer.close().await.unwrap();
 }

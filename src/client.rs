@@ -594,7 +594,8 @@ impl KafkaBuilder {
     }
 
     /// Cap on live connections across all brokers, or `None` for no cap.
-    /// Default: `None`.
+    /// Setting a cap puts consumer fetches on shared data connections.
+    /// By default (`None`), long polls use private sockets.
     pub fn max_connections(mut self, limit: Option<usize>) -> Self {
         self.transport = self.transport.max_connections(limit);
         self

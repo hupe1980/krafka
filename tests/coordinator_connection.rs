@@ -268,7 +268,7 @@ async fn a_coordinator_that_is_not_a_data_broker_costs_no_extra_connection() {
 }
 
 /// A coordinator that is also the data broker costs exactly one more
-/// connection, and `close()` closes both.
+/// connection alongside the shared data socket and private fetch socket.
 #[tokio::test]
 async fn a_coordinator_that_is_a_data_broker_costs_one_connection() {
     let broker = FakeBroker::start().await.unwrap();
@@ -278,7 +278,11 @@ async fn a_coordinator_that_is_a_data_broker_costs_one_connection() {
     wait_assigned(&consumer).await;
 
     let connections: HashSet<u64> = broker.requests().iter().map(|r| r.connection).collect();
-    assert_eq!(connections.len(), 2, "data plus coordination");
+    assert_eq!(
+        connections.len(),
+        3,
+        "shared data, private fetch and coordination"
+    );
     assert_purposes_disjoint(&broker);
     close_all(&broker, consumer).await;
 }

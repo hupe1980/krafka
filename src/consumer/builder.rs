@@ -147,10 +147,9 @@ impl ConsumerBuilder {
     /// Set how long the broker may hold a fetch request waiting for
     /// `fetch_min_bytes` to accumulate.
     ///
-    /// Independent of the [`poll()`](super::Consumer::poll) timeout: `poll()`
-    /// issues fetches in a loop until its own deadline, so a short value here
-    /// still supports long polling. Defaults to 500 ms, matching Java's
-    /// `fetch.max.wait.ms`.
+    /// Defaults to 500 ms. Each broker waits independently. A short
+    /// [`poll()`](super::Consumer::poll) can return while the fetch remains
+    /// available to the next call.
     pub fn fetch_max_wait(mut self, wait: Duration) -> Self {
         self.config.fetch_max_wait = wait;
         self

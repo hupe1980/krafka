@@ -174,16 +174,17 @@ pub struct CommittedPosition {
 
 /// A Kafka consumer, built with [`Kafka::consumer`].
 ///
-/// `Consumer` is `Send + Sync`; share it across tasks with `Arc`. All its
-/// state sits behind one mutex that is never held across an `.await`.
+/// `Consumer` is `Send + Sync`; share it across tasks with `Arc`. The
+/// subscription state lock is never held across an `.await`.
 pub struct Consumer {
-    config: ConsumerConfig,
+    config: Arc<ConsumerConfig>,
+    pending: tokio::sync::Mutex<fetcher::PendingFetches>,
     metadata: Arc<ClusterMetadata>,
     pool: Arc<ConnectionPool>,
     /// Subscription, assignment and per-partition positions and buffers.
     state: Arc<SyncMutex<SubscriptionState>>,
     /// Serialises offset commits, retries included, so they leave in call
-    /// order. The one lock held across an `.await`; it guards no state.
+    /// order. This gate guards no subscription state.
     commit_gate: Arc<tokio::sync::Mutex<()>>,
     closed: Arc<AtomicBool>,
     /// Set by [`Consumer::wakeup`], cleared by the `poll()` that observes it.
@@ -259,7 +260,8 @@ impl Consumer {
         );
 
         Self {
-            config,
+            config: Arc::new(config),
+            pending: tokio::sync::Mutex::default(),
             metadata,
             pool,
             state,
@@ -708,6 +710,10 @@ impl Consumer {
     /// rebalances are applied, listener callbacks run, and auto-commit
     /// happens.
     ///
+    /// Each broker has at most one outstanding fetch. A slow broker does
+    /// not delay records from another. Requests survive a timeout or wakeup,
+    /// and drained partitions can fetch again while you process the batch.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. Records leave the buffer, and positions
@@ -831,16 +837,7 @@ impl Consumer {
                 self.metrics.record_error();
                 return Err(fault.into_error(1));
             }
-            // Partitions with nothing left are fetched even while others
-            // still hold bytes; with records ready, the fetch does not wait
-            // for new data.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let max_wait = if self.state.lock().has_deliverable() {
-                Duration::ZERO
-            } else {
-                self.config.fetch_max_wait.min(remaining)
-            };
-            let round = match self.fetch_round(max_wait, budget).await {
+            let round = match self.fetch_round(deadline, budget).await {
                 Err(KrafkaError::Wakeup) => {
                     self.wakeup_flag.store(false, Ordering::Release);
                     return Err(KrafkaError::Wakeup);
@@ -1007,6 +1004,7 @@ impl Consumer {
                 .map(|r| r.value.as_ref().map_or(0, |v| v.len() as u64))
                 .sum();
             self.metrics.record_receive(records.len() as u64, bytes);
+            self.prefetch();
             crate::interceptor::safe_on_consume(&*self.interceptor, records);
         }
         Ok(())

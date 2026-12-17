@@ -313,6 +313,8 @@ pub(super) struct SubscriptionState {
     /// Assigned partitions; the key set is the assignment.
     partitions: BTreeMap<PartitionKey, PartitionRecord>,
     next_version: u64,
+    /// A partition ran dry during delivery or returned an empty fetch.
+    pub(super) drained: bool,
     /// KIP-227 fetch sessions, one per broker.
     pub(super) fetch_sessions: FetchSessionCache,
     /// Round-robin cursor over the fetchable partitions, advanced per fetch.
@@ -338,6 +340,7 @@ impl Default for SubscriptionState {
             manual_topics: HashSet::new(),
             partitions: BTreeMap::new(),
             next_version: 0,
+            drained: false,
             fetch_sessions: FetchSessionCache::new(),
             rotation: 0,
             undecoded_rotation: 0,
@@ -721,6 +724,22 @@ impl SubscriptionState {
         self.partitions.values().any(PartitionRecord::deliverable)
     }
 
+    /// Brokers whose next request would omit a partition still being read.
+    pub(super) fn buffered_brokers(
+        &self,
+        leader: impl Fn(&PartitionKey) -> Option<BrokerId>,
+    ) -> HashSet<BrokerId> {
+        self.partitions
+            .iter()
+            .filter(|(_, r)| !r.paused && (r.buffered.is_some() || r.delivering))
+            .filter_map(|(key, r)| {
+                r.preferred_replica
+                    .map(|(id, _)| id)
+                    .or_else(|| leader(key))
+            })
+            .collect()
+    }
+
     /// The partitions a fetch may be issued for, rotated by one per call so
     /// that the head of the list changes from fetch to fetch (the response
     /// size limits are consumed in request order).
@@ -728,6 +747,7 @@ impl SubscriptionState {
     /// A partition is fetchable when it is positioned, unpaused, not backing
     /// off, and has nothing buffered or in delivery.
     pub(super) fn fetch_targets(&mut self, now: Instant) -> Vec<FetchTarget> {
+        self.drained = false;
         let mut targets: Vec<FetchTarget> = Vec::new();
         for (key, r) in self.partitions.iter_mut() {
             if let Some((_, expiry)) = r.preferred_replica
@@ -758,6 +778,17 @@ impl SubscriptionState {
             targets.rotate_left(turn);
         }
         targets
+    }
+
+    /// Check before acting on errors and metadata as well as record bytes.
+    pub(super) fn accepts_fetch(&self, target: &FetchTarget) -> bool {
+        self.partition(&target.key).is_some_and(|r| {
+            r.version == target.version
+                && r.position == Some(target.offset)
+                && !r.paused
+                && !r.delivering
+                && r.buffered.is_none()
+        })
     }
 
     /// Install a fetch result, if the partition is still where the fetch was
@@ -909,6 +940,7 @@ impl SubscriptionState {
         record.window = r.version;
         r.advance(&record);
         r.settle_buffer();
+        self.drained |= r.buffered.is_none();
         Some(record)
     }
 
@@ -983,6 +1015,7 @@ impl SubscriptionState {
                 r.delivering = false;
                 r.advance(&records[end - 1]);
                 r.settle_buffer();
+                self.drained |= r.buffered.is_none();
             }
         }
         records
@@ -1041,6 +1074,7 @@ impl SubscriptionState {
                 }
             }
             r.settle_buffer();
+            self.drained |= r.buffered.is_none();
             out.extend(delivered);
         }
         out

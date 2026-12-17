@@ -21,7 +21,8 @@ fn test_consumer() -> Consumer {
     let metrics = Arc::new(ConsumerRecorder::default());
     let metrics_source = MetricsSource::consumer(&Kafka::detached(), Arc::clone(&metrics));
     Consumer {
-        config,
+        config: Arc::new(config),
+        pending: tokio::sync::Mutex::default(),
         metadata,
         pool,
         state: Arc::new(SyncMutex::new(SubscriptionState::default())),

@@ -1,8 +1,8 @@
 //! Connection pool for managing broker connections.
 //!
-//! - **One data connection per broker**, multiplexed, as the Java client
-//!   keeps one per node. Each group member gets its own connection to its
-//!   coordinator ([`ConnectionPurpose::Coordination`], one per
+//! - **One shared data connection per broker**. Unless a pool cap is set,
+//!   each consumer uses a private socket per broker for long polls.
+//!   Each group member gets its own connection to its coordinator ([`ConnectionPurpose::Coordination`], one per
 //!   [`CoordinationSlot`]) so its heartbeats never queue behind fetches and
 //!   produces, nor behind another member's `JoinGroup` the broker parks for a
 //!   whole rebalance, on the broker's one-request-at-a-time socket.
@@ -70,10 +70,11 @@ pub enum ConnectionPurpose {
 }
 
 /// A pooled connection's identity: where it goes, what it carries, and for
-/// a coordination connection, which member owns it (`0` for data).
+/// a private connection, which client owns it (`0` for shared data).
 type PoolKey = (String, ConnectionPurpose, u64);
 
-/// One group member's claim on its own coordination connections.
+/// A client's claim on private pooled connections, used for group
+/// coordination and separately for a consumer's long polls.
 ///
 /// The broker reads one request per connection at a time and parks a
 /// `JoinGroup` until the rebalance completes, so two members sharing a
@@ -96,9 +97,7 @@ impl Drop for CoordinationSlot {
             let keys: Vec<PoolKey> = s
                 .by_key
                 .keys()
-                .filter(|(_, purpose, slot)| {
-                    *purpose == ConnectionPurpose::Coordination && *slot == self.id
-                })
+                .filter(|(_, _, slot)| *slot == self.id)
                 .cloned()
                 .collect();
             keys.into_iter()
@@ -331,14 +330,14 @@ impl ConnectionPool {
         self.recorder().snapshot()
     }
 
-    /// The usable data connections open now.
+    /// Shared data connections available to the telemetry reporter.
     pub(crate) fn open_connections(&self) -> Vec<Arc<BrokerConnection>> {
         self.state
             .read()
             .by_key
             .iter()
-            .filter(|((_, purpose, _), conn)| {
-                *purpose == ConnectionPurpose::Data && conn.is_usable()
+            .filter(|((_, purpose, slot), conn)| {
+                *slot == 0 && *purpose == ConnectionPurpose::Data && conn.is_usable()
             })
             .map(|(_, conn)| Arc::clone(conn))
             .collect()
@@ -420,6 +419,20 @@ impl ConnectionPool {
     ) -> Result<Arc<BrokerConnection>> {
         self.get(address, ConnectionPurpose::Coordination, slot.id)
             .await
+    }
+
+    /// Keep a consumer's long polls off the shared FIFO socket. With an
+    /// explicit pool cap, preserve the shared connection budget instead.
+    pub(crate) async fn get_fetch_connection(
+        &self,
+        broker: BrokerId,
+        address: &str,
+        slot: &CoordinationSlot,
+    ) -> Result<Arc<BrokerConnection>> {
+        if self.max_total_connections.is_some() {
+            return self.get_connection_by_id(broker, address).await;
+        }
+        self.get(address, ConnectionPurpose::Data, slot.id).await
     }
 
     /// Get or create the data connection to a broker by ID.

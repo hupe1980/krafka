@@ -204,7 +204,7 @@ pub(crate) struct ConsumerConfig {
     /// the request for 60 s while the client tears the request down at 30 s,
     /// turning an ordinary "no data available" poll into a timeout error.
     ///
-    /// Effective value is `min(fetch_max_wait, remaining poll budget)`.
+    /// A short poll may end while its fetch is still outstanding.
     ///
     /// Default: 500 ms, matching the Java client's `fetch.max.wait.ms`.
     pub(crate) fetch_max_wait: Duration,
