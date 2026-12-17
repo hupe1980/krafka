@@ -32,7 +32,8 @@ Redpanda, tracked against <!-- generated:kips:kafka-ref -->Apache Kafka 4.4.0<!-
   on demand, so a client reading one topic can leave unrelated partitions
   out of memory. Listing topics and client-side patterns request the full catalog.
 - **Independent broker fetches.** `poll()` and `recv()` return records while
-  other brokers wait for data. Fetches can overlap batch processing.
+  other brokers wait for data. A failed fetch retries on its own schedule.
+  Fetches can overlap batch processing.
 - **Current protocol.** The API version table is diffed against Kafka's
   message schemas; each request negotiates its version through `ApiVersions`.
 - **Testable without Docker.** `krafka::testing::FakeBroker` runs a Kafka

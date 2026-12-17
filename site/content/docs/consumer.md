@@ -979,7 +979,14 @@ A timeout or `wakeup()` leaves that request available for the next call.
 
 When a partition drains, the next fetch can overlap batch processing.
 A seek or revocation invalidates stale responses. Pausing preserves buffered
-records and suspends delivery until resume.
+records and suspends delivery until resume. If a seek or resume needs data
+outside a pending long poll, the consumer replaces that request on a new
+private connection. With `max_connections` set, the socket is shared and the
+new request can wait for the old one to finish.
+
+After a failed Fetch, polling retries when the partition’s backoff expires,
+even if another broker is still waiting for data. Shorter poll deadlines
+still take precedence.
 
 With Fetch v7+, incremental fetch sessions (KIP-227) send only changed and
 removed partitions after the first full request. A session error triggers

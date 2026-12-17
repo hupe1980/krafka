@@ -19,6 +19,10 @@ not a complete record.
   brokers without caching the entire cluster. KIP-848 resolves missing topic
   IDs directly. `fetch_metadata(None)` shows only cached topics. Use
   `list_topics` for a complete listing.
+- [#92](https://github.com/hupe1980/krafka/issues/92) — An idle broker no
+  longer delays a failed Fetch retry. Seeking or resuming can interrupt an
+  obsolete long poll on a private connection. Explicit connection caps keep
+  the shared socket and may delay that replacement.
 
 ## [0.37.1] — 2026-12-17
 

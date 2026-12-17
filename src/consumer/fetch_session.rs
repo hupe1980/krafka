@@ -233,10 +233,10 @@ impl FetchSessionState {
     /// - `topics` with only new/changed partitions (or all if full fetch)
     /// - `forgotten_topics` with removed partitions
     pub fn build_request(&self, desired: &[FetchTopicRequest]) -> FetchSessionRequest {
-        if !self.has_session() {
-            // No established session → full fetch (epoch 0).
+        if self.epoch == INITIAL_EPOCH {
+            // A nonzero ID with epoch zero replaces the previous session.
             return FetchSessionRequest {
-                session_id: 0,
+                session_id: self.session_id,
                 session_epoch: INITIAL_EPOCH,
                 topics: desired.to_vec(),
                 forgotten_topics: Vec::new(),
@@ -380,6 +380,13 @@ impl FetchSessionState {
                 },
             );
         }
+    }
+
+    /// After cancellation the broker may have advanced the epoch. KIP-227
+    /// lets a full request close the old session and start a new one.
+    pub(super) fn restart(&mut self) {
+        self.epoch = INITIAL_EPOCH;
+        self.topics.clear();
     }
 
     /// Drop local session state without telling the broker.
@@ -751,6 +758,20 @@ mod tests {
         assert_eq!(req.forgotten_topics.len(), 1);
         assert_eq!(req.forgotten_topics[0].topic, "topic-a");
         assert_eq!(req.forgotten_topics[0].partitions, vec![1]);
+    }
+
+    #[test]
+    fn cancelled_session_restarts_with_old_id_and_full_partition_list() {
+        let mut session = FetchSessionState::new(0);
+        let topics = [make_topic_request("events", &[(0, 10, 1024)])];
+        session.update_from_response(42, &topics);
+        session.restart();
+        let request = session.build_request(&topics);
+        assert_eq!((request.session_id, request.session_epoch), (42, 0));
+        assert_eq!(request.topics.len(), 1);
+        session.update_from_response(43, &topics);
+        assert_eq!(session.epoch(), 1);
+        assert!(session.build_request(&topics).topics.is_empty());
     }
 
     #[test]

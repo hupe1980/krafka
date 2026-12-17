@@ -30,6 +30,7 @@ fn test_consumer() -> Consumer {
         closed: Arc::new(AtomicBool::new(false)),
         wakeup_flag: AtomicBool::new(false),
         wakeup_notify: tokio::sync::Notify::new(),
+        fetch_changed: tokio::sync::Notify::new(),
         group_coordinator: None,
         metrics,
         metrics_source,

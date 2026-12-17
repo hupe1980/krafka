@@ -14,7 +14,7 @@ use super::{
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::{Id, JoinSet};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use ahash::AHashMap as HashMap;
@@ -80,8 +80,6 @@ pub(super) struct FetchRound {
     pub(super) faults: Vec<FetchFault>,
     /// Partitions answered out of range while `auto_offset_reset` is `None`.
     pub(super) no_offset: Vec<PartitionKey>,
-    /// Whether any fetch request was sent.
-    pub(super) requested: bool,
 }
 
 /// One partition of a fetch response, matched to the request it answers.
@@ -120,9 +118,17 @@ enum Decoded {
 pub(super) struct PendingFetches {
     client: Option<Arc<FetchClient>>,
     tasks: JoinSet<(BrokerId, Vec<FetchTarget>, Result<BrokerFetch>)>,
-    brokers: HashMap<BrokerId, Id>,
+    brokers: HashMap<BrokerId, PendingBroker>,
     /// Metadata repair must never hold up a healthy broker's response.
     refresh: JoinSet<()>,
+}
+
+struct PendingBroker {
+    task: AbortHandle,
+    address: Option<String>,
+    // Versions are unique across the consumer, including after reassignment.
+    // Only private long polls can be interrupted.
+    positions: Option<ahash::AHashSet<(u64, Offset)>>,
 }
 
 struct FetchClient {
@@ -146,8 +152,8 @@ impl Consumer {
         }
     }
 
-    fn start_fetches(&self, pending: &mut PendingFetches) -> Vec<PartitionKey> {
-        let (targets, partial) = {
+    fn start_fetches(&self, pending: &mut PendingFetches) -> (Vec<PartitionKey>, Option<Instant>) {
+        let (targets, partial, retry) = {
             let mut state = self.state.lock();
             if self.is_closed()
                 || (self
@@ -156,14 +162,14 @@ impl Consumer {
                     .is_some_and(|cap| state.buffered_count() >= cap)
                     && !state.has_deliverable())
             {
-                return Vec::new();
+                return (Vec::new(), None);
             }
-            let targets = state.fetch_targets(Instant::now());
+            let (targets, retry) = state.plan_fetches(Instant::now());
             if targets.is_empty() {
-                return Vec::new();
+                return (Vec::new(), retry);
             }
             let partial = state.buffered_brokers(|key| self.metadata.leader(&key.0, key.1));
-            (targets, partial)
+            (targets, partial, retry)
         };
         let leaders = targets
             .iter()
@@ -175,7 +181,18 @@ impl Consumer {
             .collect();
         let plan = build_fetch_routing_plan(targets, &leaders);
         for (broker, targets) in plan.by_broker {
-            if pending.brokers.contains_key(&broker) {
+            if let Some(active) = pending.brokers.get(&broker) {
+                // A changed offset or newly eligible partition cannot be
+                // added to an already parked request. Join before replacing
+                // it so the old task can never race the new session epoch.
+                if !active.task.is_finished()
+                    && let Some(positions) = &active.positions
+                    && targets
+                        .iter()
+                        .any(|t| !positions.contains(&(t.version, t.offset)))
+                {
+                    active.task.abort();
+                }
                 continue;
             }
             // An idle subset must not occupy the only session slot when
@@ -195,13 +212,26 @@ impl Consumer {
                     metrics: self.metrics.clone(),
                 })
             }));
+            let address = self.metadata.broker(broker).map(|b| b.address().to_owned());
+            let destination = address.clone();
+            let positions = (!wait.is_zero() && self.pool.max_total_connections().is_none())
+                .then(|| targets.iter().map(|t| (t.version, t.offset)).collect());
             let task = pending.tasks.spawn(async move {
-                let response = client.fetch_from_broker(broker, &targets, wait).await;
+                let response = client
+                    .fetch_from_broker(broker, destination, &targets, wait)
+                    .await;
                 (broker, targets, response)
             });
-            pending.brokers.insert(broker, task.id());
+            pending.brokers.insert(
+                broker,
+                PendingBroker {
+                    task,
+                    address,
+                    positions,
+                },
+            );
         }
-        plan.skipped
+        (plan.skipped, retry)
     }
 
     /// Wait for one completion, then collect any others already ready.
@@ -218,8 +248,16 @@ impl Consumer {
         if self.is_closed() || self.wakeup_flag.load(std::sync::atomic::Ordering::Acquire) {
             return Err(KrafkaError::Wakeup);
         }
-        let skipped = self.start_fetches(&mut pending);
-        let mut refresh: Vec<String> = skipped.into_iter().map(|(topic, _)| topic).collect();
+        let changed = self.fetch_changed.notified();
+        pending.refresh.try_join_next();
+        let (skipped, retry) = self.start_fetches(&mut pending);
+        let deadline = retry.map_or(deadline, |at| at.min(deadline));
+        // Start discovery before parking on other brokers. A completed
+        // repair is itself a reason to route again.
+        self.repair_metadata(
+            &mut pending,
+            skipped.into_iter().map(|(topic, _)| topic).collect(),
+        );
         let requested = !pending.tasks.is_empty();
         let mut next = if self.state.lock().has_deliverable() {
             // Decoding a backlog can otherwise monopolise a single-thread
@@ -229,13 +267,27 @@ impl Consumer {
             }
             pending.tasks.try_join_next()
         } else {
+            let PendingFetches { tasks, refresh, .. } = &mut *pending;
+            let deadline = if requested || !refresh.is_empty() {
+                deadline
+            } else {
+                // All paused or backing off. Keep the idle delay bounded
+                // by both the caller's deadline and the next retry.
+                let idle = self.config.idle_poll_backoff.max(Duration::from_millis(1));
+                Instant::now()
+                    .checked_add(idle)
+                    .map_or(deadline, |at| at.min(deadline))
+            };
             tokio::select! {
                 biased;
                 () = wake => return Err(KrafkaError::Wakeup),
-                result = pending.tasks.join_next() => result,
+                () = changed => None,
+                result = tasks.join_next(), if requested => result,
+                _ = refresh.join_next(), if !refresh.is_empty() => None,
                 () = tokio::time::sleep_until(deadline) => None,
             }
         };
+        let mut refresh = Vec::new();
         let mut fetched = Vec::new();
         let mut endpoints = Vec::new();
         while let Some(result) = next {
@@ -266,36 +318,53 @@ impl Consumer {
                     }
                 }
                 Err(error) => {
-                    pending.brokers.retain(|broker, id| {
-                        if *id != error.id() {
-                            return true;
-                        }
-                        self.state.lock().fetch_sessions.reset_broker(*broker);
-                        false
+                    let broker = pending.brokers.iter().find_map(|(&broker, active)| {
+                        (active.task.id() == error.id()).then_some(broker)
                     });
+                    if let Some(broker) = broker {
+                        let active = pending.brokers.remove(&broker);
+                        if error.is_cancelled() {
+                            if let Some(address) = active.and_then(|a| a.address)
+                                && let Some(client) = &pending.client
+                            {
+                                self.pool.discard_fetch_connection(address, &client.slot);
+                            }
+                            self.state
+                                .lock()
+                                .fetch_sessions
+                                .get_or_create(broker)
+                                .restart();
+                            next = pending.tasks.try_join_next();
+                            continue;
+                        }
+                        self.state.lock().fetch_sessions.reset_broker(broker);
+                    }
                     self.metrics.record_error();
                     warn!("Fetch task failed: {error}");
                 }
             }
             next = pending.tasks.try_join_next();
         }
-        let mut round = self.apply_fetched(fetched, &endpoints, budget, &mut refresh);
-        round.requested = requested;
-        if !refresh.is_empty() {
-            pending.refresh.try_join_next();
-            if pending.refresh.is_empty() {
-                let metadata = self.metadata.clone();
-                pending.refresh.spawn(async move {
-                    refresh.sort_unstable();
-                    refresh.dedup();
-                    let topics: Vec<_> = refresh.iter().map(String::as_str).collect();
-                    if let Err(e) = metadata.force_refresh(Some(&topics)).await {
-                        debug!(error = %e, "metadata refresh after a fetch error failed");
-                    }
-                });
-            }
-        }
+        let round = self.apply_fetched(fetched, &endpoints, budget, &mut refresh);
+        self.repair_metadata(&mut pending, refresh);
         Ok(round)
+    }
+
+    /// Keep a single repair in flight. Any leaders still missing when it
+    /// completes will appear in the next routing plan.
+    fn repair_metadata(&self, pending: &mut PendingFetches, mut topics: Vec<String>) {
+        if topics.is_empty() || !pending.refresh.is_empty() {
+            return;
+        }
+        let metadata = self.metadata.clone();
+        pending.refresh.spawn(async move {
+            topics.sort_unstable();
+            topics.dedup();
+            let names: Vec<_> = topics.iter().map(String::as_str).collect();
+            if let Err(e) = metadata.force_refresh(Some(&names)).await {
+                debug!(error = %e, "metadata refresh after a fetch error failed");
+            }
+        });
     }
 
     /// Decode more of the bytes earlier fetches left undecoded, for the
@@ -547,6 +616,7 @@ impl FetchClient {
     async fn fetch_from_broker(
         &self,
         broker_id: BrokerId,
+        address: Option<String>,
         targets: &[FetchTarget],
         max_wait: Duration,
     ) -> Result<BrokerFetch> {
@@ -554,12 +624,7 @@ impl FetchClient {
         self.metrics.record_fetch();
         let _timer = self.metrics.fetch_latency.start();
 
-        // A leader learned from a fetch response (KIP-951) is registered in
-        // the metadata cache with the endpoint the broker advertised.
-        let address = self
-            .metadata
-            .broker(broker_id)
-            .map(|b| b.address().to_string())
+        let address = address
             .ok_or_else(|| KrafkaError::unavailable(format!("broker {broker_id} not found")))?;
         let conn = self
             .pool

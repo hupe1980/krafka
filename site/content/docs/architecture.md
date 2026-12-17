@@ -284,7 +284,10 @@ buffers. Surplus records stay buffered for the next poll (see
 `FetchSessionState` tracks the partitions registered in the broker's session.
 Each fetch sends only partitions whose offset or `max_bytes` changed, plus
 removed partitions in `forgotten_topics`, under the session ID and an
-incrementing session epoch. `FetchSessionIdNotFound` or
+incrementing session epoch. When a seek or resume needs to replace a held
+request, the consumer stops the old task, discards its private socket and
+sends the full partition list at epoch zero with the previous session ID.
+This lets the broker retire that session. `FetchSessionIdNotFound` or
 `InvalidFetchSessionEpoch` resets the session and the next fetch is full. On
 `unsubscribe()` and `close()`, each established session is closed with a
 final-epoch fetch.

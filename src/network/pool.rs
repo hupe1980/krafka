@@ -421,6 +421,16 @@ impl ConnectionPool {
             .await
     }
 
+    /// A cancelled long poll still occupies its FIFO socket. Remove only
+    /// this consumer's private connection, never shared data (slot zero).
+    pub(crate) fn discard_fetch_connection(&self, address: String, slot: &CoordinationSlot) {
+        let key = (address, ConnectionPurpose::Data, slot.id);
+        let conn = self.state.write().by_key.remove(&key);
+        if let Some(conn) = conn {
+            conn.close_now();
+        }
+    }
+
     /// Keep a consumer's long polls off the shared FIFO socket. With an
     /// explicit pool cap, preserve the shared connection budget instead.
     pub(crate) async fn get_fetch_connection(

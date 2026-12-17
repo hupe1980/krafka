@@ -193,6 +193,8 @@ pub struct Consumer {
     wakeup_flag: AtomicBool,
     /// Wakes a `poll()` parked on a fetch or an idle wait.
     wakeup_notify: tokio::sync::Notify,
+    /// Wake the scheduler to plan from a changed assignment or position.
+    fetch_changed: tokio::sync::Notify,
     group_coordinator: Option<Arc<GroupCoordinator>>,
     metrics: Arc<ConsumerRecorder>,
     /// Where `metrics()` and the KIP-714 reporter read from.
@@ -269,6 +271,7 @@ impl Consumer {
             closed,
             wakeup_flag: AtomicBool::new(false),
             wakeup_notify: tokio::sync::Notify::new(),
+            fetch_changed: tokio::sync::Notify::new(),
             group_coordinator,
             metrics,
             metrics_source,
@@ -498,6 +501,7 @@ impl Consumer {
             state.standalone_topics.remove(topic);
             state.manual_topics.insert(topic.to_string());
         }
+        self.fetch_changed.notify_waiters();
         self.update_gauges();
         debug!("Assigned partitions for {}: {:?}", topic, partitions);
         Ok(())
@@ -514,6 +518,7 @@ impl Consumer {
         self.state
             .lock()
             .seek(&(topic.to_string(), partition), offset)?;
+        self.fetch_changed.notify_waiters();
         self.metrics.record_seek(1);
         self.update_gauges();
         debug!("Seek to offset {} for {}-{}", offset, topic, partition);
@@ -551,6 +556,7 @@ impl Consumer {
                 state.seek(key, *offset)?;
             }
         }
+        self.fetch_changed.notify_waiters();
         self.metrics.record_seek(offsets.len() as u64);
         self.update_gauges();
         Ok(())
@@ -567,6 +573,7 @@ impl Consumer {
         self.state
             .lock()
             .request_reset(&(topic.to_string(), partition), OffsetReset::Earliest)?;
+        self.fetch_changed.notify_waiters();
         self.metrics.record_seek(1);
         Ok(())
     }
@@ -582,6 +589,7 @@ impl Consumer {
         self.state
             .lock()
             .request_reset(&(topic.to_string(), partition), OffsetReset::Latest)?;
+        self.fetch_changed.notify_waiters();
         self.metrics.record_seek(1);
         Ok(())
     }
@@ -855,21 +863,8 @@ impl Consumer {
             if self.state.lock().has_deliverable() {
                 continue;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 break;
-            }
-            if !round.requested {
-                // Nothing was fetchable (paused, backing off, no leader):
-                // wait a little rather than spin.
-                let idle = self.config.idle_poll_backoff.max(Duration::from_millis(1));
-                tokio::select! {
-                    () = self.wakeup_notify.notified() => {
-                        self.wakeup_flag.store(false, Ordering::Release);
-                        return Err(KrafkaError::Wakeup);
-                    }
-                    () = tokio::time::sleep(idle.min(remaining)) => {}
-                }
             }
         }
         self.metrics.empty_polls.inc();
@@ -1338,6 +1333,7 @@ impl Consumer {
     /// Resume paused partitions.
     pub async fn resume(&self, topic: &str, partitions: &[PartitionId]) {
         self.state.lock().set_paused(topic, partitions, false);
+        self.fetch_changed.notify_waiters();
         self.update_gauges();
     }
 

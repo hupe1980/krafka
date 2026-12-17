@@ -2656,3 +2656,209 @@ async fn discovery_and_named_subscriptions_exclude_unrelated_topics() {
     assert!(all.iter().any(|name| name == "unrelated"));
     consumer.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn independent_fetch_retries_before_idle_broker_returns() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("events", 2);
+    broker.set_leader("events", 0, 0);
+    broker.set_leader("events", 1, 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0, 1]).await.unwrap();
+    for p in [0, 1] {
+        consumer.seek("events", p, 0).await.unwrap();
+    }
+    let _fault = broker.inject(
+        Fault::new(ApiKey::Fetch)
+            .node(0)
+            .times(1)
+            .then(Control::Disconnect),
+    );
+    let start = Instant::now();
+    let records = tokio::time::timeout(
+        Duration::from_secs(1),
+        consumer.poll(Duration::from_secs(6)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(95));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].offset, 0);
+    assert_eq!(
+        broker
+            .request_nodes(ApiKey::Fetch)
+            .iter()
+            .filter(|&&id| id == 1)
+            .count(),
+        1
+    );
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_fetch_replaces_a_held_read_after_seek_or_resume() {
+    for resume in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.create_topic("events", 2);
+        produce_to(&broker, "events", 0, 1).await;
+        let consumer = broker
+            .kafka()
+            .connect()
+            .await
+            .unwrap()
+            .consumer_without_group()
+            .fetch_max_wait(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+        consumer.assign("events", vec![0, 1]).await.unwrap();
+        consumer
+            .seek("events", 0, i64::from(!resume))
+            .await
+            .unwrap();
+        consumer.seek("events", 1, 0).await.unwrap();
+        if resume {
+            consumer.pause("events", &[0]).await;
+        }
+        assert!(
+            consumer
+                .poll(Duration::from_millis(50))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(broker.wait_for_requests(ApiKey::Fetch, 1, T).await);
+        if resume {
+            consumer.resume("events", &[0]).await;
+        } else {
+            consumer.seek("events", 0, 0).await.unwrap();
+        }
+        let records = consumer.poll(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(records.len(), 1, "resume={resume}");
+        assert_eq!((records[0].partition, records[0].offset), (0, 0));
+        assert_eq!(consumer.position("events", 0).await, Some(1));
+        consumer.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn independent_fetch_repairs_missing_metadata_while_another_broker_waits() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("idle", 1);
+    broker.set_leader("idle", 0, 1);
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    for name in ["idle", "later"] {
+        consumer.assign(name, vec![0]).await.unwrap();
+        consumer.seek(name, 0, 0).await.unwrap();
+    }
+    broker.create_topic("later", 1);
+    broker.set_leader("later", 0, 0);
+    produce_to(&broker, "later", 0, 1).await;
+    let records = consumer.poll(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(&*records[0].topic, "later");
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_fetch_replans_an_active_poll_when_seeking() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let consumer = broker
+        .kafka()
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 1).await.unwrap();
+    let poll = consumer.poll(Duration::from_secs(6));
+    tokio::pin!(poll);
+    tokio::select! {
+        result = &mut poll => panic!("early result {result:?}"),
+        seen = broker.wait_for_requests(ApiKey::Fetch, 1, T) => assert!(seen),
+    }
+    consumer.seek("events", 0, 0).await.unwrap();
+    let records = tokio::time::timeout(Duration::from_secs(1), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].offset, 0);
+    consumer.close().await.unwrap();
+}
+
+/// A capped pool multiplexes other requests on the Fetch socket. A seek
+/// fences the old response but must leave that connection usable.
+#[tokio::test]
+async fn independent_fetch_preserves_a_capped_shared_socket_on_seek() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let consumer = broker
+        .kafka()
+        .max_connections(Some(1))
+        .connect()
+        .await
+        .unwrap()
+        .consumer_without_group()
+        .fetch_max_wait(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("events", vec![0]).await.unwrap();
+    consumer.seek("events", 0, 1).await.unwrap();
+    assert!(
+        consumer
+            .poll(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(broker.wait_for_requests(ApiKey::Fetch, 1, T).await);
+    consumer.seek("events", 0, 0).await.unwrap();
+    assert!(
+        consumer
+            .poll(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(broker.request_count(ApiKey::Fetch), 1);
+    produce_to(&broker, "events", 0, 1).await;
+    let records = consumer.poll(T).await.unwrap();
+    assert_eq!(records.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 1]);
+    let connections: Vec<_> = broker
+        .requests()
+        .into_iter()
+        .filter(|r| r.api_key == ApiKey::Fetch)
+        .map(|r| r.connection)
+        .collect();
+    assert_eq!(connections[0], connections[1]);
+    consumer.close().await.unwrap();
+}

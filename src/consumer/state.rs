@@ -740,13 +740,20 @@ impl SubscriptionState {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn fetch_targets(&mut self, now: Instant) -> Vec<FetchTarget> {
+        self.plan_fetches(now).0
+    }
+
     /// The partitions a fetch may be issued for, rotated by one per call so
     /// that the head of the list changes from fetch to fetch (the response
     /// size limits are consumed in request order).
     ///
     /// A partition is fetchable when it is positioned, unpaused, not backing
     /// off, and has nothing buffered or in delivery.
-    pub(super) fn fetch_targets(&mut self, now: Instant) -> Vec<FetchTarget> {
+    /// Return the next retry in the same pass, including position lookups.
+    pub(super) fn plan_fetches(&mut self, now: Instant) -> (Vec<FetchTarget>, Option<Instant>) {
+        let mut retry: Option<Instant> = None;
         self.drained = false;
         let mut targets: Vec<FetchTarget> = Vec::new();
         for (key, r) in self.partitions.iter_mut() {
@@ -755,13 +762,17 @@ impl SubscriptionState {
             {
                 r.preferred_replica = None;
             }
-            let Some(offset) = r.position else { continue };
-            if r.paused
-                || r.delivering
-                || r.buffered.is_some()
-                || r.reset.is_some()
-                || !r.backoff_elapsed(now)
+            if r.paused || r.delivering || r.buffered.is_some() {
+                continue;
+            }
+            if let Some((at, _)) = r.backoff
+                && at > now
             {
+                retry = Some(retry.map_or(at, |earliest| earliest.min(at)));
+                continue;
+            }
+            let Some(offset) = r.position else { continue };
+            if r.reset.is_some() {
                 continue;
             }
             targets.push(FetchTarget {
@@ -777,7 +788,7 @@ impl SubscriptionState {
             self.rotation = self.rotation.wrapping_add(1);
             targets.rotate_left(turn);
         }
-        targets
+        (targets, retry)
     }
 
     /// Check before acting on errors and metadata as well as record bytes.
