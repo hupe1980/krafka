@@ -248,6 +248,7 @@ impl AclOperations {
     }
 
     /// Encode as a response bitfield; `None` is the omission value.
+    #[cfg(any(test, feature = "test-broker"))]
     pub(crate) fn to_wire(ops: Option<Self>) -> i32 {
         ops.map_or(Self::OMITTED, |o| i32::from(o.0))
     }
