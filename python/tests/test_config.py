@@ -57,3 +57,17 @@ def test_secrets_stay_out_of_repr_and_errors() -> None:
 def test_keys_must_be_strings() -> None:
     with pytest.raises(TypeError, match="configuration keys must be str"):
         krafka.Producer({1: "x"})  # type: ignore[dict-item]
+
+
+def test_settings_are_checked_together_before_start() -> None:
+    budget = 32 * 1024 * 1024
+    config = {"bootstrap.servers": "localhost:9092", "buffer.memory": budget}
+    krafka.Producer({**config, "batch.size": budget})
+    with pytest.raises(krafka.ConfigError, match="batch_size must not exceed buffer_memory"):
+        krafka.Producer({**config, "batch.size": budget + 1})
+    with pytest.raises(krafka.ConfigError, match="idempotent"):
+        krafka.TransactionalProducer({**config, "acks": "1"}, "tx")
+    with pytest.raises(krafka.ConfigError, match="request_timeout"):
+        krafka.Consumer(
+            {**config, "request.timeout.ms": 1000, "socket.connection.setup.timeout.ms": 5000}
+        )

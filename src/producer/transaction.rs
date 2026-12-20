@@ -1425,6 +1425,7 @@ impl TransactionalProducer {
                     producer_epoch,
                 )
                 .add_partition(topic, partition);
+                self.gate.mark_started();
                 let mut bytes = conn
                     .send_request(ApiKey::AddPartitionsToTxn, version, |buf| {
                         request.encode_versioned(version, buf)
@@ -1513,8 +1514,10 @@ impl TransactionalProducer {
         if !group_metadata.is_fenceable() {
             return Err(KrafkaError::transaction_abortable(format!(
                 "consumer group metadata for '{}' carries no valid generation \
-                 (generation_id={}, member_id={:?}); the offset commit could not be \
-                 fenced against a zombie consumer. abort() is required.",
+                 (generation_id={}, member_id={:?}): the consumer has not joined the \
+                 group or is rebalancing, so the offsets could not be fenced against a \
+                 zombie consumer. Nothing was sent; abort() and retry the transaction \
+                 once the consumer owns its partitions.",
                 group_metadata.group_id(),
                 group_metadata.generation_id(),
                 group_metadata.member_id(),
@@ -1590,6 +1593,7 @@ impl TransactionalProducer {
                 } else if pending.topics.iter().any(|t|t.topic_id.is_some()) {
                     return Err(KrafkaError::protocol_kind(ProtocolErrorKind::InvalidValue,"cannot downgrade a topic-ID-bound commit"));
                 }
+                self.gate.mark_started();
                 let mut bytes = group_conn
                     .send_request(ApiKey::TxnOffsetCommit, version, |buf| {
                         pending.encode_versioned(version, buf)
@@ -1633,6 +1637,7 @@ impl TransactionalProducer {
                     .ok_or_else(|| {
                         KrafkaError::transactions_unsupported(ApiKey::AddOffsetsToTxn)
                     })?;
+                self.gate.mark_started();
                 let mut bytes = conn
                     .send_request(ApiKey::AddOffsetsToTxn, version, |buf| {
                         request.encode_versioned(version, buf)
@@ -1832,6 +1837,8 @@ impl TransactionalProducer {
     fn adopt_prepared(&self, ongoing: PreparedTxnState) {
         self.adopt_identity(ongoing.producer_id, ongoing.producer_epoch);
         self.gate.set(TransactionState::Prepared);
+        // The coordinator holds this transaction: it must be ended with EndTxn.
+        self.gate.mark_started();
     }
 
     /// Commit the current transaction.
@@ -1905,8 +1912,13 @@ impl TransactionalProducer {
         }
 
         let unanswered = Arc::new(AtomicBool::new(false));
-        ending.sending();
-        let result = self.end_transaction(true, &unanswered).await;
+        let result = if self.needs_end_txn(entered) {
+            ending.sending();
+            self.end_transaction(true, &unanswered).await
+        } else {
+            debug!("Nothing in the transaction reached a broker; committed without EndTxn");
+            Ok(())
+        };
         let unanswered = unanswered.load(Ordering::SeqCst);
         if unanswered {
             self.end_txn_unanswered.store(true, Ordering::SeqCst);
@@ -2020,8 +2032,13 @@ impl TransactionalProducer {
         self.gate.drained().await;
 
         let unanswered = Arc::new(AtomicBool::new(false));
-        ending.sending();
-        let result = self.end_transaction(false, &unanswered).await;
+        let result = if self.needs_end_txn(entered) {
+            ending.sending();
+            self.end_transaction(false, &unanswered).await
+        } else {
+            debug!("Nothing in the transaction reached a broker; aborted without EndTxn");
+            Ok(())
+        };
         if unanswered.load(Ordering::SeqCst) {
             self.end_txn_unanswered.store(true, Ordering::SeqCst);
         }
@@ -2044,6 +2061,16 @@ impl TransactionalProducer {
                 Err(error)
             }
         }
+    }
+
+    /// Whether ending the transaction entered from `entered` needs `EndTxn`.
+    ///
+    /// Not when no request of the transaction can have reached a broker: the
+    /// coordinator then holds nothing to end, and refuses an `EndTxn` for it
+    /// with `INVALID_TXN_STATE` (except a TV2 abort). A retried commit after
+    /// an unknown outcome always sends it.
+    fn needs_end_txn(&self, entered: TransactionState) -> bool {
+        entered == TransactionState::CommitUnknown || self.gate.started()
     }
 
     /// Send `EndTxn`, retried until `max_block`.
@@ -3326,6 +3353,26 @@ mod tests {
         producer.gate.set(TransactionState::Open);
         let err = producer.prepare().await.unwrap_err();
         assert!(err.to_string().contains("two_phase_commit"), "got: {err}");
+    }
+
+    /// A recovered prepared transaction is held by the coordinator although
+    /// this instance wrote nothing in it, so ending it needs `EndTxn`; a
+    /// transaction this instance opened and wrote nothing in does not.
+    #[tokio::test]
+    async fn a_recovered_prepared_transaction_is_ended_with_end_txn() {
+        let producer = test_producer(TransactionVersion::V2);
+        producer.gate.set(TransactionState::Ready);
+        producer.begin().unwrap();
+        assert!(!producer.needs_end_txn(TransactionState::Open));
+        assert!(producer.needs_end_txn(TransactionState::CommitUnknown));
+
+        producer.gate.set(TransactionState::Ready);
+        producer.adopt_prepared(PreparedTxnState {
+            producer_id: 9,
+            producer_epoch: 3,
+        });
+        assert_eq!(producer.state(), TransactionState::Prepared);
+        assert!(producer.needs_end_txn(TransactionState::Prepared));
     }
 
     /// `complete` refuses when nothing was left prepared.

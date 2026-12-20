@@ -152,6 +152,46 @@ async fn separate_pools_are_separate_handles() {
     ));
 }
 
+/// A client built from a `KafkaBuilder` connects on its own handle and
+/// uses its settings; `build` refuses an invalid setting before connecting.
+#[tokio::test]
+async fn a_client_from_the_kafka_builder_connects_itself() {
+    let broker = FakeBroker::start().await.unwrap();
+    broker.require_sasl_plain("alice", "secret");
+    broker.create_topic("orders", 1);
+
+    let producer = sasl_kafka(&broker, "secret")
+        .producer()
+        .build()
+        .await
+        .unwrap();
+    let _ = producer
+        .send(Record::new("orders", "v").partition(0))
+        .await
+        .unwrap();
+    producer.close().await.unwrap();
+
+    let consumer = sasl_kafka(&broker, "secret")
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign("orders", vec![0]).await.unwrap();
+    let records = consumer.poll(T).await.unwrap();
+    assert_eq!(records.len(), 1);
+    consumer.close().await.unwrap();
+
+    broker.clear_requests();
+    let invalid = sasl_kafka(&broker, "secret")
+        .producer()
+        .batch_size(0)
+        .build()
+        .await;
+    assert!(matches!(invalid, Err(KrafkaError::Config { .. })));
+    assert!(broker.requests().is_empty(), "nothing was sent");
+}
+
 /// US3: `close()` from another task ends a waiting `recv()` with `Ok(None)`,
 /// after the records already delivered; never with an error.
 #[tokio::test]

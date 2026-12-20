@@ -21,6 +21,9 @@ struct Inner {
     pending: u64,
     /// The first send of the current transaction that failed.
     failed: Option<KrafkaError>,
+    /// A request of the current transaction may have reached a broker, so
+    /// the coordinator may hold state that only `EndTxn` can end.
+    started: bool,
 }
 
 /// Per transactional producer: state, pending sends, first failure.
@@ -37,6 +40,7 @@ impl TxnGate {
                 state: TransactionState::Uninitialized,
                 pending: 0,
                 failed: None,
+                started: false,
             }),
             drained: Notify::new(),
         }
@@ -75,7 +79,23 @@ impl TxnGate {
         }
         inner.state = TransactionState::Open;
         inner.failed = None;
+        inner.started = false;
         Ok(())
+    }
+
+    /// Record that a request of the current transaction is about to be
+    /// written: `AddPartitionsToTxn`, `AddOffsetsToTxn`, `TxnOffsetCommit` or
+    /// a transactional `Produce`. Called before the write, so an unanswered
+    /// request counts.
+    pub(crate) fn mark_started(&self) {
+        self.inner.lock().started = true;
+    }
+
+    /// Whether the coordinator may hold state for the current transaction.
+    /// When it cannot, the transaction ends without `EndTxn`, as the Java
+    /// client does: the coordinator refuses to end a transaction it never saw.
+    pub(crate) fn started(&self) -> bool {
+        self.inner.lock().started
     }
 
     /// Refuse an operation unless the transaction is open and nothing in it
@@ -261,5 +281,16 @@ mod tests {
         gate.begin().unwrap();
         assert!(!gate.has_failed());
         assert!(gate.admit().is_ok());
+    }
+
+    #[test]
+    fn begin_forgets_that_the_last_transaction_started() {
+        let gate = open_gate();
+        assert!(!gate.started());
+        gate.mark_started();
+        assert!(gate.started());
+        gate.set(TransactionState::Ready);
+        gate.begin().unwrap();
+        assert!(!gate.started());
     }
 }

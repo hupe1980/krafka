@@ -57,3 +57,21 @@ async def test_send_offsets_commits_the_input_position_with_the_output() -> None
         # The group's committed position is past "a": a new member reads nothing.
         async with krafka.Consumer(config, ["in"]) as consumer:
             assert await consumer.poll(0.5) == []
+
+
+@run_async
+async def test_a_transaction_that_sent_nothing_commits_or_aborts_and_stays_usable() -> None:
+    async with FakeBroker() as broker:
+        broker.create_topic("out")
+        async with krafka.TransactionalProducer(broker.config, "tx-empty") as producer:
+            async with producer.transaction():
+                pass
+            with pytest.raises(RuntimeError, match="before any send"):
+                async with producer.transaction():
+                    raise RuntimeError("before any send")
+            async with producer.transaction():
+                await producer.send("out", b"after", partition=0)
+        async with krafka.Consumer(committed(broker, "reader"), ["out"]) as consumer:
+            record = await consumer.getone()
+        assert record is not None
+        assert record.value == b"after"

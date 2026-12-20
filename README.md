@@ -127,7 +127,7 @@ to install. See the [Python guide](https://hupe1980.github.io/krafka/docs/python
 | **Share groups** | `ShareConsumer` (KIP-932): per-record accept, release and reject |
 | **Admin** | topics, partitions, configs, ACLs, quotas, groups, transactions, delegation tokens, KRaft quorum |
 | **Security** | rustls TLS and mTLS with reload · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER with a built-in OIDC provider · Amazon MSK IAM |
-| **Configuration** | builders, or Kafka property names (`Properties`, `client.properties`, `KAFKA_*` variables) |
+| **Configuration** | builders, or Kafka property names (`Properties`, `client.properties`, `KAFKA_*` variables) · `validate()` checks every setting offline, with no broker or runtime |
 | **Observability** | `metrics()` and Prometheus text with latency histograms · `health()` for probes · `tracing` spans on OpenTelemetry conventions · KIP-714 telemetry · interceptors |
 | **Testing** | `FakeBroker` (`test-broker` feature, outside semver): real clients over a real or in-memory socket, per-request faults, both group protocols, share groups, transactions |
 

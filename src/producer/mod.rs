@@ -39,7 +39,7 @@ use bytes::Bytes;
 use tracing::{debug, info, warn};
 
 use crate::PartitionId;
-use crate::client::{CloseOptions, Kafka};
+use crate::client::{CloseOptions, Connection, Kafka};
 use crate::error::{KrafkaError, ProtocolErrorKind, Result};
 use crate::metadata::ClusterMetadata;
 use crate::metrics::{ClientInstanceId, Metrics, MetricsSource, ProducerRecorder};
@@ -880,10 +880,12 @@ impl Drop for Producer {
 }
 
 /// Builder for a [`Producer`] or a [`TransactionalProducer`]: producer
-/// settings only. Obtain with [`Kafka::producer`].
+/// settings only. Obtain with [`Kafka::producer`], or with
+/// [`KafkaBuilder::producer`](crate::KafkaBuilder::producer) to validate
+/// offline or to build a producer on its own connection.
 #[must_use = "builders do nothing until .build() is called"]
 pub struct ProducerBuilder {
-    kafka: Kafka,
+    connection: Connection,
     config: ProducerConfig,
     interceptors: Vec<Arc<dyn crate::interceptor::ProducerInterceptor>>,
     partitioner: Option<Arc<dyn Partitioner>>,
@@ -897,10 +899,24 @@ impl std::fmt::Debug for ProducerBuilder {
     }
 }
 
+fn validate_transactional_id(transactional_id: &str) -> Result<()> {
+    if transactional_id.is_empty() {
+        return Err(KrafkaError::config("transactional_id must not be empty"));
+    }
+    if transactional_id.len() > i16::MAX as usize {
+        return Err(KrafkaError::config(format!(
+            "transactional_id is {} bytes, exceeding the Kafka wire limit of {}",
+            transactional_id.len(),
+            i16::MAX
+        )));
+    }
+    Ok(())
+}
+
 impl ProducerBuilder {
-    pub(crate) fn new(kafka: Kafka) -> Self {
+    pub(crate) fn new(connection: Connection) -> Self {
         Self {
-            kafka,
+            connection,
             config: ProducerConfig::default(),
             interceptors: Vec::new(),
             partitioner: None,
@@ -1101,8 +1117,13 @@ impl ProducerBuilder {
         self
     }
 
-    fn validate(&self, transactional: bool) -> Result<()> {
-        config::validate(&self.config, self.kafka.request_timeout(), transactional)?;
+    fn check(&self, transactional: bool) -> Result<()> {
+        self.connection.validate()?;
+        config::validate(
+            &self.config,
+            self.connection.request_timeout(),
+            transactional,
+        )?;
         config::validate_partitioning(
             self.config.partitioner_rack_aware,
             self.config.client_rack.as_deref(),
@@ -1110,10 +1131,47 @@ impl ProducerBuilder {
         )
     }
 
+    /// Check every setting [`build`](Self::build) checks, without a broker,
+    /// a network or an async runtime: the producer settings against each
+    /// other and against the connection's request timeout, and, for a
+    /// builder from [`KafkaBuilder::producer`](crate::KafkaBuilder::producer),
+    /// the connection settings too.
+    /// [`build_transactional`](Self::build_transactional) adds its own
+    /// checks; see [`validate_transactional`](Self::validate_transactional).
+    ///
+    /// ```rust
+    /// use krafka::Kafka;
+    ///
+    /// let builder = Kafka::builder("broker:9092").producer();
+    /// let budget = 32 * 1024 * 1024;
+    /// let at_limit = builder.buffer_memory(budget).batch_size(budget);
+    /// assert!(at_limit.validate().is_ok());
+    /// assert!(at_limit.batch_size(budget + 1).validate().is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] naming the first invalid setting.
+    pub fn validate(&self) -> Result<()> {
+        self.check(false)
+    }
+
+    /// [`validate`](Self::validate) for
+    /// [`build_transactional`](Self::build_transactional): also requires
+    /// idempotence with `acks = All` and checks the transaction settings.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] naming the first invalid setting.
+    pub fn validate_transactional(&self, transactional_id: &str) -> Result<()> {
+        validate_transactional_id(transactional_id)?;
+        self.check(true)
+    }
+
     /// The validated settings, without starting a producer.
     #[cfg(test)]
     pub(crate) fn build_config(self) -> Result<ProducerConfig> {
-        self.validate(false)?;
+        self.validate()?;
         Ok(self.config)
     }
 
@@ -1125,9 +1183,10 @@ impl ProducerBuilder {
     /// [`KrafkaError::Config`] naming the setting for an invalid
     /// configuration; a broker error if the producer id cannot be obtained.
     pub async fn build(self) -> Result<Producer> {
-        self.validate(false)?;
+        self.validate()?;
+        let kafka = self.connection.connect().await?;
         let interceptor = interceptor_chain(self.interceptors);
-        Producer::new(self.kafka, self.config, interceptor, self.partitioner, None).await
+        Producer::new(kafka, self.config, interceptor, self.partitioner, None).await
     }
 
     /// Build a [`TransactionalProducer`] for `transactional_id`, and
@@ -1149,21 +1208,12 @@ impl ProducerBuilder {
         transactional_id: impl Into<String>,
     ) -> Result<TransactionalProducer> {
         let transactional_id = transactional_id.into();
-        if transactional_id.is_empty() {
-            return Err(KrafkaError::config("transactional_id must not be empty"));
-        }
-        if transactional_id.len() > i16::MAX as usize {
-            return Err(KrafkaError::config(format!(
-                "transactional_id is {} bytes, exceeding the Kafka wire limit of {}",
-                transactional_id.len(),
-                i16::MAX
-            )));
-        }
-        self.validate(true)?;
+        self.validate_transactional(&transactional_id)?;
+        let kafka = self.connection.connect().await?;
         let gate = Arc::new(TxnGate::new());
         let interceptor = interceptor_chain(self.interceptors);
         let producer = Producer::new(
-            self.kafka,
+            kafka,
             self.config,
             interceptor,
             self.partitioner,

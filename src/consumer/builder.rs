@@ -9,14 +9,17 @@ use super::{
     PartitionAssignmentStrategy,
 };
 use crate::Offset;
-use crate::client::Kafka;
+use crate::client::Connection;
 use crate::error::Result;
 
 /// Builder for a [`Consumer`]: consumer settings only. Obtain with
-/// [`Kafka::consumer`] or [`Kafka::consumer_without_group`].
+/// [`Kafka::consumer`](crate::Kafka::consumer) or
+/// [`Kafka::consumer_without_group`](crate::Kafka::consumer_without_group),
+/// or from [`KafkaBuilder`](crate::KafkaBuilder) to validate offline or to
+/// build a consumer on its own connection.
 #[must_use = "builders do nothing until .build() is called"]
 pub struct ConsumerBuilder {
-    kafka: Kafka,
+    connection: Connection,
     config: ConsumerConfig,
     rebalance_listener: Option<Arc<dyn ErasedRebalanceListener>>,
     interceptors: Vec<Arc<dyn crate::interceptor::ConsumerInterceptor>>,
@@ -33,9 +36,9 @@ impl std::fmt::Debug for ConsumerBuilder {
 }
 
 impl ConsumerBuilder {
-    pub(crate) fn new(kafka: Kafka, group_id: Option<String>) -> Self {
+    pub(crate) fn new(connection: Connection, group_id: Option<String>) -> Self {
         Self {
-            kafka,
+            connection,
             config: ConsumerConfig {
                 group_id,
                 ..ConsumerConfig::default()
@@ -387,8 +390,19 @@ impl ConsumerBuilder {
         self
     }
 
-    fn validate(&self) -> Result<()> {
-        super::config::validate(&self.config, self.kafka.request_timeout())
+    /// Check every setting [`build`](Self::build) checks, without a broker,
+    /// a network or an async runtime: the consumer settings against each
+    /// other and against the connection's request timeout, and, for a
+    /// builder from [`KafkaBuilder::consumer`](crate::KafkaBuilder::consumer),
+    /// the connection settings too.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`](crate::KrafkaError::Config) naming the first
+    /// invalid setting.
+    pub fn validate(&self) -> Result<()> {
+        self.connection.validate()?;
+        super::config::validate(&self.config, self.connection.request_timeout())
     }
 
     /// The validated settings, without starting a consumer.
@@ -398,17 +412,17 @@ impl ConsumerBuilder {
         Ok(self.config)
     }
 
-    /// Build the consumer. Contacts no broker: the group is joined by the
-    /// first [`poll`](super::Consumer::poll) after
-    /// [`subscribe`](super::Consumer::subscribe).
+    /// Build the consumer. From a [`Kafka`](crate::Kafka) handle it contacts
+    /// no broker: the group is joined by the first
+    /// [`poll`](super::Consumer::poll) after
+    /// [`subscribe`](super::Consumer::subscribe). From a
+    /// [`KafkaBuilder`](crate::KafkaBuilder) it connects first.
     ///
     /// # Errors
     ///
     /// [`KrafkaError::Config`](crate::KrafkaError::Config) naming the setting
-    /// for an invalid configuration.
-    // Async like every other client's `build`, so a later version may contact
-    // the cluster here without breaking callers.
-    #[allow(clippy::unused_async)]
+    /// for an invalid configuration; from a `KafkaBuilder`, every error of
+    /// [`connect`](crate::KafkaBuilder::connect).
     pub async fn build(self) -> Result<Consumer> {
         self.validate()?;
         if self.config.enable_auto_commit && self.config.group_id.is_none() {
@@ -427,7 +441,8 @@ impl ConsumerBuilder {
             );
         }
 
-        let mut consumer = Consumer::new(&self.kafka, self.config);
+        let kafka = self.connection.connect().await?;
+        let mut consumer = Consumer::new(&kafka, self.config);
         if let Some(listener) = self.rebalance_listener {
             consumer.rebalance_listener = listener;
         }

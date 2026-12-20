@@ -162,12 +162,15 @@ impl Kafka {
 
     /// Start a producer.
     pub fn producer(&self) -> crate::producer::ProducerBuilder {
-        crate::producer::ProducerBuilder::new(self.clone())
+        crate::producer::ProducerBuilder::new(Connection::Ready(self.clone()))
     }
 
     /// Start a consumer in consumer group `group_id`.
     pub fn consumer(&self, group_id: impl Into<String>) -> crate::consumer::ConsumerBuilder {
-        crate::consumer::ConsumerBuilder::new(self.clone(), Some(group_id.into()))
+        crate::consumer::ConsumerBuilder::new(
+            Connection::Ready(self.clone()),
+            Some(group_id.into()),
+        )
     }
 
     /// Start a consumer that belongs to no group: partitions are
@@ -175,7 +178,7 @@ impl Kafka {
     /// partition of the subscribed topics is taken), and offsets are not
     /// committed.
     pub fn consumer_without_group(&self) -> crate::consumer::ConsumerBuilder {
-        crate::consumer::ConsumerBuilder::new(self.clone(), None)
+        crate::consumer::ConsumerBuilder::new(Connection::Ready(self.clone()), None)
     }
 
     /// Start a share consumer (KIP-932) in share group `group_id`.
@@ -183,7 +186,10 @@ impl Kafka {
         &self,
         group_id: impl Into<String>,
     ) -> crate::share_consumer::ShareConsumerBuilder {
-        crate::share_consumer::ShareConsumerBuilder::new(self.clone(), group_id.into())
+        crate::share_consumer::ShareConsumerBuilder::new(
+            Connection::Ready(self.clone()),
+            group_id.into(),
+        )
     }
 
     /// An admin client. Contacts no broker until its first call.
@@ -378,11 +384,52 @@ pub enum GroupMembershipOperation {
     RemainInGroup,
 }
 
+/// Where a role builder gets its connection: a connected handle, or the
+/// settings to connect with when the client is built.
+pub(crate) enum Connection {
+    Ready(Kafka),
+    Pending(Box<KafkaBuilder>),
+}
+
+impl Connection {
+    pub(crate) fn request_timeout(&self) -> Duration {
+        match self {
+            Self::Ready(kafka) => kafka.request_timeout(),
+            Self::Pending(builder) => builder.request_timeout,
+        }
+    }
+
+    /// The connection settings' own checks; a connected handle passed them.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Ready(_) => Ok(()),
+            Self::Pending(builder) => builder.validate(),
+        }
+    }
+
+    pub(crate) async fn connect(self) -> Result<Kafka> {
+        match self {
+            Self::Ready(kafka) => Ok(kafka),
+            Self::Pending(builder) => builder.connect().await,
+        }
+    }
+}
+
+/// A [`KafkaBuilder`] whose settings passed the synchronous checks.
+struct Prepared {
+    builder: KafkaBuilder,
+    transport: crate::network::TransportConfig,
+    bootstrap_servers: Vec<String>,
+    pool_config: ConnectionConfig,
+}
+
 /// Builder for [`Kafka`]: every connection setting.
 ///
-/// Obtain with [`Kafka::builder`]. Nothing is validated until
-/// [`connect`](Self::connect).
-#[must_use = "builders do nothing until .connect().await is called"]
+/// Obtain with [`Kafka::builder`]. [`validate`](Self::validate) checks the
+/// settings without a broker; [`connect`](Self::connect) checks them again
+/// and connects. Cloning copies every setting, credentials included.
+#[must_use = "builders do nothing until .connect().await or a role builder's .build().await is called"]
+#[derive(Clone)]
 pub struct KafkaBuilder {
     bootstrap_servers: String,
     client_id: String,
@@ -643,19 +690,69 @@ impl KafkaBuilder {
         self
     }
 
-    /// Validate settings and discover brokers, the controller and cluster ID.
-    /// Topic metadata is fetched on demand. Listing topics and client-side
-    /// patterns explicitly request the full catalog.
+    /// Start a producer on a connection of its own, made by
+    /// [`build`](crate::producer::ProducerBuilder::build). Its
+    /// [`validate`](crate::producer::ProducerBuilder::validate) checks the
+    /// producer and these connection settings together, with no broker.
+    ///
+    /// Several clients should share one handle: [`connect`](Self::connect)
+    /// once and use [`Kafka::producer`].
+    ///
+    /// ```rust
+    /// use krafka::Kafka;
+    ///
+    /// let producer = Kafka::builder("broker:9092").producer().batch_size(64 * 1024);
+    /// producer.validate()?;
+    /// # Ok::<(), krafka::KrafkaError>(())
+    /// ```
+    pub fn producer(self) -> crate::producer::ProducerBuilder {
+        crate::producer::ProducerBuilder::new(Connection::Pending(Box::new(self)))
+    }
+
+    /// Start a consumer in group `group_id` on a connection of its own; see
+    /// [`producer`](Self::producer).
+    pub fn consumer(self, group_id: impl Into<String>) -> crate::consumer::ConsumerBuilder {
+        crate::consumer::ConsumerBuilder::new(
+            Connection::Pending(Box::new(self)),
+            Some(group_id.into()),
+        )
+    }
+
+    /// Start a consumer without a group on a connection of its own; see
+    /// [`producer`](Self::producer).
+    pub fn consumer_without_group(self) -> crate::consumer::ConsumerBuilder {
+        crate::consumer::ConsumerBuilder::new(Connection::Pending(Box::new(self)), None)
+    }
+
+    /// Start a share consumer in share group `group_id` on a connection of
+    /// its own; see [`producer`](Self::producer).
+    pub fn share_consumer(
+        self,
+        group_id: impl Into<String>,
+    ) -> crate::share_consumer::ShareConsumerBuilder {
+        crate::share_consumer::ShareConsumerBuilder::new(
+            Connection::Pending(Box::new(self)),
+            group_id.into(),
+        )
+    }
+
+    /// Check every setting [`connect`](Self::connect) checks, without a
+    /// broker, a network or an async runtime: the bootstrap list, the client
+    /// id, the security settings and the transport limits. Certificate and
+    /// key files are read by `connect`, not here.
+    ///
+    /// The role builders' `validate`, reached through
+    /// [`producer`](Self::producer) and its siblings, also checks this.
     ///
     /// # Errors
     ///
-    /// [`KrafkaError::Config`] naming the setting for an invalid
-    /// configuration (an empty bootstrap list, empty SASL credentials, a
-    /// request timeout below the connect timeout, …); a network, timeout or
-    /// authentication error if no bootstrap server answers; a network error
-    /// naming the seeds if none resolved within
-    /// [`bootstrap_resolve_timeout`](Self::bootstrap_resolve_timeout).
-    pub async fn connect(self) -> Result<Kafka> {
+    /// [`KrafkaError::Config`] naming the first invalid setting.
+    pub fn validate(&self) -> Result<()> {
+        self.clone().prepare().map(drop)
+    }
+
+    /// The synchronous half of [`connect`](Self::connect).
+    fn prepare(mut self) -> Result<Prepared> {
         if self.bootstrap_servers.trim().is_empty() {
             return Err(KrafkaError::config("bootstrap_servers is required"));
         }
@@ -667,7 +764,7 @@ impl KafkaBuilder {
             )));
         }
         let security = match (
-            self.security,
+            self.security.take(),
             crate::properties::security(&self.security_properties)?,
         ) {
             (Some(_), Some(_)) => {
@@ -681,7 +778,7 @@ impl KafkaBuilder {
         if let Some(security) = &security {
             security.validate()?;
         }
-        let transport = self.transport.build()?;
+        let transport = std::mem::take(&mut self.transport).build()?;
         let bootstrap_servers = crate::util::parse_bootstrap_servers(&self.bootstrap_servers)?;
 
         let mut pool_config = transport.apply(
@@ -693,37 +790,65 @@ impl KafkaBuilder {
         if let Some(security) = security {
             pool_config = pool_config.auth(security);
         }
+        #[allow(unused_mut)]
         let mut pool_config = pool_config.build()?;
         #[cfg(feature = "test-broker")]
         {
-            pool_config.connector = self.connector;
+            pool_config.connector = self.connector.take();
         }
+        Ok(Prepared {
+            builder: self,
+            transport,
+            bootstrap_servers,
+            pool_config,
+        })
+    }
+
+    /// Validate settings and discover brokers, the controller and cluster ID.
+    /// Topic metadata is fetched on demand. Listing topics and client-side
+    /// patterns explicitly request the full catalog.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] naming the setting for an invalid
+    /// configuration (an empty bootstrap list, empty SASL credentials, a
+    /// request timeout below the connect timeout, …); a network, timeout or
+    /// authentication error if no bootstrap server answers; a network error
+    /// naming the seeds if none resolved within
+    /// [`bootstrap_resolve_timeout`](Self::bootstrap_resolve_timeout).
+    pub async fn connect(self) -> Result<Kafka> {
+        let Prepared {
+            builder: this,
+            transport,
+            bootstrap_servers,
+            mut pool_config,
+        } = self.prepare()?;
         pool_config.init_tls().await?;
         crate::network::await_bootstrap_resolution(
             &bootstrap_servers,
-            self.bootstrap_resolve_timeout,
+            this.bootstrap_resolve_timeout,
             &pool_config,
         )
         .await?;
         let pool = transport.build_pool(pool_config);
 
         let metadata =
-            ClusterMetadata::new(bootstrap_servers, Arc::clone(&pool), self.metadata_max_age)
-                .with_recovery_strategy(self.metadata_recovery_strategy)
-                .with_rebootstrap_trigger(self.metadata_recovery_rebootstrap_trigger)
-                .with_auto_create_topics(self.allow_auto_create_topics);
-        let metadata = Arc::new(match self.metadata_topic_cache_ttl {
+            ClusterMetadata::new(bootstrap_servers, Arc::clone(&pool), this.metadata_max_age)
+                .with_recovery_strategy(this.metadata_recovery_strategy)
+                .with_rebootstrap_trigger(this.metadata_recovery_rebootstrap_trigger)
+                .with_auto_create_topics(this.allow_auto_create_topics);
+        let metadata = Arc::new(match this.metadata_topic_cache_ttl {
             Some(ttl) => metadata.with_topic_cache_ttl(ttl),
             None => metadata.with_topic_cache_ttl_disabled(),
         });
         // Each wave of seeds can spend a full connection timeout. Share one
         // request budget across all waves and the first Metadata response.
-        tokio::time::timeout(self.request_timeout, metadata.refresh_brokers())
+        tokio::time::timeout(this.request_timeout, metadata.refresh_brokers())
             .await
             .map_err(|_| KrafkaError::timeout("initial cluster discovery"))??;
 
         info!(
-            bootstrap_servers = %self.bootstrap_servers,
+            bootstrap_servers = %this.bootstrap_servers,
             brokers = metadata.brokers().len(),
             "connected"
         );
@@ -732,8 +857,8 @@ impl KafkaBuilder {
             inner: Arc::new(KafkaInner {
                 pool,
                 metadata,
-                client_id: self.client_id,
-                request_timeout: self.request_timeout,
+                client_id: this.client_id,
+                request_timeout: this.request_timeout,
                 clients: parking_lot::Mutex::default(),
             }),
         })

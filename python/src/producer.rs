@@ -8,7 +8,7 @@ use krafka::producer::{
     DeliveryHandle, Producer as RsProducer, Record as RsRecord, RecordMetadata as RsMetadata,
     TopicPartitionOffset, TransactionalProducer as RsTransactional,
 };
-use krafka::{CloseOptions, Kafka, KrafkaError, Properties};
+use krafka::{CloseOptions, KrafkaError, Properties};
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
@@ -331,8 +331,10 @@ pub struct Producer {
 impl Producer {
     #[new]
     fn new(py: Python<'_>, config: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let props = config::properties(py, config)?;
+        errors::check(py, config::producer(&props).and_then(|b| b.validate()))?;
         Ok(Self {
-            props: config::properties(py, config)?,
+            props,
             slot: Arc::default(),
         })
     }
@@ -342,8 +344,7 @@ impl Producer {
         let slot = Arc::clone(&self.slot);
         spawn(py, async move {
             if slot.get().is_none() {
-                let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
-                let producer = kafka.producer().properties(&props)?.build().await?;
+                let producer = config::producer(&props)?.build().await?;
                 let _ = slot.set(Arc::new(producer));
             }
             Ok(())
@@ -449,8 +450,13 @@ pub struct TransactionalProducer {
 impl TransactionalProducer {
     #[new]
     fn new(py: Python<'_>, config: &Bound<'_, PyAny>, transactional_id: String) -> PyResult<Self> {
+        let props = config::properties(py, config)?;
+        errors::check(
+            py,
+            config::producer(&props).and_then(|b| b.validate_transactional(&transactional_id)),
+        )?;
         Ok(Self {
-            props: config::properties(py, config)?,
+            props,
             transactional_id,
             slot: Arc::default(),
         })
@@ -467,12 +473,7 @@ impl TransactionalProducer {
         let slot = Arc::clone(&self.slot);
         spawn(py, async move {
             if slot.get().is_none() {
-                let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
-                let producer = kafka
-                    .producer()
-                    .properties(&props)?
-                    .build_transactional(id)
-                    .await?;
+                let producer = config::producer(&props)?.build_transactional(id).await?;
                 let _ = slot.set(Arc::new(producer));
             }
             Ok(())

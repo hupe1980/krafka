@@ -693,6 +693,14 @@ producer.close().await?;
 - **Abort drops buffered records.** `abort()` fails buffered records with
   `TransactionAbortable`, waits for those already on the wire, then sends
   `EndTxn(abort)`.
+- **Nothing sent, nothing to end.** A transaction that wrote no request
+  commits or aborts without `EndTxn`, as the Java client does; the
+  coordinator would refuse to end a transaction it never saw. A request
+  written but not answered counts as sent.
+- **Unfenceable group metadata is refused before sending.** `send_offsets`
+  with metadata whose `is_fenceable()` is false (the consumer has not joined,
+  or is rebalancing) returns `TransactionAbortable` and sends nothing; abort
+  and retry once the consumer owns its partitions.
 - **Commit outcome unknown.** If any `EndTxn(commit)` attempt went unanswered,
   the coordinator may have committed, and aborting could tear a later
   transaction ([KAFKA-17754](https://issues.apache.org/jira/browse/KAFKA-17754)).

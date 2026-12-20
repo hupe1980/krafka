@@ -68,6 +68,33 @@ fn every_client_is_built_from_the_handle() {
     }
 }
 
+/// Every role builder checks its settings without a broker, from a handle
+/// or from a `KafkaBuilder`, which builds the client on its own connection.
+#[test]
+fn every_role_validates_offline_and_builds_from_the_kafka_builder() {
+    fn _validate(kafka: &Kafka) -> krafka::Result<()> {
+        kafka.producer().validate()?;
+        kafka.producer().validate_transactional("tx")?;
+        kafka.consumer("group").validate()?;
+        kafka.consumer_without_group().validate()?;
+        kafka.share_consumer("group").validate()
+    }
+    async fn _build(make: impl Fn() -> KafkaBuilder) -> krafka::Result<()> {
+        make().validate()?;
+        let _cheap: KafkaBuilder = make().clone();
+        make().producer().validate()?;
+        make().consumer("group").validate()?;
+        make().consumer_without_group().validate()?;
+        make().share_consumer("group").validate()?;
+        let _: Producer = make().producer().build().await?;
+        let _: TransactionalProducer = make().producer().build_transactional("tx").await?;
+        let _: Consumer = make().consumer("group").build().await?;
+        let _: Consumer = make().consumer_without_group().build().await?;
+        let _: ShareConsumer = make().share_consumer("group").build().await?;
+        Ok(())
+    }
+}
+
 /// Producer role settings, including the transaction settings that apply to
 /// `build_transactional`.
 #[test]

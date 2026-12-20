@@ -297,7 +297,7 @@ impl TransportConfig {
 /// Obtain with [`TransportConfig::builder`]. Every setter is optional; unset
 /// fields keep krafka's defaults.
 #[must_use = "builders do nothing until .build() is called"]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TransportConfigBuilder(TransportConfig);
 
 impl Default for TransportConfigBuilder {

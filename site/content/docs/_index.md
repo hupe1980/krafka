@@ -10,5 +10,5 @@ krafka is a pure-Rust Apache Kafka client for Tokio, with
 [Python bindings](@/docs/python.md) for asyncio. [Get
 started](@/docs/getting-started.md) with a producer and consumer, or [run a
 local round trip](@/docs/testing.md#run-the-round-trip) without Kafka. For an
-existing service, see [Upgrading to 0.40](@/docs/upgrading.md) or [Migrating
+existing service, see [Upgrading to 0.41](@/docs/upgrading.md) or [Migrating
 from rdkafka](@/docs/migrating-from-rdkafka.md).

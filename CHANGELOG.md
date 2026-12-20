@@ -13,6 +13,30 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-20
+
+### Breaking
+
+- Python: `Producer`, `TransactionalProducer` and `Consumer` raise `ConfigError`
+  for conflicting settings when constructed, not in `start()`.
+
+### Added
+
+- `validate()` on `KafkaBuilder`, `ProducerBuilder`, `ConsumerBuilder` and
+  `ShareConsumerBuilder`, and `ProducerBuilder::validate_transactional`: every
+  check of `connect`/`build`, with no broker, network or async runtime.
+- `KafkaBuilder::{producer, consumer, consumer_without_group, share_consumer}`:
+  role builders that validate connection and role settings together and
+  connect themselves when built. `KafkaBuilder` is `Clone`.
+
+### Fixed
+
+- A transaction none of whose requests reached a broker commits and aborts
+  without `EndTxn`. It previously failed with a fatal `INVALID_TXN_STATE`: an
+  empty commit on every supported broker, and an empty abort, including the
+  abort `send_offsets` asks for after refusing unfenceable group metadata,
+  under TV1.
+
 ## [0.40.0] — 2026-12-18
 
 ### Breaking
@@ -2110,7 +2134,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/hupe1980/krafka/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/hupe1980/krafka/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/hupe1980/krafka/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/hupe1980/krafka/compare/v0.37.1...v0.38.0

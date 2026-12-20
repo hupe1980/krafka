@@ -9,8 +9,9 @@ KIP-848 groups and manage topics.
   TLS (rustls), SASL PLAIN/SCRAM/OAUTHBEARER and every compression codec built in.
 - **Typed.** The package ships type information; `mypy --strict` checks code that uses it.
 - **Kafka's configuration names.** `bootstrap.servers`, `security.protocol`, `linger.ms` and
-  the rest. An unknown key raises `krafka.ConfigError` naming the closest one, and no error or
-  `repr` contains a configuration value.
+  the rest. The constructor checks every setting before anything connects: an unknown key
+  raises `krafka.ConfigError` naming the closest one, as do settings that conflict, and no
+  error or `repr` contains a configuration value.
 - **Tests without Docker.** `krafka.testing.FakeBroker` speaks the Kafka protocol on a loopback
   port.
 

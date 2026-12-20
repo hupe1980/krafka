@@ -29,9 +29,10 @@ let producer = kafka.producer().linger(Duration::from_millis(5)).build().await?;
 let consumer = kafka.consumer("orders").build().await?;
 ```
 
-No setter returns a `Result`: `connect()` and `build()` validate, and an
-invalid value is a `KrafkaError::Config` naming the setting. A second identity,
-other credentials or a separate connection pool is a second `Kafka` handle.
+No setter returns a `Result`: `validate()`, `connect()` and `build()` check
+the settings, and an invalid value is a `KrafkaError::Config` naming the
+setting. A second identity, other credentials or a separate connection pool is
+a second `Kafka` handle.
 
 ## Cargo Features
 
@@ -303,18 +304,40 @@ let admin = kafka
 
 ## Validation
 
-Connection settings are checked by `connect()`, role settings by `build()` or
-`build_transactional()`. The error is a `KrafkaError::Config` that names the
-setting:
+Every builder has a synchronous `validate()` that runs every check its
+`connect()` or `build()` runs, with no broker, no network and no async runtime.
+Start the role builder from the `KafkaBuilder` to check connection and role
+settings together, including the checks that combine them, such as
+`delivery_timeout` against `request_timeout`:
 
 ```rust,compile
-// Without the `zstd` feature this fails at build time, not on the first send.
-let result = kafka
+use krafka::{Kafka, Properties};
+
+let props = Properties::parse(
+    "bootstrap.servers=kafka1:9092\n\
+     buffer.memory=33554432\n\
+     batch.size=33554433\n",
+)?;
+let producer = Kafka::builder_from_properties(&props)?
     .producer()
-    .compression(krafka::Compression::Zstd)
-    .build()
-    .await;
+    .properties(&props)?;
+if let Err(error) = producer.validate() {
+    eprintln!("invalid producer settings: {error}"); // names batch_size and buffer_memory
+}
 ```
+
+| Builder | Offline check |
+|---|---|
+| `KafkaBuilder` | `validate()` |
+| `ProducerBuilder` | `validate()`, `validate_transactional(id)` |
+| `ConsumerBuilder` | `validate()` |
+| `ShareConsumerBuilder` | `validate()` |
+
+Certificate and key files are read by `connect()`, not by `validate()`. A role
+builder from a `KafkaBuilder` (`Kafka::builder(..).producer()`) connects
+itself when built, on a pool of its own; when several clients run in one
+process, `connect()` once and build each from the handle. Errors name the
+setting and never contain its value.
 
 ## SOCKS5 Proxy
 

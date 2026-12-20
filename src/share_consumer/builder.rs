@@ -14,14 +14,16 @@ use super::commit::{AcknowledgementCommit, AcknowledgementCommitCallback};
 use super::config::{AcknowledgementMode, AcquireMode, ShareConsumerConfig};
 use super::membership::MemberState;
 use super::state::{Inner, State};
-use crate::client::Kafka;
+use crate::client::Connection;
 use crate::error::{KrafkaError, Result};
 
 /// Builder for a [`ShareConsumer`]: share-consumer settings only. Obtain
-/// with [`Kafka::share_consumer`].
+/// with [`Kafka::share_consumer`](crate::Kafka::share_consumer), or with
+/// [`KafkaBuilder::share_consumer`](crate::KafkaBuilder::share_consumer) to
+/// validate offline or to build one on its own connection.
 #[must_use = "builders do nothing until .build() is called"]
 pub struct ShareConsumerBuilder {
-    kafka: Kafka,
+    connection: Connection,
     config: ShareConsumerConfig,
     /// Optional decoder applied to every consumed record's key.
     key_deserializer: Option<Arc<dyn crate::serdes::Deserializer>>,
@@ -39,14 +41,14 @@ impl std::fmt::Debug for ShareConsumerBuilder {
 }
 
 impl ShareConsumerBuilder {
-    pub(crate) fn new(kafka: Kafka, group_id: String) -> Self {
+    pub(crate) fn new(connection: Connection, group_id: String) -> Self {
         let config = ShareConsumerConfig {
             group_id,
-            request_timeout: kafka.request_timeout(),
+            request_timeout: connection.request_timeout(),
             ..ShareConsumerConfig::default()
         };
         Self {
-            kafka,
+            connection,
             config,
             key_deserializer: None,
             value_deserializer: None,
@@ -211,16 +213,16 @@ impl ShareConsumerBuilder {
         self
     }
 
-    /// Build the share consumer. Contacts no broker: the group is joined by
-    /// [`subscribe`](ShareConsumer::subscribe).
+    /// Check every setting [`build`](Self::build) checks, without a broker,
+    /// a network or an async runtime, including the connection settings of a
+    /// builder from
+    /// [`KafkaBuilder::share_consumer`](crate::KafkaBuilder::share_consumer).
     ///
     /// # Errors
     ///
-    /// [`KrafkaError::Config`] naming the setting for an invalid
-    /// configuration.
-    // Async like every other client's `build`.
-    #[allow(clippy::unused_async)]
-    pub async fn build(self) -> Result<ShareConsumer> {
+    /// [`KrafkaError::Config`] naming the first invalid setting.
+    pub fn validate(&self) -> Result<()> {
+        self.connection.validate()?;
         if self.config.group_id.is_empty() {
             return Err(KrafkaError::config(
                 "group_id is required for share consumers",
@@ -231,13 +233,29 @@ impl ShareConsumerBuilder {
         wire_size("batch_size", self.config.batch_size, true)?;
         wire_size("fetch_min_bytes", self.config.fetch_min_bytes, false)?;
         wire_size("fetch_max_bytes", self.config.fetch_max_bytes, true)?;
+        Ok(())
+    }
+
+    /// Build the share consumer. From a [`Kafka`](crate::Kafka) handle it
+    /// contacts no broker: the group is joined by
+    /// [`subscribe`](ShareConsumer::subscribe). From a
+    /// [`KafkaBuilder`](crate::KafkaBuilder) it connects first.
+    ///
+    /// # Errors
+    ///
+    /// [`KrafkaError::Config`] naming the setting for an invalid
+    /// configuration; from a `KafkaBuilder`, every error of
+    /// [`connect`](crate::KafkaBuilder::connect).
+    pub async fn build(self) -> Result<ShareConsumer> {
+        self.validate()?;
         let ShareConsumerBuilder {
-            kafka,
+            connection,
             config,
             key_deserializer,
             value_deserializer,
             callback,
         } = self;
+        let kafka = connection.connect().await?;
         info!(group_id = %config.group_id, "share consumer created");
         let metrics = Arc::new(crate::metrics::ConsumerRecorder::default());
         let metrics_source = crate::metrics::MetricsSource::consumer(&kafka, Arc::clone(&metrics));

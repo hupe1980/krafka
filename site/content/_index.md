@@ -60,6 +60,14 @@ q = "Which Kafka versions does krafka support?"
 a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2. See the broker matrix for tested Redpanda operations."
 
 [[extra.faq]]
+q = "How do I validate Kafka client configuration without a broker?"
+a = "Call `validate()` on a builder. `Kafka::builder(..).producer().validate()` runs every check `build()` runs, including those that combine connection and producer settings, with no broker, network or async runtime. Python clients run the same checks in their constructors. See [validation](https://hupe1980.github.io/krafka/docs/configuration/#validation)."
+
+[[extra.faq]]
+q = "Why does committing an empty Kafka transaction fail with INVALID_TXN_STATE?"
+a = "Kafka 3.9 to 4.4 refuse to end a transaction their coordinator never saw. krafka, like the Java client, commits or aborts a transaction that sent nothing without contacting the coordinator, so an empty or early-aborted transaction succeeds on every supported broker."
+
+[[extra.faq]]
 q = "Does krafka support exactly-once processing?"
 a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
 

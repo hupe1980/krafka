@@ -1,12 +1,21 @@
 +++
-title = "Upgrading to 0.40"
-description = "Upgrade krafka release by release: typed authorized operations, admin lookups that never create Kafka topics, describe_topic and replaced Rust APIs."
+title = "Upgrading to 0.41"
+description = "Upgrade krafka release by release: Python config checks, typed authorized operations, admin lookups that never create Kafka topics and replaced Rust APIs."
 weight = 22
 
 [extra]
 slug_id = "upgrading"
 seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
+
+## From 0.40
+
+### Python constructors check settings that must agree
+
+`krafka.Producer`, `krafka.TransactionalProducer` and `krafka.Consumer` raise
+`ConfigError` for conflicting settings, such as a `batch.size` above
+`buffer.memory`, when constructed instead of in `start()`. Rust builders run the
+same checks with `validate()`; see [Validation](@/docs/configuration.md#validation).
 
 ## From 0.39
 

@@ -53,6 +53,12 @@ async fn core_cases(client: &Kafka, topic: &str) {
     txn.begin().unwrap();
     let _ = txn.send(Record::new(topic, "committed")).await.unwrap();
     txn.commit().await.unwrap();
+    // Nothing of these reached a broker, so they end without EndTxn, which
+    // every supported release refuses under TV1, and for a commit under TV2.
+    txn.begin().unwrap();
+    txn.commit().await.unwrap();
+    txn.begin().unwrap();
+    txn.abort().await.unwrap();
     txn.close().await.unwrap();
     // The broker writes the commit marker after EndTxn returns, so the tail
     // may land before or after it.

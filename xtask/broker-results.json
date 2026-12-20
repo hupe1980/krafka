@@ -1,57 +1,57 @@
 {
   "apache/kafka-native:3.9.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "unsupported"
   },
   "apache/kafka:3.9.0 sasl-plaintext": {
-    "date": "2026-12-17",
-    "revision": "b87e28a5d292cd3d9d8f6991c63fb4c963bbf156f92db91f998eec1ac7b15e62",
+    "date": "2026-12-20",
+    "revision": "591d52054d4f091f32b8e59ab0f99a470fc5f72a5035a3efeef738581aa0172b",
     "share": "unsupported"
   },
   "apache/kafka:3.9.0 sasl-ssl": {
-    "date": "2026-12-17",
-    "revision": "b87e28a5d292cd3d9d8f6991c63fb4c963bbf156f92db91f998eec1ac7b15e62",
+    "date": "2026-12-20",
+    "revision": "591d52054d4f091f32b8e59ab0f99a470fc5f72a5035a3efeef738581aa0172b",
     "share": "unsupported"
   },
   "apache/kafka:4.0.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "unsupported"
   },
   "apache/kafka:4.1.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "unsupported"
   },
   "apache/kafka:4.2.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "supported"
   },
   "apache/kafka:4.3.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "supported"
   },
   "apache/kafka:4.4.0 plaintext": {
-    "date": "2026-12-17",
-    "revision": "840685677ec5680080791a98f2fae923c08b5dd2879b79b3e07f1e661f68e702",
+    "date": "2026-12-20",
+    "revision": "a8abf76b0f5df6e83983d0dd5adfe1927fcc2f3b159750c22ac9803a9a48f149",
     "share": "supported"
   },
   "apache/kafka:4.4.0 sasl-plaintext": {
-    "date": "2026-12-17",
-    "revision": "b87e28a5d292cd3d9d8f6991c63fb4c963bbf156f92db91f998eec1ac7b15e62",
+    "date": "2026-12-20",
+    "revision": "591d52054d4f091f32b8e59ab0f99a470fc5f72a5035a3efeef738581aa0172b",
     "share": "supported"
   },
   "apache/kafka:4.4.0 sasl-ssl": {
-    "date": "2026-12-17",
-    "revision": "b87e28a5d292cd3d9d8f6991c63fb4c963bbf156f92db91f998eec1ac7b15e62",
+    "date": "2026-12-20",
+    "revision": "591d52054d4f091f32b8e59ab0f99a470fc5f72a5035a3efeef738581aa0172b",
     "share": "supported"
   },
   "redpandadata/redpanda:v26.2.4 plaintext": {
-    "date": "2026-12-17",
-    "revision": "cf2826d0e77be7447016805f478fcb9b908577f8f6bf7f912c42576ddd9d43b5",
+    "date": "2026-12-20",
+    "revision": "83dfe1773b4687d1b9d801106ba3cf0d621a68411909f22c61f64521af38fce0",
     "share": "unsupported"
   }
 }

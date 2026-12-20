@@ -543,3 +543,90 @@ async fn offset_retries_never_follow_a_recreated_topic() {
         assert_eq!(attempts, vec![version; if recreate { 1 } else { 2 }]);
     }
 }
+
+/// A transaction nothing of which reached a broker ends without `EndTxn`:
+/// the coordinator refuses to end a transaction it never saw with
+/// `INVALID_TXN_STATE`, which is fatal. Covers an empty commit, an empty
+/// abort and the abort `send_offsets` demands after refusing group metadata
+/// that cannot be fenced. The producer stays usable after each.
+#[tokio::test]
+async fn a_transaction_that_reached_no_broker_ends_without_end_txn() {
+    use krafka::consumer::ConsumerGroupMetadata;
+    use krafka::producer::TopicPartitionOffset;
+    for tv in TV {
+        let broker = broker(tv).await;
+        let p = txn_producer(&broker, "untouched").await;
+
+        p.begin().unwrap();
+        p.commit().await.expect("an empty commit");
+        p.begin().unwrap();
+        p.abort().await.expect("an empty abort");
+
+        p.begin().unwrap();
+        let unfenceable = ConsumerGroupMetadata::new("group", -1, "", None);
+        let refused = p
+            .send_offsets(&[TopicPartitionOffset::new("orders", 0, 1)], &unfenceable)
+            .await
+            .unwrap_err();
+        assert!(refused.requires_abort(), "TV{tv}: {refused}");
+        assert!(p.commit().await.unwrap_err().requires_abort(), "TV{tv}");
+        p.abort().await.expect("the abort send_offsets asked for");
+
+        for api in [
+            ApiKey::EndTxn,
+            ApiKey::AddOffsetsToTxn,
+            ApiKey::TxnOffsetCommit,
+        ] {
+            assert_eq!(broker.request_count(api), 0, "TV{tv}: {api:?}");
+        }
+        assert_eq!(p.state(), TransactionState::Ready, "TV{tv}");
+
+        p.begin().unwrap();
+        let _ = p.send(rec("after")).await.expect("send");
+        p.commit().await.expect("a real commit");
+        assert_eq!(broker.request_count(ApiKey::EndTxn), 1, "TV{tv}");
+        assert_eq!(committed_values(&broker, "orders"), vec!["after"]);
+        p.close().await.unwrap();
+    }
+}
+
+/// A transactional request that was written but never answered may have
+/// been applied, so the transaction still ends with `EndTxn`. The lost
+/// request is the one that opens the transaction on the coordinator: under
+/// TV1 `AddPartitionsToTxn` or `AddOffsetsToTxn`, under TV2 the `Produce` or
+/// `TxnOffsetCommit` that registers the partition (KIP-890).
+#[tokio::test]
+async fn an_unanswered_transactional_request_still_ends_with_end_txn() {
+    use krafka::consumer::ConsumerGroupMetadata;
+    use krafka::producer::TopicPartitionOffset;
+    for tv in TV {
+        for offsets in [false, true] {
+            let broker = broker(tv).await;
+            let p = txn_producer(&broker, "unanswered").await;
+            let lost = match (tv, offsets) {
+                (1, false) => ApiKey::AddPartitionsToTxn,
+                (1, true) => ApiKey::AddOffsetsToTxn,
+                (_, false) => ApiKey::Produce,
+                (_, true) => ApiKey::TxnOffsetCommit,
+            };
+            broker.on(lost, |_| Control::ApplyThen(Box::new(Control::Disconnect)));
+            p.begin().unwrap();
+            let lose = async {
+                if offsets {
+                    let group = ConsumerGroupMetadata::new("reader", 1, "member", None);
+                    let _ = p
+                        .send_offsets(&[TopicPartitionOffset::new("orders", 0, 1)], &group)
+                        .await;
+                } else {
+                    let _ = p.send(rec("lost")).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(1), lose).await;
+            broker.clear_faults();
+            p.abort().await.expect("abort");
+            assert_eq!(broker.request_count(ApiKey::EndTxn), 1, "{lost:?}");
+            assert!(committed_values(&broker, "orders").is_empty(), "{lost:?}");
+            p.close().await.unwrap();
+        }
+    }
+}

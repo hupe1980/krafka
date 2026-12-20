@@ -5,7 +5,7 @@ use std::sync::Arc;
 use krafka::consumer::{
     Consumer as RsConsumer, ConsumerRecord as RsRecord, OffsetAndMetadata, TopicPartition,
 };
-use krafka::{CloseOptions, Kafka, Properties};
+use krafka::{CloseOptions, Properties};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
@@ -99,8 +99,10 @@ impl Consumer {
         config: &Bound<'_, PyAny>,
         topics: Option<Vec<String>>,
     ) -> PyResult<Self> {
+        let props = config::properties(py, config)?;
+        errors::check(py, config::consumer(&props).and_then(|b| b.validate()))?;
         Ok(Self {
-            props: config::properties(py, config)?,
+            props,
             topics: topics.unwrap_or_default(),
             slot: Arc::default(),
         })
@@ -112,12 +114,7 @@ impl Consumer {
         let slot = Arc::clone(&self.slot);
         spawn(py, async move {
             if slot.get().is_none() {
-                let kafka = Kafka::builder_from_properties(&props)?.connect().await?;
-                let builder = match props.get("group.id") {
-                    Some(group) => kafka.consumer(group),
-                    None => kafka.consumer_without_group(),
-                };
-                let consumer = builder.properties(&props)?.build().await?;
+                let consumer = config::consumer(&props)?.build().await?;
                 if !topics.is_empty() {
                     consumer.subscribe(&topics).await?;
                 }

@@ -24,8 +24,9 @@ and the [librdkafka 2.12.1 defaults](https://github.com/confluentinc/librdkafka/
   `kafka.producer()`, `kafka.consumer(group)` or `kafka.admin()`. Every client
   built from one handle shares its connection pool and metadata cache, where
   each rdkafka client is a separate librdkafka instance with its own threads.
-- Nothing is validated until `connect()` or `build()`, which fail with
-  `KrafkaError::Config` naming the setting.
+- Setters never fail. `validate()` checks the settings offline; `connect()`
+  and `build()` check them again. Each fails with `KrafkaError::Config`
+  naming the setting, where librdkafka rejects a value in `rd_kafka_conf_set`.
 - Every call is `async`. Delivery results are futures, not callbacks; no poll
   loop keeps a producer alive and no background thread runs per client.
 

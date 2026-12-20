@@ -43,9 +43,11 @@ config = {
 }
 ```
 
-The constructor checks every key before anything connects. An unknown key raises
-`krafka.ConfigError` naming the closest supported one; a value of another type raises
-`TypeError` naming the key. No error message and no `repr` contains a configuration value.
+The constructor runs every check the client runs when it starts, before anything
+connects, including settings that must agree, such as `batch.size` and `buffer.memory`.
+An unknown key raises `krafka.ConfigError` naming the closest supported one; a value of
+another type raises `TypeError` naming the key. No error message and no `repr` contains
+a configuration value.
 One mapping can configure every client: each takes the keys of its role and skips the
 others. The keys are listed in [Configuration](@/docs/configuration.md#kafka-properties).
 
@@ -127,7 +129,8 @@ async with (
 ```
 
 `transaction()` commits when the block ends and aborts when it raises, cancellation
-included. Starting a `TransactionalProducer` fences an earlier instance with the same id.
+included, whether or not the block sent anything. Starting a `TransactionalProducer`
+fences an earlier instance with the same id.
 Set `isolation.level` to `read_committed` on consumers of the output.
 
 ## Admin

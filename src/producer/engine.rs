@@ -251,6 +251,8 @@ struct RequestContext {
     compression: Compression,
     compression_level: Option<i32>,
     topic_compression: AHashMap<String, Compression>,
+    /// The transactional producer's gate, told before a Produce is written.
+    gate: Option<Arc<TxnGate>>,
 }
 
 impl RequestContext {
@@ -291,6 +293,7 @@ pub(crate) fn spawn(
         compression: config.compression,
         compression_level: config.compression_level,
         topic_compression: config.topic_compression.clone(),
+        gate: config.gate.clone(),
     });
     let engine = Engine {
         mode: config.mode,
@@ -1352,6 +1355,9 @@ async fn produce(
         }
     };
 
+    if let Some(gate) = &context.gate {
+        gate.mark_started();
+    }
     if context.acks == 0 {
         let sent = connection
             .send_fire_and_forget(ApiKey::Produce, version, |buf| {

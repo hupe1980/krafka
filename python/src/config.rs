@@ -41,6 +41,23 @@ pub(crate) fn properties(py: Python<'_>, config: &Bound<'_, PyAny>) -> PyResult<
     Ok(props)
 }
 
+/// The producer `props` describe, on a connection of its own.
+pub(crate) fn producer(props: &Properties) -> krafka::Result<krafka::producer::ProducerBuilder> {
+    Kafka::builder_from_properties(props)?
+        .producer()
+        .properties(props)
+}
+
+/// The consumer `props` describe: in `group.id` if set, else without a group.
+pub(crate) fn consumer(props: &Properties) -> krafka::Result<krafka::consumer::ConsumerBuilder> {
+    let kafka = Kafka::builder_from_properties(props)?;
+    match props.get("group.id") {
+        Some(group) => kafka.consumer(group),
+        None => kafka.consumer_without_group(),
+    }
+    .properties(props)
+}
+
 /// `bytes`, `bytearray` or `str` (UTF-8) as `Bytes`.
 pub(crate) fn payload(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Bytes> {
     if let Ok(bytes) = value.cast::<PyBytes>() {
