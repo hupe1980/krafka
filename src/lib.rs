@@ -189,10 +189,6 @@ pub mod serdes;
 pub mod share_consumer;
 /// KIP-714 client telemetry: the reporter every client starts.
 pub(crate) mod telemetry;
-/// In-process fake Kafka broker for deterministic client tests.
-///
-/// Enabled by the `test-broker` feature. Not compiled into production builds,
-/// and not covered by semver: its API may change in any release.
 #[cfg(feature = "test-broker")]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-broker")))]
 pub mod testing;

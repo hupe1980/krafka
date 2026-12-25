@@ -326,7 +326,7 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         if self.shared.is_some() {
             tracing::warn!(
-                topic = %self.topic,
+                topic = &*self.topic,
                 partition = self.partition,
                 offset = self.offset,
                 "a tracked record was dropped without done(); its partition commits no further"

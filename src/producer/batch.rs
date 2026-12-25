@@ -8,6 +8,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use super::gate::TxnTicket;
 use super::identity::BatchIdentity;
+use super::partitioner::LoadGuard;
 use super::record::{RecordMetadata, RoutedRecord};
 use crate::barrier::InFlightBarrier;
 use crate::error::{KrafkaError, Result};
@@ -277,10 +278,12 @@ pub(crate) struct Batch {
     /// Send this batch in a request of its own.
     pub(crate) alone: bool,
     pub(crate) last_error: Option<KrafkaError>,
+    /// Counts this batch against its partition while it has no outcome.
+    load: LoadGuard,
 }
 
 impl Batch {
-    pub(crate) fn new(now: Instant, deadline: Instant) -> Self {
+    pub(crate) fn new(now: Instant, deadline: Instant, load: LoadGuard) -> Self {
         Self {
             records: Arc::new(Vec::new()),
             waiters: Some(Waiters::default()),
@@ -296,6 +299,7 @@ impl Batch {
             split_depth: 0,
             alone: false,
             last_error: None,
+            load,
         }
     }
 
@@ -353,6 +357,7 @@ impl Batch {
             split_depth: self.split_depth + 1,
             alone: false,
             last_error: None,
+            load: self.load.clone(),
         };
         let head = half(records, waiters, ratio(mid));
         let tail = half(tail_records, tail_waiters, ratio(count - mid));
@@ -417,6 +422,7 @@ pub(crate) fn encode(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::producer::partitioner::Loads;
 
     fn data(timestamp: Timestamp, value: &'static [u8]) -> RecordData {
         RecordData {
@@ -528,7 +534,8 @@ mod tests {
     fn split_moves_an_unshared_record_vector() {
         let rig = Rig::new();
         let now = Instant::now();
-        let mut batch = Batch::new(now, now);
+        let loads = Arc::new(Loads::default());
+        let mut batch = Batch::new(now, now, loads.open(&"t".into(), 0));
         for _ in 0..4 {
             batch.push(data(1, b"v"), 10, 0, rig.waiter(10));
         }
@@ -540,7 +547,9 @@ mod tests {
             records,
             "the record vector was copied"
         );
+        assert_eq!(loads.total(), 2, "each half is an unresolved batch");
         drop((head, tail));
+        assert_eq!(loads.total(), 0);
         rig.assert_whole();
     }
 

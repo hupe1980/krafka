@@ -40,6 +40,7 @@ use crate::protocol::{
         OFFSET_COMMIT_MIN, OFFSET_FETCH_MAX, OFFSET_FETCH_MIN,
     },
 };
+use crate::util::printable;
 
 /// How many times `OffsetFetch` is re-issued while the coordinator reports that
 /// a partition's committed offset is staged inside an unresolved transaction
@@ -1480,7 +1481,8 @@ impl GroupCoordinator {
 
         debug!(
             "Leaving group '{}', member_id='{}'",
-            self.group_id, member_id
+            self.group_id,
+            printable(&member_id)
         );
 
         if let Some(lg_version) =
@@ -1502,7 +1504,9 @@ impl GroupCoordinator {
                                 if !member.error_code.is_ok() {
                                     warn!(
                                         "LeaveGroup per-member error for '{}' (member '{}'): {:?}",
-                                        self.group_id, member.member_id, member.error_code
+                                        self.group_id,
+                                        printable(&member.member_id),
+                                        member.error_code
                                     );
                                 }
                             }

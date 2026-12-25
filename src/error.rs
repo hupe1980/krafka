@@ -10,12 +10,18 @@
 //! | [`is_fatal`](KrafkaError::is_fatal) | The client cannot continue; build a new one. |
 //!
 //! `requires_abort` and `is_fatal` are never both true.
+//!
+//! `Display` is always one line: control characters and text-direction
+//! controls, which a broker could use to forge a log entry, are shown as Rust
+//! escapes. The fields of a variant hold the exact text.
 
 use std::fmt;
 use std::io;
 use std::sync::Arc;
 
 use thiserror::Error;
+
+use crate::util::printable;
 
 /// Wraps an `Arc<dyn Error>` so that `thiserror`'s `#[source]` attribute
 /// can chain it through the standard `std::error::Error::source()` API.
@@ -38,7 +44,7 @@ impl ArcError {
 
 impl fmt::Display for ArcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        printable(&self.0).fmt(f)
     }
 }
 
@@ -60,7 +66,7 @@ struct Caused {
 #[cfg(any(feature = "oauth-oidc", feature = "aws-msk"))]
 impl fmt::Display for Caused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        printable(&self.message).fmt(f)
     }
 }
 
@@ -81,7 +87,7 @@ pub enum KrafkaError {
     ///
     /// Wrapped in `Arc` so that cloning preserves the full error chain
     /// (including `raw_os_error()` and `source()`).
-    #[error("network error: {0}")]
+    #[error("network error: {}", printable(.0))]
     Network(#[source] Arc<io::Error>),
 
     /// Protocol encoding/decoding errors.
@@ -89,7 +95,7 @@ pub enum KrafkaError {
     /// The structured classification is available via
     /// [`KrafkaError::protocol_error_kind`], allowing callers to drive retry
     /// policy without substring-matching the message.
-    #[error("protocol error ({kind:?}): {message}")]
+    #[error("protocol error ({kind:?}): {}", printable(message))]
     Protocol {
         /// Structured classification of the protocol error.
         kind: ProtocolErrorKind,
@@ -100,7 +106,7 @@ pub enum KrafkaError {
     /// Authentication failed: SASL, a TLS certificate the client rejected or
     /// that rejected the client, or a credential the identity provider
     /// refused. Fatal.
-    #[error("authentication error: {message}")]
+    #[error("authentication error: {}", printable(message))]
     Auth {
         /// Error message describing the authentication failure.
         message: String,
@@ -110,7 +116,7 @@ pub enum KrafkaError {
     },
 
     /// An operation did not complete within its time bound. Retriable.
-    #[error("operation timed out: {operation}")]
+    #[error("operation timed out: {}", printable(operation))]
     Timeout {
         /// The operation that timed out.
         operation: String,
@@ -121,7 +127,10 @@ pub enum KrafkaError {
     /// `possibly_written` is `true` when a produce request carrying the record
     /// reached the wire: the broker may have appended it, so resending can
     /// duplicate it. When `false`, the record never left the client.
-    #[error("delivery timed out (possibly written: {possibly_written}): {message}")]
+    #[error(
+        "delivery timed out (possibly written: {possibly_written}): {}",
+        printable(message)
+    )]
     DeliveryTimeout {
         /// Whether the broker may have appended the record.
         possibly_written: bool,
@@ -130,7 +139,7 @@ pub enum KrafkaError {
     },
 
     /// Broker errors returned by Kafka.
-    #[error("broker error: {code:?} - {message}")]
+    #[error("broker error: {code:?} - {}", printable(message))]
     Broker {
         /// The Kafka error code.
         code: ErrorCode,
@@ -139,21 +148,21 @@ pub enum KrafkaError {
     },
 
     /// Configuration errors.
-    #[error("configuration error: {message}")]
+    #[error("configuration error: {}", printable(message))]
     Config {
         /// Error message describing the configuration problem.
         message: String,
     },
 
     /// Compression errors.
-    #[error("compression error: {message}")]
+    #[error("compression error: {}", printable(message))]
     Compression {
         /// Error message describing the compression failure.
         message: String,
     },
 
     /// Serialization errors.
-    #[error("serialization error: {message}")]
+    #[error("serialization error: {}", printable(message))]
     Serialization {
         /// Error message describing the serialization failure.
         message: String,
@@ -182,7 +191,10 @@ pub enum KrafkaError {
     /// the record and everything fetched behind it are put back, so nothing is
     /// skipped silently. Equivalent to the Java client's
     /// `RecordDeserializationException`.
-    #[error("failed to deserialize the {part} of {topic}-{partition} at offset {offset}: {source}")]
+    #[error(
+        "failed to deserialize the {part} of {}-{partition} at offset {offset}: {source}",
+        printable(topic)
+    )]
     RecordDeserialization {
         /// Topic the record was read from.
         topic: String,
@@ -197,7 +209,7 @@ pub enum KrafkaError {
     },
 
     /// The client, or the component the call needed, has been closed. Fatal.
-    #[error("closed: {message}")]
+    #[error("closed: {}", printable(message))]
     Closed {
         /// What was closed.
         message: String,
@@ -209,7 +221,7 @@ pub enum KrafkaError {
 
     /// Another producer with the same identity took over; this one is
     /// fenced. Fatal: build a new producer.
-    #[error("fenced: {message}")]
+    #[error("fenced: {}", printable(message))]
     Fenced {
         /// Human-readable detail.
         message: String,
@@ -217,7 +229,7 @@ pub enum KrafkaError {
 
     /// The open transaction cannot commit and must be aborted. The producer
     /// stays usable after `abort()`.
-    #[error("transaction must be aborted: {message}")]
+    #[error("transaction must be aborted: {}", printable(message))]
     TransactionAbortable {
         /// Human-readable detail.
         message: String,
@@ -226,14 +238,17 @@ pub enum KrafkaError {
     /// Partitions have no committed offset and the reset policy is `None`.
     ///
     /// Equivalent to the Java client's `NoOffsetForPartitionException`.
-    #[error("no offset and no reset policy for {}", format_partitions(partitions))]
+    #[error(
+        "no offset and no reset policy for {}",
+        printable(format_partitions(partitions))
+    )]
     NoOffset {
         /// The partitions without a position.
         partitions: Vec<(String, crate::PartitionId)>,
     },
 
     /// The topic does not exist, or the client has no metadata for it.
-    #[error("unknown topic: {topic}")]
+    #[error("unknown topic: {}", printable(topic))]
     UnknownTopic {
         /// The topic name.
         topic: String,
@@ -241,7 +256,11 @@ pub enum KrafkaError {
 
     /// The broker rejected a batch's sequence number: an earlier batch of the
     /// same partition was lost.
-    #[error("out-of-order sequence on {topic}-{partition}: {message}")]
+    #[error(
+        "out-of-order sequence on {}-{partition}: {}",
+        printable(topic),
+        printable(message)
+    )]
     OutOfOrderSequence {
         /// Topic of the rejected batch.
         topic: String,
@@ -253,7 +272,7 @@ pub enum KrafkaError {
 
     /// The call is not valid in the client's current state (for example
     /// `send` before `begin`), or an internal invariant broke.
-    #[error("illegal state: {message}")]
+    #[error("illegal state: {}", printable(message))]
     IllegalState {
         /// Human-readable detail.
         message: String,
@@ -310,7 +329,10 @@ impl KrafkaError {
     /// currently reach or resolve. Retriable.
     #[cold]
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
-        Self::network(io::Error::new(io::ErrorKind::NotConnected, message.into()))
+        Self::network(io::Error::new(
+            io::ErrorKind::NotConnected,
+            printable(message.into()).to_string(),
+        ))
     }
 
     /// Create a new protocol error with an explicit [`ProtocolErrorKind`].
@@ -1595,6 +1617,60 @@ mod tests {
             ),
             (KrafkaError::illegal_state("x"), false, false, false),
         ]
+    }
+
+    /// Whatever text a broker supplies, an error and every cause krafka put
+    /// under it format as one line that cannot drive a terminal. The fields
+    /// keep the exact text.
+    #[test]
+    fn no_error_formats_an_unprintable_character() {
+        let hostile: String = (0..=0x2069)
+            .filter_map(char::from_u32)
+            .filter(|&c| crate::util::is_unprintable(c))
+            .chain("end".chars())
+            .collect();
+        let text = || hostile.clone();
+        let errors = [
+            KrafkaError::unavailable(text()),
+            KrafkaError::protocol_kind(ProtocolErrorKind::Malformed, text()),
+            KrafkaError::auth(text()),
+            KrafkaError::auth_with_source("x", KrafkaError::closed(text())),
+            KrafkaError::timeout(text()),
+            KrafkaError::delivery_timeout(true, text()),
+            KrafkaError::broker(ErrorCode::InvalidRequest, text()),
+            KrafkaError::config(text()),
+            KrafkaError::compression(text()),
+            KrafkaError::serialization(text()),
+            KrafkaError::record_deserialization(
+                text(),
+                0,
+                0,
+                "value",
+                KrafkaError::serialization(text()),
+            ),
+            KrafkaError::closed(text()),
+            KrafkaError::fenced(text()),
+            KrafkaError::transaction_abortable(text()),
+            KrafkaError::no_offset(vec![(text(), 0)]),
+            KrafkaError::unknown_topic(text()),
+            KrafkaError::out_of_order_sequence(text(), 0, text()),
+            KrafkaError::illegal_state(text()),
+        ];
+        for error in &errors {
+            let mut cause: Option<&dyn std::error::Error> = Some(error);
+            while let Some(e) = cause {
+                let line = e.to_string();
+                assert!(
+                    !line.contains(crate::util::is_unprintable),
+                    "{error:?} formats as {line:?}"
+                );
+                cause = e.source();
+            }
+        }
+        let KrafkaError::Broker { message, .. } = &errors[6] else {
+            panic!("the broker error")
+        };
+        assert_eq!(*message, hostile);
     }
 
     #[test]

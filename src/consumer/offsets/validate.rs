@@ -61,7 +61,7 @@ impl Consumer {
                     Ok(Validation::Valid) => state.mark_validated(&key, version),
                     Ok(Validation::Truncated(end_offset)) => {
                         warn!(
-                            topic = %key.0,
+                            topic = &*key.0,
                             partition = key.1,
                             old_position = position,
                             new_position = end_offset,
@@ -74,7 +74,7 @@ impl Consumer {
                     }
                     Ok(Validation::Rejected(code)) => {
                         debug!(
-                            topic = %key.0,
+                            topic = &*key.0,
                             partition = key.1,
                             ?code,
                             "OffsetForLeaderEpoch rejected; backing off"
@@ -86,7 +86,7 @@ impl Consumer {
                     }
                     Err(e) => {
                         debug!(
-                            topic = %key.0,
+                            topic = &*key.0,
                             partition = key.1,
                             error = %e,
                             "Offset validation failed; retrying on the next poll"
@@ -97,7 +97,7 @@ impl Consumer {
         }
         for topic in refresh {
             if let Err(e) = self.metadata.force_refresh(Some(&[&topic])).await {
-                debug!(topic = %topic, error = %e, "metadata refresh after validation failed");
+                debug!(topic = &*topic, error = %e, "metadata refresh after validation failed");
             }
         }
         self.update_gauges();

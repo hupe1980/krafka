@@ -19,9 +19,15 @@ not a complete record.
 
 - `ProducerBuilder`, `ConsumerBuilder` and `ShareConsumerBuilder` are `Clone`:
   one checked builder can build again after a failed connect.
+- `TlsConfig::with_crl`, `with_crl_pem` and `with_crl_leaf_only`, and the
+  property `ssl.crl.location`: refuse revoked broker certificates. A missing or
+  expired list also refuses, and a TLS reload picks up new lists.
 
 ### Changed
 
+- Keyless records prefer partitions without an unresolved batch, so one slow or
+  stalled broker no longer fills `buffer_memory` and blocks sends to the
+  healthy ones (KIP-794, `partitioner.adaptive.partitioning.enable`).
 - SOCKS5 no longer depends on `tokio-socks`, which brought `thiserror` 1 into
   every build. A refused tunnel keeps its `std::io::ErrorKind`, such as
   `ConnectionRefused`.
@@ -35,6 +41,9 @@ not a complete record.
   is a `KrafkaError::Config` from `validate`, `connect` and `build`. It was a
   retriable network error on every connection attempt.
 - The proxy password is scrubbed from the handshake buffer.
+- Control characters in topic names, addresses, member ids and broker messages
+  are escaped in errors, logs, span names and Prometheus labels. A hostile
+  broker could forge log lines or send terminal escapes.
 
 ## [0.41.0] — 2026-12-20
 

@@ -140,6 +140,7 @@ const FIXED: &[(&str, &str, &str)] = &[
     ),
     ("ssl.endpoint.identification.algorithm", "https", ""),
     ("enable.ssl.certificate.verification", "true", "false"),
+    ("partitioner.adaptive.partitioning.enable", "true", "false"),
 ];
 
 /// Apply `key` (and every alias) to `make()` and require the builder to
@@ -198,17 +199,29 @@ async fn every_mapped_key_reads_back_on_its_builder() {
     assert_eq!(checked, settable, "every (key, builder) pair is read back");
 }
 
-#[test]
-fn fixed_keys_accept_krafkas_behaviour_and_refuse_the_rest() {
-    for (key, accepted, refused) in FIXED {
+#[tokio::test]
+async fn fixed_keys_accept_krafkas_behaviour_and_refuse_the_rest() {
+    fn check<B: Apply>(
+        make: impl Fn() -> B,
+        snapshot: impl Fn(&B) -> String,
+        (key, accepted, refused): (&str, &str, &str),
+    ) {
         assert_eq!(
-            set(handle(), key, accepted).unwrap().snapshot(),
-            handle().snapshot(),
+            snapshot(&set(make(), key, accepted).unwrap()),
+            snapshot(&make()),
             "{key}"
         );
-        let err = set(handle(), key, refused).unwrap_err();
+        let err = set(make(), key, refused).err().expect("refused");
         assert!(matches!(err, KrafkaError::Config { .. }), "{key}: {err:?}");
         assert!(err.to_string().contains(&format!("{key}:")), "{key}: {err}");
+    }
+    let kafka = Kafka::detached();
+    for &row in FIXED {
+        if row.0.starts_with("partitioner.") {
+            check(|| kafka.producer(), ProducerBuilder::snapshot, row);
+        } else {
+            check(handle, KafkaBuilder::snapshot, row);
+        }
     }
 }
 
@@ -355,6 +368,7 @@ fn an_unsupported_key_names_the_reason() {
         ("ssl.keystore.location", "PEM"),
         ("ssl.truststore.password", "PEM"),
         ("partitioner.class", "Java classes"),
+        ("partitioner.availability.timeout.ms", "unresolved"),
         ("compression.lz4.level", "LZ4"),
     ] {
         for err in [
@@ -604,6 +618,20 @@ fn tls_files_reach_the_tls_config() {
     assert_eq!(tls.ca_cert_path(), Some("/etc/kafka/ca.pem"));
     assert_eq!(tls.client_cert_path(), Some("/etc/kafka/client.pem"));
     assert_eq!(tls.client_key_path(), Some("/etc/kafka/client.key"));
+    assert_eq!(tls.crl_paths().count(), 0);
+}
+
+/// librdkafka checks the broker's own certificate only; so does its property.
+#[test]
+fn a_revocation_list_reaches_the_tls_config_with_librdkafkas_scope() {
+    let config = auth(&[
+        ("security.protocol", "SSL"),
+        ("ssl.crl.location", "/etc/kafka/ca.crl"),
+    ])
+    .unwrap();
+    let tls = config.tls_config().unwrap();
+    assert_eq!(tls.crl_paths().collect::<Vec<_>>(), ["/etc/kafka/ca.crl"]);
+    assert!(tls.crl_leaf_only());
 }
 
 #[test]

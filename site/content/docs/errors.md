@@ -59,6 +59,10 @@ pub enum KrafkaError {
 Errors keep their cause: `std::error::Error::source()` walks from a
 `KrafkaError` to the I/O or TLS error underneath it.
 
+A `KrafkaError` formats without line breaks or other control characters. Text
+a broker sent, such as a topic name or a message, is escaped, so it cannot
+forge a log line or drive a terminal.
+
 ### Where each kind comes from
 
 | Kind | Raised when | Predicate |
@@ -101,7 +105,10 @@ broker rejects is `Auth` (fatal).
 ## Authentication and renewal
 
 - A denied credential or untrusted certificate is `Auth`: check the role,
-  token, mechanism and trust roots before retrying.
+  token, mechanism and trust roots before retrying. With
+  [revocation lists](@/docs/authentication.md#certificate-revocation) the
+  message says whether the certificate was revoked, or a list is missing or
+  expired.
 - An identity provider or STS that is down, times out or answers 408, 429 or
   5xx is `Network` or `Timeout`, and the message names
   `token endpoint host:port`. Connections and sends keep retrying until it

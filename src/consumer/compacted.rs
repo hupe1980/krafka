@@ -342,12 +342,12 @@ impl ConsumerRebalanceListener for CompactedTableClearListener {
         for tp in partitions {
             match rewinder.rewind_to_beginning(&tp.topic, tp.partition).await {
                 Ok(()) => debug!(
-                    topic = %tp.topic,
+                    topic = &*tp.topic,
                     partition = tp.partition,
                     "CompactedTableClearListener rewound newly assigned partition"
                 ),
                 Err(e) => tracing::warn!(
-                    topic = %tp.topic,
+                    topic = &*tp.topic,
                     partition = tp.partition,
                     error = %e,
                     "CompactedTableClearListener failed to rewind newly assigned partition; \
@@ -951,7 +951,7 @@ async fn run_scan<S: ScanSource>(
     scan_target_hwms.retain(|_, &mut hwm| hwm > 0);
 
     info!(
-        topic = %topic,
+        topic,
         partitions = scan_target_hwms.len(),
         timeout = ?timeout,
         "Starting compacted topic scan (HWM snapshot taken)"

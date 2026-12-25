@@ -243,7 +243,7 @@ table is edited by hand. Tracked against
 | KIP-714 | Client metrics and observability | implemented | `GetTelemetrySubscriptions` v0+, `PushTelemetry` v0+, `ListConfigResources` v0+, `ProducerBuilder::metrics_push`, `Consumer::client_instance_id` |  |
 | KIP-734 | Improve AdminClient.listOffsets to return timestamp and offset for the record with the largest timestamp | implemented | `ListOffsets` v7+, `OffsetSpec::MaxTimestamp` |  |
 | KIP-768 | Extend SASL/OAUTHBEARER with support for OIDC | implemented | feature `oauth-oidc`, `auth::OidcTokenProvider`, `ClientCredentials::Secret` |  |
-| KIP-794 | Strictly uniform sticky partitioner | partial | `ProducerBuilder::batch_size` | Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms). |
+| KIP-794 | Strictly uniform sticky partitioner | implemented | `ProducerBuilder::batch_size` |  |
 | KIP-800 | Add reason to JoinGroupRequest and LeaveGroupRequest | implemented | `JoinGroup` v8+, `LeaveGroup` v5+ |  |
 | KIP-836 | Expose replication information of the cluster metadata | implemented | `DescribeQuorum` v1+, `admin::QuorumReplica` |  |
 | KIP-848 | The next generation of the consumer rebalance protocol | implemented | `ConsumerGroupHeartbeat` v0+, `ConsumerGroupDescribe` v0+, `OffsetCommit` v9+, `GroupProtocol::Consumer`, `GroupProtocol::Auto`, `admin::ConsumerGroupDescription` |  |
@@ -292,7 +292,6 @@ table is edited by hand. Tracked against
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
-- **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list

@@ -553,6 +553,7 @@ impl Producer {
             None
         };
 
+        let loads = Arc::default();
         let partitioning = Arc::new(Partitioning::new(
             partitioner,
             config.batch_size,
@@ -560,6 +561,7 @@ impl Producer {
                 .partitioner_rack_aware
                 .then(|| config.client_rack.clone())
                 .flatten(),
+            Arc::clone(&loads),
         ));
 
         let metrics = Arc::new(ProducerRecorder::default());
@@ -593,6 +595,7 @@ impl Producer {
                 mode,
                 identity,
                 gate,
+                loads,
             },
             config.buffer_memory,
             config.max_block,

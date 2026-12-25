@@ -102,6 +102,7 @@ resend ([Retries and delivery timeout](@/docs/producer.md#retries-and-delivery-t
 
 The producer's buffer is full and the call waits for space, up to `max_block`
 (60 s by default). The broker or the network is slower than the send rate.
+Keyless records avoid a slow broker's partitions; keyed ones wait for theirs.
 Compare `admission` with `producing` in the producer metrics, and see
 [Memory Backpressure](@/docs/producer.md#memory-backpressure).
 

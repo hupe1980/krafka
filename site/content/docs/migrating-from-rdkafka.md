@@ -102,6 +102,7 @@ setting. Durations are milliseconds.
 | `ssl.truststore.location` | — | `TlsConfig::with_ca_cert` (`ssl.truststore.type=PEM`) |
 | `ssl.truststore.certificates` | — | `TlsConfig::with_ca_cert_pem` |
 | `ssl.truststore.type` | — | `PEM` only |
+| `ssl.crl.location` | — | `TlsConfig::with_crl` with `with_crl_leaf_only` |
 | `ssl.certificate.location` | — | `TlsConfig::with_client_cert` |
 | `ssl.key.location` | — | `TlsConfig::with_client_cert` |
 | `ssl.keystore.certificate.chain` | — | `TlsConfig::with_client_cert_pem` |
@@ -123,6 +124,7 @@ setting. Durations are milliseconds.
 | `max.block.ms` | — | `ProducerBuilder::max_block` |
 | `buffer.memory` | — | `ProducerBuilder::buffer_memory` |
 | `partitioner.rack.aware` | — | `ProducerBuilder::partitioner_rack_aware` |
+| `partitioner.adaptive.partitioning.enable` | — | `true` only; `partitioner(RoundRobinPartitioner::new())` ignores load |
 | `transaction.timeout.ms` | — | `ProducerBuilder::transaction_timeout` |
 | `transaction.two.phase.commit.enable` | — | `ProducerBuilder::two_phase_commit` |
 | `auto.offset.reset` | — | `ConsumerBuilder::auto_offset_reset` |
@@ -154,6 +156,7 @@ setting. Durations are milliseconds.
 | `batch.num.messages` | — | use `batch.size` |
 | `queue.buffering.max.messages` | `queue.buffering.max.kbytes` | use `buffer.memory` |
 | `compression.lz4.level` | — | unsupported |
+| `partitioner.availability.timeout.ms` | — | refused: a partition is busy while a batch is unresolved |
 | `partitioner.class` | `interceptor.classes` | `partitioner` / `interceptor` in code |
 | `sasl.kerberos.service.name` | `sasl.kerberos.principal`, `sasl.kerberos.keytab` | unsupported |
 | `ssl.keystore.location` | `ssl.keystore.password`, `ssl.truststore.password` | use the PEM keys |
@@ -182,7 +185,7 @@ setting. Durations are milliseconds.
 | `delivery.timeout.ms` | 300 s → 120 s; must be at least `linger.ms` plus `request.timeout.ms`. It is the only bound on retries |
 | `queue.buffering.max.kbytes` | 1 048 576 KiB → 32 MiB of `buffer.memory`; `send`/`enqueue` wait for space up to `max.block.ms`, then fail with `KrafkaError::Timeout` |
 | `compression.type` | `none`, same. Encoding zstd needs the `zstd` feature; `ProducerBuilder::topic_compression` overrides it per topic |
-| `partitioner` | `consistent_random` (CRC32 of the key) → murmur2 of the key, sticky batches for keyless records — librdkafka's `murmur2_random`. **Keyed records land on different partitions** than under librdkafka's default; switch the rdkafka application to `partitioner=murmur2_random` before migrating if per-key placement must carry over. A custom partitioner is `ProducerBuilder::partitioner` |
+| `partitioner` | `consistent_random` (CRC32 of the key) → murmur2 of the key, sticky batches for keyless records — librdkafka's `murmur2_random`. **Keyed records land on different partitions** than under librdkafka's default; switch the rdkafka application to `partitioner=murmur2_random` before migrating if per-key placement must carry over. Keyless records also avoid partitions with an unresolved batch. A custom partitioner is `ProducerBuilder::partitioner` |
 | `transactional.id` | `build_transactional(id)` instead of `build()`, returning a `TransactionalProducer` |
 | `group.id` | the argument of `kafka.consumer(group)`; `kafka.consumer_without_group()` for a consumer that assigns its own partitions and commits nothing |
 | `auto.offset.reset` | `largest`, same (`latest`); `error` is `none` |

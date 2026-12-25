@@ -85,7 +85,7 @@ pub(crate) fn process(
             let batch = match RecordBatch::decode_with_limit(&mut cursor, max_decompressed_size) {
                 Ok(batch) => batch,
                 Err(error) => {
-                    debug!("undecodable record batch in {topic}-{partition}: {error}");
+                    debug!(topic, partition, %error, "undecodable record batch");
                     release_from = Some(base.unwrap_or(Offset::MIN));
                     break;
                 }

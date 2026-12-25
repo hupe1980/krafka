@@ -122,11 +122,11 @@ to install. See the [Python guide](https://hupe1980.github.io/krafka/docs/python
 
 | | |
 |---|---|
-| **Producer** | `send` waits, `enqueue` pipelines · idempotence by default · transactions with KIP-447 offset commits and two-phase `prepare`/`complete` · `TypedProducer<K, V>` · gzip, Snappy, LZ4, Zstd |
+| **Producer** | `send` waits, `enqueue` pipelines · idempotence by default · keyless records avoid slow brokers · transactions with KIP-447 offset commits and two-phase `prepare`/`complete` · `TypedProducer<K, V>` · gzip, Snappy, LZ4, Zstd |
 | **Consumer** | classic and KIP-848 groups (`GroupProtocol::Auto` picks per cluster) · `Range`, `RoundRobin`, `CooperativeSticky` · `recv`, `poll` and `'static` streams · `TypedConsumer` · `OffsetTracker` for concurrent processing |
 | **Share groups** | `ShareConsumer` (KIP-932): per-record accept, release and reject |
 | **Admin** | topics, partitions, configs, ACLs, quotas, groups, transactions, delegation tokens, KRaft quorum |
-| **Security** | rustls TLS and mTLS with reload · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER with a built-in OIDC provider · Amazon MSK IAM |
+| **Security** | rustls TLS and mTLS with reload · certificate revocation lists · SASL PLAIN, SCRAM-SHA-256/512, OAUTHBEARER with a built-in OIDC provider · Amazon MSK IAM |
 | **Configuration** | builders, or Kafka property names (`Properties`, `client.properties`, `KAFKA_*` variables) · `validate()` checks every setting offline, with no broker or runtime |
 | **Observability** | `metrics()` and Prometheus text with latency histograms · `health()` for probes · `tracing` spans on OpenTelemetry conventions · KIP-714 telemetry · interceptors |
 | **Testing** | `FakeBroker` (`test-broker` feature, outside semver): real clients over a real or in-memory socket, per-request faults, both group protocols, share groups, transactions |
@@ -186,7 +186,7 @@ under `Breaking` in the [CHANGELOG](CHANGELOG.md) and mapped in the
 ## Scope
 
 <!-- generated:kips:summary -->
-**KIPs named in this documentation:** 66 implemented · 3 partial (KIP-368, KIP-794, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
+**KIPs named in this documentation:** 67 implemented · 2 partial (KIP-368, KIP-1071). Each with its status, evidence and reason: [KIP support](https://hupe1980.github.io/krafka/docs/protocol/#kip-support).
 <!-- /generated -->
 
 <details>
@@ -199,7 +199,6 @@ under `Breaking` in the [CHANGELOG](CHANGELOG.md) and mapped in the
 - **Kafka Streams runtime** (streams-runtime) — krafka is a client library with no stream-processing runtime, which is also why StreamsGroupHeartbeat is not implemented.
 - **Broker-, controller- and KRaft-internal APIs** (broker-internal-apis) — APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group state persister are spoken between brokers, not by clients.
 - **KIP-368 Allow SASL connections to periodically re-authenticate**, partly — The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented.
-- **KIP-794 Strictly uniform sticky partitioner**, partly — Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms).
 - **KIP-1071 Streams rebalance protocol**, partly — Streams groups can be described, but StreamsGroupHeartbeat is not implemented because its request carries an application topology that only a Streams runtime can supply.
 - `AlterConfigs` is implemented below Kafka's ceiling — superseded by IncrementalAlterConfigs, which krafka uses instead; the legacy whole-config replace is not exposed
 - `SaslHandshake` is implemented below Kafka's ceiling — pinned at v1 by the handshake path; v0 has no mechanism list

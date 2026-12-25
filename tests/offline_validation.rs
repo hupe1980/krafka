@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use krafka::auth::{AuthConfig, TlsConfig};
 use krafka::producer::Acks;
 use krafka::{Kafka, KrafkaError, Properties, ProxyConfig};
 
@@ -111,6 +112,22 @@ fn proxy_credentials_are_checked_offline() {
         let report = format!("{:?}", check(long(1), long(len)));
         assert!(!report.contains("xxx"), "{report}");
     }
+}
+
+/// A revocation list on a client that verifies no certificate would look like
+/// a check and be none.
+#[test]
+fn a_revocation_list_without_verification_is_refused_offline() {
+    let builder = |tls: TlsConfig| Kafka::builder("localhost:9093").security(AuthConfig::ssl(tls));
+    builder(TlsConfig::new().with_crl("/etc/kafka/ca.crl"))
+        .validate()
+        .unwrap();
+    let error = builder(TlsConfig::insecure().with_crl("/etc/kafka/ca.crl"))
+        .producer()
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("TlsConfig::insecure()"), "{error}");
 }
 
 #[test]

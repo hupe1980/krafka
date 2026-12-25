@@ -36,6 +36,7 @@ use super::identity::{
     Action, BatchIdentity, Context, Failure, Identity, Mode, PartitionAnswer, PartitionKey,
     PartitionSeq, classify, is_definitive_non_append,
 };
+use super::partitioner::Loads;
 use super::record::{DeliveryConfirmation, RecordMetadata, TopicHandle};
 use super::retry::Backoff;
 use crate::BrokerId;
@@ -89,6 +90,8 @@ pub(crate) struct EngineConfig {
     /// The transactional producer's gate, told when the engine hits a fatal
     /// error.
     pub(crate) gate: Option<Arc<TxnGate>>,
+    /// Unresolved batches per partition, for the partitioner.
+    pub(crate) loads: Arc<Loads>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -496,6 +499,7 @@ impl Engine {
             return;
         }
         let batch_size = self.config.batch_size;
+        let loads = &self.config.loads;
         let delivery_timeout = self.config.delivery_timeout;
         let seal_now = self.sealed_through.is_some_and(|g| generation <= g);
         let key: PartitionKey = (topic, partition);
@@ -510,7 +514,7 @@ impl Engine {
         // The clock is read only for a record that opens a batch.
         let open = queue.open.get_or_insert_with(|| {
             let now = Instant::now();
-            Batch::new(now, now + delivery_timeout)
+            Batch::new(now, now + delivery_timeout, loads.open(&key.0, key.1))
         });
         open.push(data, size, generation, waiter);
         if open.bytes >= batch_size || seal_now {
@@ -926,7 +930,7 @@ impl Engine {
                 }
                 if code == ErrorCode::UnknownProducerId {
                     debug!(
-                        topic = %key.0,
+                        topic = &*key.0,
                         partition = key.1,
                         "UNKNOWN_PRODUCER_ID after retention removed the producer's batches; \
                          bumping the epoch and resending"
@@ -950,7 +954,7 @@ impl Engine {
                 }
                 self.unstamp(&mut batch);
                 warn!(
-                    topic = %key.0,
+                    topic = &*key.0,
                     partition = key.1,
                     records = batch.len(),
                     "batch rejected as too large; splitting it in two"
@@ -990,7 +994,7 @@ impl Engine {
                     Failure::OutOfOrder => {
                         self.metrics.data_loss_detected.inc();
                         warn!(
-                            topic = %key.0,
+                            topic = &*key.0,
                             partition = key.1,
                             ?code,
                             "the broker lost an earlier batch of this producer (log truncation \
@@ -1049,7 +1053,7 @@ impl Engine {
         }
         self.metrics.record_retry();
         debug!(
-            topic = %key.0,
+            topic = &*key.0,
             partition = key.1,
             attempt = batch.attempts,
             %error,

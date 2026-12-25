@@ -247,7 +247,7 @@ impl ProducerMetrics {
     #[must_use]
     pub fn compression_ratio(&self) -> Option<f64> {
         (self.uncompressed_bytes > 0)
-            .then(|| self.compressed_bytes as f64 / self.uncompressed_bytes as f64)
+            .then_some(self.compressed_bytes as f64 / self.uncompressed_bytes as f64)
     }
 
     fn add(&mut self, other: &Self) {
@@ -1230,7 +1230,8 @@ pub(crate) struct Timed {
     pub(crate) value: Latency,
 }
 
-/// Escape a Prometheus label value: backslash, double quote and newline.
+/// Escape a Prometheus label value: backslash, double quote and newline as
+/// the format defines them, any other unprintable character as `\\u{..}`.
 fn escape_label(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1238,6 +1239,10 @@ fn escape_label(value: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            c if crate::util::is_unprintable(c) => {
+                out.push('\\');
+                out.extend(c.escape_default());
+            }
             other => out.push(other),
         }
     }

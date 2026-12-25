@@ -31,6 +31,7 @@ use crate::protocol::{
         SYNC_GROUP_MIN,
     },
 };
+use crate::util::printable;
 
 /// Slack added on top of the group's rebalance timeout when bounding a
 /// `JoinGroup` client-side, so the coordinator's answer at the end of the
@@ -84,7 +85,8 @@ impl GroupCoordinator {
             }
             None => warn!(
                 "Coordinator selected unknown assignment protocol '{}' for group '{}'",
-                protocol_name, self.group_id
+                printable(protocol_name),
+                self.group_id
             ),
         }
     }
@@ -214,7 +216,8 @@ impl GroupCoordinator {
 
         debug!(
             "Joining group '{}' with member_id '{}'",
-            self.group_id, member_id
+            self.group_id,
+            printable(&member_id)
         );
         self.inner.write().state = GroupState::Joining;
 
@@ -305,7 +308,7 @@ impl GroupCoordinator {
         info!(
             "Joined group '{}': member_id='{}', generation={}, is_leader={}",
             self.group_id,
-            join_response.member_id,
+            printable(&join_response.member_id),
             join_response.generation_id,
             join_response.is_leader()
         );

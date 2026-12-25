@@ -68,6 +68,14 @@ q = "Why does committing an empty Kafka transaction fail with INVALID_TXN_STATE?
 a = "Kafka 3.9 to 4.4 refuse to end a transaction their coordinator never saw. krafka, like the Java client, commits or aborts a transaction that sent nothing without contacting the coordinator, so an empty or early-aborted transaction succeeds on every supported broker."
 
 [[extra.faq]]
+q = "Does one slow Kafka broker block the whole producer?"
+a = "Not for keyless records in krafka. The default partitioner prefers partitions without an unacknowledged batch, so a stalled broker receives little new data and does not fill `buffer_memory`. Records with a key always go to their key's partition. See [partitioning](https://hupe1980.github.io/krafka/docs/producer/#default-partitioning)."
+
+[[extra.faq]]
+q = "Can a Rust Kafka client check certificate revocation lists (CRLs)?"
+a = "Yes. Pass your CA's lists to `TlsConfig::with_crl`, or set `ssl.crl.location`. krafka refuses a revoked broker certificate, and a missing or expired list, and reloads lists without a restart. See [certificate revocation](https://hupe1980.github.io/krafka/docs/authentication/#certificate-revocation)."
+
+[[extra.faq]]
 q = "Does krafka support exactly-once processing?"
 a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
 

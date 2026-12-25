@@ -202,9 +202,8 @@ evidence = ["feature:oauth-oidc", "symbol:krafka::auth::OidcTokenProvider", "sym
 [[kip]]
 id = "KIP-794"
 title = "Strictly uniform sticky partitioner"
-status = "partial"
+status = "implemented"
 evidence = ["symbol:krafka::producer::ProducerBuilder::batch_size"]
-reason = "Keyless records stick to a partition for batch_size bytes and then switch at random, but the next partition is not weighted by per-broker queue size (partitioner.adaptive.partitioning.enable) and slow brokers are not avoided (partitioner.availability.timeout.ms)."
 
 [[kip]]
 id = "KIP-800"

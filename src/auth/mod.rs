@@ -577,14 +577,14 @@ impl fmt::Debug for TlsIdentityProviderHandle {
     }
 }
 
-/// Where the CA bundle comes from.
+/// Where a CA bundle or a revocation list comes from.
 #[derive(Clone)]
-pub(crate) enum CaSource {
+pub(crate) enum PemSource {
     Path(String),
     Pem(Arc<[u8]>),
 }
 
-impl fmt::Debug for CaSource {
+impl fmt::Debug for PemSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
@@ -626,7 +626,11 @@ impl fmt::Debug for ClientIdentitySource {
 #[derive(Clone)]
 pub struct TlsConfig {
     /// CA bundle to pin, from a file or from memory.
-    pub(crate) ca_cert: Option<CaSource>,
+    pub(crate) ca_cert: Option<PemSource>,
+    /// Certificate revocation lists; empty means no revocation check.
+    pub(crate) crls: Vec<PemSource>,
+    /// Check the broker's own certificate only, not its intermediates.
+    pub(crate) crl_leaf_only: bool,
     /// Client certificate chain and private key (mTLS).
     pub(crate) client_identity: Option<ClientIdentitySource>,
     /// Passphrase for an encrypted client private key (zeroized on drop).
@@ -652,6 +656,8 @@ impl Default for TlsConfig {
     fn default() -> Self {
         Self {
             ca_cert: None,
+            crls: Vec::new(),
+            crl_leaf_only: false,
             client_identity: None,
             client_key_password: None,
             use_native_roots: false,
@@ -666,6 +672,8 @@ impl fmt::Debug for TlsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConfig")
             .field("ca_cert", &self.ca_cert)
+            .field("crls", &self.crls)
+            .field("crl_leaf_only", &self.crl_leaf_only)
             .field("client_identity", &self.client_identity)
             .field(
                 "client_key_password",
@@ -685,8 +693,6 @@ impl TlsConfig {
         Self::default()
     }
 
-    /// Create a TLS config for self-signed certificates.
-    ///
     /// Create a TLS config that skips server certificate verification.
     ///
     /// **Warning:** This disables TLS certificate verification entirely. Only
@@ -713,7 +719,7 @@ impl TlsConfig {
     /// To trust both platform roots **and** the custom CA, combine with
     /// `with_native_roots()`.
     pub fn with_ca_cert(mut self, path: impl Into<String>) -> Self {
-        self.ca_cert = Some(CaSource::Path(path.into()));
+        self.ca_cert = Some(PemSource::Path(path.into()));
         self
     }
 
@@ -724,7 +730,52 @@ impl TlsConfig {
     /// roots when combined with `with_native_roots()`. The Java client's
     /// `ssl.truststore.certificates` and librdkafka's `ssl.ca.pem`.
     pub fn with_ca_cert_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.ca_cert = Some(CaSource::Pem(pem.into().into()));
+        self.ca_cert = Some(PemSource::Pem(pem.into().into()));
+        self
+    }
+
+    /// Refuse certificates revoked by the lists in the file at `path`.
+    ///
+    /// The file holds one DER list, as authorities publish it, or one or
+    /// more PEM `X509 CRL` blocks. Call it once per file; the lists add up.
+    ///
+    /// Every certificate between the broker and the trusted root needs a
+    /// current list from its issuer. A connection is refused with a fatal
+    /// [`Auth`](crate::KrafkaError::Auth) error when a certificate is
+    /// revoked, when no list covers it, and when its list is past its next
+    /// update. Use [`with_crl_leaf_only()`](Self::with_crl_leaf_only) if the
+    /// intermediates have no lists.
+    ///
+    /// krafka does not download lists. Replace the file and let
+    /// [`tls_reload_interval`](crate::KafkaBuilder::tls_reload_interval) or
+    /// [`Kafka::refresh_tls`](crate::Kafka::refresh_tls) pick it up. Open
+    /// connections are not checked again.
+    ///
+    /// ```rust
+    /// use krafka::auth::TlsConfig;
+    ///
+    /// let tls = TlsConfig::new()
+    ///     .with_ca_cert("/etc/kafka/ca.pem")
+    ///     .with_crl("/etc/kafka/issuing-ca.crl")
+    ///     .with_crl("/etc/kafka/root-ca.crl");
+    /// ```
+    pub fn with_crl(mut self, path: impl Into<String>) -> Self {
+        self.crls.push(PemSource::Path(path.into()));
+        self
+    }
+
+    /// Refuse certificates revoked by in-memory lists, in the formats and
+    /// under the rules of [`with_crl()`](Self::with_crl).
+    pub fn with_crl_pem(mut self, crl: impl Into<Vec<u8>>) -> Self {
+        self.crls.push(PemSource::Pem(crl.into().into()));
+        self
+    }
+
+    /// Check only the broker's own certificate against the revocation lists,
+    /// as librdkafka's `ssl.crl.location` does. A revoked intermediate is
+    /// then accepted. Has no effect without a list.
+    pub fn with_crl_leaf_only(mut self) -> Self {
+        self.crl_leaf_only = true;
         self
     }
 
@@ -858,9 +909,36 @@ impl TlsConfig {
     /// Returns the CA certificate path, if the CA bundle is set from a file.
     pub fn ca_cert_path(&self) -> Option<&str> {
         match &self.ca_cert {
-            Some(CaSource::Path(path)) => Some(path),
+            Some(PemSource::Path(path)) => Some(path),
             _ => None,
         }
+    }
+
+    /// Returns the paths of the revocation lists set from files.
+    pub fn crl_paths(&self) -> impl Iterator<Item = &str> {
+        self.crls.iter().filter_map(|source| match source {
+            PemSource::Path(path) => Some(path.as_str()),
+            PemSource::Pem(_) => None,
+        })
+    }
+
+    /// Returns whether only the broker's own certificate is checked against
+    /// the revocation lists.
+    pub fn crl_leaf_only(&self) -> bool {
+        self.crl_leaf_only
+    }
+
+    /// A revocation list on a client that verifies nothing is never read;
+    /// saying so beats a check that looks configured and does not run.
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if !self.verify_server_cert && !self.crls.is_empty() {
+            return Err(crate::error::KrafkaError::config(
+                "security: a certificate revocation list has no effect with \
+                 TlsConfig::insecure(), which verifies no certificate; trust a \
+                 private CA with with_ca_cert instead",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the client certificate path, if the client identity is set
@@ -1256,6 +1334,9 @@ impl AuthConfig {
         if let Some(token) = &self.oauthbearer_token {
             token.validate()?;
         }
+        if let Some(tls) = &self.tls_config {
+            tls.validate()?;
+        }
         Ok(())
     }
 
@@ -1519,7 +1600,7 @@ mod tests {
             .with_client_cert("/c.pem", "/c.key")
             .with_ca_cert_pem("ca")
             .with_client_cert_pem("cert", b"key".to_vec());
-        assert!(matches!(pem.ca_cert, Some(CaSource::Pem(_))));
+        assert!(matches!(pem.ca_cert, Some(PemSource::Pem(_))));
         assert!(matches!(
             pem.client_identity,
             Some(ClientIdentitySource::Pem(_))

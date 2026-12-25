@@ -64,7 +64,7 @@ default and when to change it. When something goes wrong, start from
   share its connection pool. Budget for [private fetch and coordination
   sockets](@/docs/architecture.md#connections).
 - [ ] **TLS and SASL.** Configure them once on the `Kafka` builder. Rotate
-  certificates with `tls_reload_interval` or `refresh_tls()`
+  certificates and revocation lists with `tls_reload_interval` or `refresh_tls()`
   ([Authentication](@/docs/authentication.md)).
 - [ ] **Client id.** Set `client_id` so broker logs, quotas and metrics name
   the service.

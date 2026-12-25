@@ -551,6 +551,14 @@ fn tls_material_is_settable_from_memory_and_from_a_provider() {
         let _ = krafka::Kafka::builder("localhost:9093").security(auth);
     }
 
+    let revocation = TlsConfig::new()
+        .with_crl("/etc/kafka/issuing-ca.crl")
+        .with_crl_pem("-----BEGIN X509 CRL-----")
+        .with_crl_leaf_only();
+    assert!(revocation.crl_paths().eq(["/etc/kafka/issuing-ca.crl"]));
+    assert!(revocation.crl_leaf_only());
+    assert!(!TlsConfig::new().crl_leaf_only());
+
     #[cfg(feature = "tls-encrypted-keys")]
     let _ = TlsIdentity::from_pem("cert", b"key".to_vec()).with_key_password("passphrase");
 

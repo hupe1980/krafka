@@ -142,8 +142,8 @@ pub(crate) fn withhold_transferring_partitions(
                     debug!(
                         topic,
                         partition = p,
-                        from = %members[owner].member_id,
-                        to = %member_id,
+                        from = members[owner].member_id,
+                        to = member_id,
                         "Withholding transferring partition for one generation"
                     );
                     false

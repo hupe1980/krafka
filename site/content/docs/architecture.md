@@ -270,7 +270,8 @@ fn partition_for(key: &[u8], partition_count: u32) -> i32 {
 ```
 
 A keyless record sticks to one partition until `batch_size` bytes have gone to
-it, then moves to a random partition (KIP-794, without queue-size weighting).
+it, then moves to a random partition without an unresolved batch, or the least
+loaded of eight drawn (KIP-794).
 With `partitioner_rack_aware`, only partitions led in `client_rack` are chosen
 (KIP-1123).
 

@@ -503,7 +503,7 @@ impl Consumer {
                         state.truncate(key, Some(p.target.version), diverging.end_offset)
                     {
                         warn!(
-                            topic = %key.0,
+                            topic = &*key.0,
                             partition = key.1,
                             old_position = old,
                             new_position = diverging.end_offset,
@@ -533,8 +533,10 @@ impl Consumer {
                         ErrorCode::OffsetOutOfRange => match reset {
                             Some(reset) => {
                                 warn!(
-                                    "Offset {} out of range for {}-{}; resetting",
-                                    p.target.offset, key.0, key.1
+                                    topic = &*key.0,
+                                    partition = key.1,
+                                    offset = p.target.offset,
+                                    "offset out of range; resetting"
                                 );
                                 state.reset_if_current(key, p.target.version, reset);
                             }
@@ -547,10 +549,11 @@ impl Consumer {
                                 Some(leader) => hints.push((key.clone(), leader)),
                                 None => {
                                     debug!(
-                                        "Fetch for {}-{} answered {:?}; refreshing metadata \
-                                         and backing off",
-                                        key.0, key.1, code
-                                    );
+                                                                            topic = &*key.0,
+                                    partition = key.1,
+                                    error = ?code,
+                                    "fetch failed; refreshing metadata and backing off"
+                                                                        );
                                     if matches!(
                                         code,
                                         ErrorCode::FencedLeaderEpoch
@@ -566,7 +569,7 @@ impl Consumer {
                             }
                         }
                         code => {
-                            warn!("Fetch error for {}-{}: {:?}", key.0, key.1, code);
+                            warn!(topic = &*key.0, partition = key.1, error = ?code, "fetch error");
                             state.back_off(key, Some(p.target.version), now);
                         }
                     }
@@ -577,7 +580,7 @@ impl Consumer {
                     Decoded::Fetch(fetch) => {
                         if !state.install_fetch(&p.target, fetch) {
                             trace!(
-                                topic = %key.0,
+                                topic = &*key.0,
                                 partition = key.1,
                                 "Discarding a fetch for a partition that moved meanwhile"
                             );
@@ -594,8 +597,11 @@ impl Consumer {
 
         for (key, leader) in hints {
             debug!(
-                "{}-{} is now led by node {} (epoch {})",
-                key.0, key.1, leader.leader_id, leader.leader_epoch
+                topic = &*key.0,
+                partition = key.1,
+                leader = leader.leader_id,
+                epoch = leader.leader_epoch,
+                "the partition has a new leader"
             );
             self.metadata.apply_leader_hint(
                 &key.0,
@@ -800,7 +806,7 @@ impl FetchClient {
                 let key = (topic_response.topic.clone(), p.partition);
                 let Some(target) = by_key.get(&key) else {
                     debug!(
-                        topic = %key.0,
+                        topic = &*key.0,
                         partition = key.1,
                         "Fetch response for a partition that was not requested; ignoring"
                     );

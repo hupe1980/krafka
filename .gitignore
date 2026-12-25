@@ -72,3 +72,6 @@ __pycache__/
 
 # SBOMs written by `just release-package`
 *.cdx.json
+
+# Python packages built in the tree: an sdist must not contain them.
+/python/dist/

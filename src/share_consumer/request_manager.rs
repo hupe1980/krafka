@@ -451,7 +451,7 @@ impl Manager {
                         } else {
                             warn!(
                                 node,
-                                topic = %tp.topic,
+                                topic = &*tp.topic,
                                 partition = tp.partition,
                                 error = ?partition.error_code,
                                 "ShareFetch failed for a partition"

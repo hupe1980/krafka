@@ -13,12 +13,12 @@
 - [Cookbook](https://hupe1980.github.io/krafka/docs/cookbook/): exactly-once, at-least-once, dead-letter topics, backpressure
 - [Configuration](https://hupe1980.github.io/krafka/docs/configuration/): every setting, its default and its Kafka property name, offline validation, SOCKS5 proxy
 - [Migrating from rdkafka](https://hupe1980.github.io/krafka/docs/migrating-from-rdkafka/): librdkafka properties and API mapping
-- [Producer](https://hupe1980.github.io/krafka/docs/producer/): batching, compression, idempotence and transactions
+- [Producer](https://hupe1980.github.io/krafka/docs/producer/): batching, load-aware partitioning, compression, idempotence and transactions
 - [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): independent broker fetches, consumer groups, offsets, rebalances and KIP-848
 - [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
 - [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups and the KRaft quorum
 - [Python](https://hupe1980.github.io/krafka/docs/python/): the asyncio package
-- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
+- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, certificate revocation lists, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
 - [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Amazon MSK, Azure Event Hubs, Google Managed Kafka, Confluent Cloud
 - [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/): producer and consumer hooks
 - [Production checklist](https://hupe1980.github.io/krafka/docs/production/): what to decide before going live

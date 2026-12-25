@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krafka::producer::Record;
-use krafka::testing::FakeBroker;
+use krafka::testing::{ApiKey, Control, FakeBroker, Fault};
 
 const BATCH_SIZE: usize = 16_384;
 const RECORDS: usize = 1_000;
@@ -191,4 +191,62 @@ async fn a_single_partition_topic_takes_every_record() {
         assert_eq!(md.partition, 0);
     }
     producer.close().await.unwrap();
+}
+
+/// One broker of three stops answering Produce while four times
+/// `buffer_memory` of keyless records is sent. The sends keep returning, and
+/// what went to the other brokers is acknowledged promptly.
+#[tokio::test]
+async fn a_stalled_broker_does_not_block_a_keyless_producer() {
+    const BUFFER: usize = 1024 * 1024;
+    const PARTITIONS: i32 = 6;
+    let broker = FakeBroker::start_cluster(3).await.unwrap();
+    broker.create_topic("t", PARTITIONS);
+    let stalled_node = 0;
+    for partition in 0..PARTITIONS {
+        assert!(broker.set_leader("t", partition, partition % 3));
+    }
+    broker.inject(
+        Fault::new(ApiKey::Produce)
+            .node(stalled_node)
+            .then(Control::Silence),
+    );
+    let max_block = Duration::from_secs(5);
+    let producer = krafka::Kafka::builder(broker.bootstrap_servers())
+        .connect()
+        .await
+        .unwrap()
+        .producer()
+        .buffer_memory(BUFFER)
+        .max_block(max_block)
+        .build()
+        .await
+        .unwrap();
+
+    let value = bytes::Bytes::from(vec![b'x'; 1024]);
+    let mut healthy = Vec::new();
+    let mut stalled = 0usize;
+    let count = 4 * BUFFER / charged(&value);
+    for i in 0..count {
+        let handle = producer
+            .enqueue(Record::new("t", value.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("send {i} of {count} blocked: {e}"));
+        if handle.partition() % 3 == stalled_node {
+            stalled += 1;
+        } else {
+            healthy.push(handle);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for handle in healthy {
+            let _ = handle.await.unwrap();
+        }
+    })
+    .await
+    .expect("records for healthy brokers must not wait for the stalled one");
+    assert!(
+        stalled * charged(&value) < BUFFER / 2,
+        "{stalled} of {count} records went to the stalled broker"
+    );
 }

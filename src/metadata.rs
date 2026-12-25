@@ -44,6 +44,7 @@ use crate::protocol::{
     VersionedEncode,
 };
 use crate::util::BackoffPolicy;
+use crate::util::printable;
 use crate::{BrokerId, PartitionId};
 
 /// Strategy for recovering when the client loses the cluster, i.e. Java's
@@ -545,7 +546,7 @@ impl MetadataCache {
                     // now (LEADER_NOT_AVAILABLE while it is created, for
                     // example). Keep the previous entry, restoring it if the
                     // idle TTL just evicted it.
-                    debug!(topic = %name, error = ?topic.error_code, "transient topic error; keeping cached entry");
+                    debug!(topic = %printable(&name), error = ?topic.error_code, "transient topic error; keeping cached entry");
                     if !topics.contains_key(&name)
                         && let Some(previous) = self.topics.get(&name)
                     {
@@ -555,7 +556,7 @@ impl MetadataCache {
                         fetched.push(name);
                     }
                 } else {
-                    warn!(topic = %name, error = ?topic.error_code, "topic metadata error");
+                    warn!(topic = %printable(&name), error = ?topic.error_code, "topic metadata error");
                     topics.remove(&name);
                 }
                 continue;
@@ -570,7 +571,7 @@ impl MetadataCache {
                     && cached.topic_id != [0; 16]
                     && cached.topic_id != topic_id;
                 if recreated {
-                    info!(topic = %name, "topic ID changed; the topic was re-created");
+                    info!(topic = %printable(&name), "topic ID changed; the topic was re-created");
                 }
                 !recreated
             });
@@ -584,7 +585,7 @@ impl MetadataCache {
                     let healthy = p.error_code.is_ok();
                     if !healthy {
                         debug!(
-                            topic = %name,
+                            topic = %printable(&name),
                             partition = p.partition_index,
                             error = ?p.error_code,
                             "partition reported an error; retaining entry with no leader"
@@ -611,7 +612,7 @@ impl MetadataCache {
                                 && incoming.leader_epoch < previous.leader_epoch =>
                         {
                             debug!(
-                                topic = %name,
+                                topic = %printable(&name),
                                 partition = p.partition_index,
                                 cached_epoch = previous.leader_epoch,
                                 response_epoch = incoming.leader_epoch,

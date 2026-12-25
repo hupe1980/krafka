@@ -503,7 +503,7 @@ impl Consumer {
         }
         self.fetch_changed.notify_waiters();
         self.update_gauges();
-        debug!("Assigned partitions for {}: {:?}", topic, partitions);
+        debug!(topic, ?partitions, "assigned partitions");
         Ok(())
     }
 
@@ -521,7 +521,7 @@ impl Consumer {
         self.fetch_changed.notify_waiters();
         self.metrics.record_seek(1);
         self.update_gauges();
-        debug!("Seek to offset {} for {}-{}", offset, topic, partition);
+        debug!(topic, partition, offset, "seek");
         Ok(())
     }
 
@@ -1243,7 +1243,7 @@ impl Consumer {
             }
         }
         if let Err(e) = self.update_positions(Some(&key)).await {
-            debug!("resolving the position of {topic}-{partition} failed: {e}");
+            debug!(topic, partition, error = %e, "resolving the position failed");
         }
         self.state.lock().partition(&key)?.position
     }
@@ -1325,7 +1325,11 @@ impl Consumer {
     pub async fn pause(&self, topic: &str, partitions: &[PartitionId]) {
         let applied = self.state.lock().set_paused(topic, partitions, true);
         if applied < partitions.len() {
-            warn!("pause({topic}, {partitions:?}): some partitions are not assigned");
+            warn!(
+                topic,
+                ?partitions,
+                "pause: some partitions are not assigned"
+            );
         }
         self.update_gauges();
     }

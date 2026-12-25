@@ -293,11 +293,14 @@ removed from the table and reported as a `TableChange` with `is_delete()`.
   producer picks. A leader outage never changes the divisor, so a keyed write
   waits for its partition to recover.
 - Keyless records stick to one partition until at least `batch_size` bytes
-  have been routed to it, then switch at random (KIP-794). They switch early
-  when metadata marks the partition unavailable.
+  have been routed to it, then switch (KIP-794). They switch early when
+  metadata marks the partition unavailable.
+- A switch prefers a random partition without an unresolved batch, else the
+  least loaded of a few drawn at random. A slow or stalled broker therefore
+  gets few keyless records and does not fill `buffer_memory` for the healthy
+  ones. While every broker keeps up, the spread is even.
 
-The switch is uniform: Java's `partitioner.adaptive.partitioning.enable` and
-`partitioner.availability.timeout.ms` have no equivalent.
+For a spread that ignores load, use `partitioner(RoundRobinPartitioner::new())`.
 
 ```rust,compile
 // Messages with the same key go to the same partition
@@ -311,8 +314,8 @@ producer.send(krafka::Record::new("topic", "event")).await?;
 ### Rack-aware partitioning (KIP-1123)
 
 With `client_rack` set and `partitioner_rack_aware(true)`, a keyless switch
-chooses only partitions whose current leader is in the client's rack, which
-keeps produce traffic in one availability zone. When no partition of the topic
+chooses only partitions whose current leader is in the client's rack, the
+least loaded first, which keeps produce traffic in one availability zone. When no partition of the topic
 is led from that rack, keyless records spread over all routable partitions. Keyed
 records always follow their key's hash.
 

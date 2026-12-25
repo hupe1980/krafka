@@ -966,6 +966,12 @@ static ROWS: &[Row] = &[
         doc: "`PEM` only",
     },
     Row {
+        key: "ssl.crl.location",
+        aliases: &[],
+        target: Target::Security,
+        doc: "`TlsConfig::with_crl` with `with_crl_leaf_only`",
+    },
+    Row {
         key: "ssl.certificate.location",
         aliases: &[],
         target: Target::Security,
@@ -1147,6 +1153,24 @@ static ROWS: &[Row] = &[
             ..NO_ROLE
         }),
         doc: "`ProducerBuilder::partitioner_rack_aware`",
+    },
+    Row {
+        key: "partitioner.adaptive.partitioning.enable",
+        aliases: &[],
+        target: Target::Role(Roles {
+            producer: Some(|b, k, v| {
+                fixed(
+                    k,
+                    v,
+                    &["true"],
+                    "keyless records always avoid busy partitions; for a spread that ignores \
+                     load set ProducerBuilder::partitioner(RoundRobinPartitioner::new())",
+                )?;
+                Ok(b)
+            }),
+            ..NO_ROLE
+        }),
+        doc: "`true` only; `partitioner(RoundRobinPartitioner::new())` ignores load",
     },
     Row {
         key: "transaction.timeout.ms",
@@ -1414,6 +1438,14 @@ static ROWS: &[Row] = &[
         aliases: &[],
         target: Target::Unsupported("LZ4 has no level in krafka"),
         doc: "unsupported",
+    },
+    Row {
+        key: "partitioner.availability.timeout.ms",
+        aliases: &[],
+        target: Target::Unsupported(
+            "a partition counts as busy while a batch is unresolved; there is no timeout to set",
+        ),
+        doc: "refused: a partition is busy while a batch is unresolved",
     },
     Row {
         key: "partitioner.class",
@@ -1749,6 +1781,10 @@ fn tls_config(props: &Properties) -> Result<TlsConfig> {
     }
     if let Some(pem) = props.get("ssl.truststore.certificates") {
         tls = tls.with_ca_cert_pem(normalize_pem(pem));
+    }
+    if let Some(path) = props.get("ssl.crl.location") {
+        // librdkafka checks the broker's own certificate only.
+        tls = tls.with_crl(path.trim()).with_crl_leaf_only();
     }
 
     let files = (

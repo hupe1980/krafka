@@ -381,7 +381,7 @@ impl PartitionDecoder {
 
                     if made_progress && truncated_tail {
                         trace!(
-                            topic = %self.topic,
+                            topic = &*self.topic,
                             partition = self.partition,
                             "Trailing record batch truncated by the fetch size limit"
                         );
@@ -396,7 +396,7 @@ impl PartitionDecoder {
                         // fetch will start at the bad batch and
                         // surface it through the branch below.
                         warn!(
-                            topic = %self.topic,
+                            topic = &*self.topic,
                             partition = self.partition,
                             fetch_offset = self.fetch_offset,
                             error = %e,
@@ -415,7 +415,7 @@ impl PartitionDecoder {
                     // which is a far larger blast radius than the
                     // fault deserves.
                     warn!(
-                        topic = %self.topic,
+                        topic = &*self.topic,
                         partition = self.partition,
                         fetch_offset = self.fetch_offset,
                         error = %e,

@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use tracing::Span;
 
 use crate::error::KrafkaError;
+use crate::util::printable;
 
 /// The OpenTelemetry semantic-conventions version krafka's span names and
 /// attributes follow. The messaging conventions are still marked
@@ -69,7 +70,7 @@ pub(crate) fn send_span(topic: &str, client_id: &str, key: Option<&[u8]>, tombst
     tracing::debug_span!(
         target: "krafka::producer",
         "send",
-        otel.name = %format_args!("send {topic}"),
+        otel.name = %format_args!("send {}", printable(topic)),
         otel.kind = "producer",
         otel.status_code = tracing::field::Empty,
         messaging.system.name = "kafka",
@@ -137,7 +138,7 @@ pub(crate) fn rebalance_span(group: &str, protocol: &str, generation: Option<i32
     tracing::info_span!(
         target: "krafka::consumer",
         "rebalance",
-        otel.name = %format_args!("rebalance {group}"),
+        otel.name = %format_args!("rebalance {}", printable(group)),
         otel.kind = "internal",
         messaging.system.name = "kafka",
         kafka.cluster.id = tracing::field::Empty,
@@ -174,7 +175,7 @@ struct OperationName<'a>(&'static str, Option<&'a str>);
 impl std::fmt::Display for OperationName<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.1 {
-            Some(topic) => write!(f, "{} {topic}", self.0),
+            Some(topic) => write!(f, "{} {}", self.0, printable(topic)),
             None => f.write_str(self.0),
         }
     }

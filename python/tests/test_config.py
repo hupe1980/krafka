@@ -71,3 +71,10 @@ def test_settings_are_checked_together_before_start() -> None:
         krafka.Consumer(
             {**config, "request.timeout.ms": 1000, "socket.connection.setup.timeout.ms": 5000}
         )
+
+
+def test_a_revocation_list_needs_tls() -> None:
+    config = {"bootstrap.servers": "localhost:9092", "ssl.crl.location": "/etc/kafka/ca.crl"}
+    krafka.Consumer({**config, "group.id": "g", "security.protocol": "SSL"})
+    with pytest.raises(krafka.ConfigError, match=r"ssl\.crl\.location"):
+        krafka.Consumer({**config, "group.id": "g"})

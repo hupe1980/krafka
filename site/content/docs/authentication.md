@@ -1,6 +1,6 @@
 +++
 title = "Authentication"
-description = "Kafka authentication in Rust: TLS and mTLS, SASL PLAIN and SCRAM, OAUTHBEARER with OIDC, and Amazon MSK IAM, all without OpenSSL."
+description = "Kafka authentication in Rust without OpenSSL: TLS, mTLS and revocation lists, SASL PLAIN and SCRAM, OAUTHBEARER with OIDC, and Amazon MSK IAM."
 weight = 70
 
 [extra]
@@ -378,6 +378,29 @@ let tls_config = TlsConfig::new()
     .with_native_roots();
 ```
 
+### Certificate revocation
+
+`with_crl()` refuses brokers whose certificate was revoked. It takes the
+revocation lists of your private CA as a file, `with_crl_pem()` as bytes:
+
+```rust,compile
+use krafka::auth::TlsConfig;
+
+let tls_config = TlsConfig::new()
+    .with_ca_cert("/etc/kafka/ca.pem")
+    .with_crl("/etc/kafka/issuing-ca.crl")
+    .with_crl("/etc/kafka/root-ca.crl");
+```
+
+- Every certificate between the broker and the trusted root needs a current
+  list from its issuer. `with_crl_leaf_only()` checks the broker's own
+  certificate only, like librdkafka's `ssl.crl.location`.
+- A revoked certificate, a missing list and a list past its next update all
+  refuse the connection with a fatal `KrafkaError::Auth` that names the remedy.
+- krafka does not download lists or query OCSP. Replace the files before they
+  expire and let [certificate rotation](#certificate-rotation-kip-1288) load
+  them. Open connections are not checked again.
+
 ### Mutual TLS (mTLS)
 
 ```rust,compile
@@ -489,8 +512,8 @@ let tls_config = TlsConfig::new().with_sni_hostname("kafka.example.com");
 
 ### Certificate rotation (KIP-1288)
 
-Certificates rotated by cert-manager, Vault or an SDS sidecar are reloaded
-without a restart, on demand or on a timer. A reload rereads files and calls
+Certificates rotated by cert-manager, Vault or an SDS sidecar, and new
+revocation lists, are reloaded without a restart, on demand or on a timer. A reload rereads files and calls
 the identity provider once.
 
 **On demand**, when your watcher fires:
@@ -667,6 +690,7 @@ the clock by up to ±300 seconds; fix larger drift with NTP.
 | Option | Type | Description |
 |--------|------|-------------|
 | CA bundle | path or PEM | `with_ca_cert(path)` or `with_ca_cert_pem(pem)`; `ca_cert_path()` reads back a path |
+| Revocation lists | paths, PEM or DER | `with_crl(path)` or `with_crl_pem(bytes)`, once per list; `with_crl_leaf_only()` limits the check to the broker's own certificate |
 | Client identity | paths, PEM, or provider | `with_client_cert(cert, key)`, `with_client_cert_pem(chain, key)` or `with_client_identity_provider(p)`; `client_cert_path()` / `client_key_path()` read back paths |
 | `client_key_password` | `Option<Zeroizing<String>>` | Passphrase for an encrypted client key (`tls-encrypted-keys` feature); redacted in `Debug` |
 | `use_native_roots` | `bool` | Whether to load root certificates from the platform trust store |
@@ -730,6 +754,7 @@ above from Kafka property names; see
 | `sasl.oauthbearer.scope` | the requested scope |
 | `ssl.ca.location`, or `ssl.truststore.location` with `ssl.truststore.type=PEM` | CA bundle to pin (replaces the WebPKI roots) |
 | `ssl.truststore.certificates` | the same, as inline PEM |
+| `ssl.crl.location` | revocation list; the broker's own certificate is checked |
 | `ssl.certificate.location` + `ssl.key.location` | client certificate and key for mTLS |
 | `ssl.keystore.certificate.chain` + `ssl.keystore.key` | the same, as inline PEM |
 | `ssl.key.password` | passphrase for an encrypted client key; feature `tls-encrypted-keys` |
@@ -785,7 +810,9 @@ deadline without dialing. Without either limit nothing is replaced.
 1. Use `SASL_SSL`, not `SASL_PLAINTEXT`.
 2. Prefer SCRAM over PLAIN.
 3. Keep certificate verification on; `TlsConfig::insecure()` is for development.
-4. Keep credentials in the environment or a secret manager, not in code.
+4. With a private CA that publishes revocation lists, check them:
+   [`with_crl()`](#certificate-revocation).
+5. Keep credentials in the environment or a secret manager, not in code.
 
 krafka zeroizes credential state (PLAIN, SCRAM, OAUTHBEARER, MSK IAM signing)
 on drop and redacts secrets in every `Debug` output, including the SASL

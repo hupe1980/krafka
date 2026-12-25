@@ -13,6 +13,7 @@ use crate::protocol::{
     ListGroupsRequest, ListGroupsResponse, decode_consumer_protocol_assignment,
     decode_consumer_protocol_subscription, versions,
 };
+use crate::util::printable;
 
 use super::driver::{Mode, Target, answer, exchange, negotiate};
 use super::{AclOperations, AdminClient};
@@ -496,7 +497,9 @@ fn classic_member_protocol(
         Ok(subscription) => Some(subscription),
         Err(e) => {
             warn!(
-                "failed to decode subscription for member '{member_id}' of classic group '{group_id}': {e}"
+                "failed to decode subscription for member '{}' of classic group '{}': {e}",
+                printable(member_id),
+                printable(group_id)
             );
             None
         }
@@ -515,7 +518,9 @@ fn classic_member_protocol(
         ),
         Err(e) => {
             warn!(
-                "failed to decode assignment for member '{member_id}' of classic group '{group_id}': {e}"
+                "failed to decode assignment for member '{}' of classic group '{}': {e}",
+                printable(member_id),
+                printable(group_id)
             );
             None
         }

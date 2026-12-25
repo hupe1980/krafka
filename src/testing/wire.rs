@@ -1960,59 +1960,6 @@ impl<'a> FlexWriter<'a> {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use crate::protocol::{Record, RecordBatch};
-
-    /// Stamping must leave the batch decodable: the CRC covers only the bytes
-    /// after it, so rewriting `base_offset` and `partition_leader_epoch` in
-    /// place cannot invalidate it.
-    #[test]
-    fn stamping_a_batch_preserves_its_crc() {
-        let mut batch = RecordBatch::new();
-        batch.records = vec![
-            Record::new(None, Some(Bytes::from_static(b"a"))).with_offset_delta(0),
-            Record::new(None, Some(Bytes::from_static(b"b"))).with_offset_delta(1),
-        ];
-        let encoded = batch.encode().unwrap();
-
-        assert_eq!(batch_record_count(&encoded), Some(2));
-
-        let stamped = stamp_batch(&encoded, 41, 7);
-        assert_eq!(batch_base_offset(&stamped), Some(41));
-
-        let mut cursor = stamped.clone();
-        let decoded = RecordBatch::decode(&mut cursor).expect("stamped batch must still decode");
-        assert_eq!(decoded.base_offset, 41);
-        assert_eq!(decoded.partition_leader_epoch, 7);
-        assert_eq!(decoded.records.len(), 2);
-    }
-
-    #[test]
-    fn short_buffers_are_rejected_rather_than_indexed() {
-        assert_eq!(batch_record_count(&[0u8; 4]), None);
-        assert_eq!(batch_base_offset(&[0u8; 4]), None);
-        let short = Bytes::from_static(&[0u8; 4]);
-        assert_eq!(stamp_batch(&short, 1, 1), short);
-    }
-
-    #[test]
-    fn array_lengths_beyond_the_safety_limit_are_rejected() {
-        let mut buf = BytesMut::new();
-        buf.put_i32(MAX_ARRAY_LEN as i32 + 1);
-        assert!(read_array_len(&mut buf.freeze()).is_err());
-    }
-
-    #[test]
-    fn null_array_length_is_rejected_for_non_nullable_arrays() {
-        let mut buf = BytesMut::new();
-        buf.put_i32(-1);
-        assert!(read_array_len(&mut buf.freeze()).is_err());
-    }
-}
-
 // ── Share groups (KIP-932) ───────────────────────────────────────────────
 
 /// A `ShareGroupHeartbeat` v1 request.
@@ -2371,5 +2318,58 @@ impl RaftVoterReq {
             voter_id,
             directory_id,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Record, RecordBatch};
+
+    /// Stamping must leave the batch decodable: the CRC covers only the bytes
+    /// after it, so rewriting `base_offset` and `partition_leader_epoch` in
+    /// place cannot invalidate it.
+    #[test]
+    fn stamping_a_batch_preserves_its_crc() {
+        let mut batch = RecordBatch::new();
+        batch.records = vec![
+            Record::new(None, Some(Bytes::from_static(b"a"))).with_offset_delta(0),
+            Record::new(None, Some(Bytes::from_static(b"b"))).with_offset_delta(1),
+        ];
+        let encoded = batch.encode().unwrap();
+
+        assert_eq!(batch_record_count(&encoded), Some(2));
+
+        let stamped = stamp_batch(&encoded, 41, 7);
+        assert_eq!(batch_base_offset(&stamped), Some(41));
+
+        let mut cursor = stamped.clone();
+        let decoded = RecordBatch::decode(&mut cursor).expect("stamped batch must still decode");
+        assert_eq!(decoded.base_offset, 41);
+        assert_eq!(decoded.partition_leader_epoch, 7);
+        assert_eq!(decoded.records.len(), 2);
+    }
+
+    #[test]
+    fn short_buffers_are_rejected_rather_than_indexed() {
+        assert_eq!(batch_record_count(&[0u8; 4]), None);
+        assert_eq!(batch_base_offset(&[0u8; 4]), None);
+        let short = Bytes::from_static(&[0u8; 4]);
+        assert_eq!(stamp_batch(&short, 1, 1), short);
+    }
+
+    #[test]
+    fn array_lengths_beyond_the_safety_limit_are_rejected() {
+        let mut buf = BytesMut::new();
+        buf.put_i32(MAX_ARRAY_LEN as i32 + 1);
+        assert!(read_array_len(&mut buf.freeze()).is_err());
+    }
+
+    #[test]
+    fn null_array_length_is_rejected_for_non_nullable_arrays() {
+        let mut buf = BytesMut::new();
+        buf.put_i32(-1);
+        assert!(read_array_len(&mut buf.freeze()).is_err());
     }
 }

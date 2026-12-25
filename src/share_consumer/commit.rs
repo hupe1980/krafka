@@ -73,7 +73,7 @@ pub(crate) fn report(callback: Option<&AcknowledgementCommitCallback>, resolved:
         let call = std::panic::AssertUnwindSafe(|| callback(&commit));
         if std::panic::catch_unwind(call).is_err() {
             warn!(
-                topic = %commit.topic,
+                topic = &*commit.topic,
                 partition = commit.partition,
                 "the acknowledgement-commit callback panicked"
             );

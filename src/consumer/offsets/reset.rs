@@ -78,8 +78,10 @@ fn apply_response(
                 continue;
             }
             debug!(
-                "ListOffsets error for {}-{}: {:?}",
-                topic.name, partition.partition_index, partition.error_code
+                topic = topic.name,
+                partition = partition.partition_index,
+                error = ?partition.error_code,
+                "ListOffsets error"
             );
             if needs_metadata_refresh(partition.error_code) && !refresh.contains(&topic.name) {
                 refresh.push(topic.name.clone());
@@ -186,7 +188,7 @@ impl Consumer {
 
         for topic in refresh {
             if let Err(e) = self.metadata.force_refresh(Some(&[&topic])).await {
-                debug!(topic = %topic, error = %e, "metadata refresh after ListOffsets failed");
+                debug!(topic = &*topic, error = %e, "metadata refresh after ListOffsets failed");
             }
         }
         result
@@ -322,7 +324,7 @@ impl Consumer {
                     }
                     other => {
                         debug!(
-                            topic = %p.key.0,
+                            topic = &*p.key.0,
                             partition = p.key.1,
                             result = ?other.map(|r| r.as_ref().map_err(ToString::to_string)),
                             "offset reset failed; backing off"

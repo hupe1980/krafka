@@ -8,6 +8,7 @@
 //! - **SNI hostname extraction**: Parse hostnames from address strings for TLS SNI
 
 use std::cell::RefCell;
+use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -1071,11 +1072,56 @@ mod tests {
     }
 }
 
+/// `value`, formatted without a character that can start a new line, drive a
+/// terminal or reorder the text around it. Each one is written as its Rust
+/// escape (`\n`, `\u{1b}`), so formatting the result again changes nothing.
+///
+/// For text a peer chose: a broker message, a topic, a member ID, a host.
+pub(crate) fn printable<T: fmt::Display>(value: T) -> impl fmt::Display {
+    struct Printable<T>(T);
+    struct Escape<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+    impl fmt::Write for Escape<'_, '_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let mut rest = text;
+            while let Some((at, c)) = rest.char_indices().find(|&(_, c)| is_unprintable(c)) {
+                write!(self.0, "{}{}", &rest[..at], c.escape_default())?;
+                rest = &rest[at + c.len_utf8()..];
+            }
+            self.0.write_str(rest)
+        }
+    }
+
+    impl<T: fmt::Display> fmt::Display for Printable<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Write::write_fmt(&mut Escape(f), format_args!("{}", self.0))
+        }
+    }
+
+    Printable(value)
+}
+
+/// Control characters, the line and paragraph separators, and the controls
+/// that change the direction of text (CVE-2021-42574).
+pub(crate) fn is_unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// A broker's `host:port` as a connectable address: an IPv6 literal host
 /// is bracketed (`[::1]:9092`), as brokers advertise it bare. Without the
 /// brackets `::1:9092` reads as one IPv6 address whenever the port is
-/// also a valid group, which Kafka's usual ports are.
+/// also a valid group, which Kafka's usual ports are. The host is
+/// [`printable`]: addresses appear in errors and logs.
 pub(crate) fn broker_address(host: &str, port: i32) -> String {
+    let host = printable(host).to_string();
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1175,6 +1221,28 @@ pub fn extract_sni_hostname(address: &str) -> Result<&str> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod bootstrap_tests {
     use super::*;
+
+    #[test]
+    fn printable_escapes_only_what_can_break_a_line_or_a_terminal() {
+        let hostile = "a\n\r\t\0\u{1b}[2J\u{7f}\u{9b}\u{2028}\u{2029}\u{202e}\u{2066}\u{200f}z";
+        let escaped = printable(hostile).to_string();
+        assert_eq!(
+            escaped,
+            "a\\n\\r\\t\\u{0}\\u{1b}[2J\\u{7f}\\u{9b}\\u{2028}\\u{2029}\\u{202e}\\u{2066}\\u{200f}z"
+        );
+        assert_eq!(printable(&escaped).to_string(), escaped, "escaped twice");
+        for clean in ["", "plain", "Grüße 注文 🦀", r"C:\new\table", "say \"hi\""] {
+            assert_eq!(printable(clean).to_string(), clean);
+        }
+    }
+
+    #[test]
+    fn a_hostile_broker_host_cannot_break_an_address() {
+        assert_eq!(
+            broker_address("evil\nERROR forged", 9092),
+            "evil\\nERROR forged:9092"
+        );
+    }
 
     #[test]
     fn broker_address_brackets_ipv6_literals_only() {

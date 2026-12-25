@@ -10,8 +10,13 @@ seo_title = "Upgrade krafka: Breaking Changes by Release"
 
 ## From 0.41
 
-No code changes. An empty or over-255-byte SOCKS5 proxy username or password
-fails as `KrafkaError::Config` before connecting.
+No code changes. Three behaviours differ:
+
+- An empty or over-255-byte SOCKS5 proxy username or password fails as
+  `KrafkaError::Config` before connecting.
+- Keyless records avoid partitions with an unresolved batch. For a spread that
+  ignores load, set `partitioner(RoundRobinPartitioner::new())`.
+- Errors and logs escape control characters in topic names and broker text.
 
 ## From 0.40
 

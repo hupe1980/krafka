@@ -13,14 +13,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::client::WantsClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{WantsClientCert, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
+use rustls::{CertificateError, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use rustls::{ClientConfig, ConfigBuilder, RootCertStore};
-use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 #[cfg(feature = "native-tls-roots")]
 use rustls_native_certs::load_native_certs;
 use tokio::net::TcpStream;
@@ -29,7 +29,7 @@ use tokio_rustls::client::TlsStream;
 use tracing::warn;
 
 use crate::auth::{
-    CaSource, ClientIdentitySource, TlsConfig, TlsIdentity, TlsIdentityProviderHandle,
+    ClientIdentitySource, PemSource, TlsConfig, TlsIdentity, TlsIdentityProviderHandle,
 };
 use crate::error::{KrafkaError, Result};
 use crate::util::AbortOnDrop;
@@ -141,9 +141,33 @@ pub async fn connect_tls(
 /// error, anything else a retriable network error (see [`is_tls_verdict`]).
 fn handshake_error(error: std::io::Error) -> KrafkaError {
     if is_tls_verdict(&error) {
-        KrafkaError::auth_with_source(format!("TLS handshake failed: {error}"), error)
+        let hint = revocation_hint(&error).unwrap_or_default();
+        KrafkaError::auth_with_source(format!("TLS handshake failed: {error}{hint}"), error)
     } else {
         KrafkaError::network(error)
+    }
+}
+
+/// What to do about a certificate the revocation check refused.
+fn revocation_hint(error: &std::io::Error) -> Option<&'static str> {
+    let RustlsError::InvalidCertificate(reason) = error.get_ref()?.downcast_ref()? else {
+        return None;
+    };
+    match reason {
+        CertificateError::Revoked => {
+            Some("; the certificate was revoked by its issuer: replace it on the broker")
+        }
+        CertificateError::UnknownRevocationStatus => Some(
+            "; no configured revocation list comes from the issuer of a certificate in the \
+             broker's chain: add that list with TlsConfig::with_crl, or check the broker's \
+             own certificate only with with_crl_leaf_only",
+        ),
+        CertificateError::ExpiredRevocationList
+        | CertificateError::ExpiredRevocationListContext { .. } => Some(
+            "; a configured revocation list is past its next update: replace it and reload \
+             with Kafka::refresh_tls or tls_reload_interval",
+        ),
+        _ => None,
     }
 }
 
@@ -181,6 +205,7 @@ fn client_config(
     config: &TlsConfig,
     fetched: Option<&TlsIdentity>,
 ) -> Result<ClientConfig> {
+    config.validate()?;
     if !config.verify_server_cert {
         // Warn once so operators have log evidence that insecure TLS is active.
         // Setting verify_server_cert=false is itself the explicit opt-in; no
@@ -206,10 +231,14 @@ fn client_config(
     // `resolve_crypto_provider` is what makes the additive-backend contract
     // documented in `lib.rs` true on the verifying path, not just the
     // `verify_server_cert = false` one.
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| KrafkaError::config(format!("Failed to set protocol versions: {e}")))?
-        .with_root_certificates(root_store);
+        .map_err(|e| KrafkaError::config(format!("Failed to set protocol versions: {e}")))?;
+    let builder = if config.crls.is_empty() {
+        builder.with_root_certificates(root_store)
+    } else {
+        builder.with_webpki_verifier(revocation_verifier(provider, root_store, config)?)
+    };
     let client_auth = load_client_auth(config, fetched)?;
     let mut tls_config = finish_with_client_auth(builder, client_auth)?;
 
@@ -233,6 +262,66 @@ fn finish_with_client_auth(
     } else {
         Ok(builder.with_no_client_auth())
     }
+}
+
+/// The usual verifier, which also refuses a certificate that a configured
+/// list revokes or that no current list covers.
+fn revocation_verifier(
+    provider: Arc<CryptoProvider>,
+    roots: RootCertStore,
+    config: &TlsConfig,
+) -> Result<Arc<WebPkiServerVerifier>> {
+    let mut crls = Vec::new();
+    for source in &config.crls {
+        crls.extend(load_crls(source)?);
+    }
+    let mut builder = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .with_crls(crls)
+        .enforce_revocation_expiration();
+    if config.crl_leaf_only {
+        builder = builder.only_check_end_entity_revocation();
+    }
+    builder.build().map_err(|e| {
+        KrafkaError::config(format!(
+            "Failed to use the certificate revocation lists: {e}"
+        ))
+    })
+}
+
+/// The lists of one source: one DER list, or every PEM `X509 CRL` block.
+fn load_crls(source: &PemSource) -> Result<Vec<CertificateRevocationListDer<'static>>> {
+    const WHAT: &str = "certificate revocation list";
+    /// A DER list is an ASN.1 SEQUENCE; PEM is text.
+    const DER_SEQUENCE: u8 = 0x30;
+
+    let read;
+    let (bytes, named): (&[u8], _) = match source {
+        PemSource::Path(path) => {
+            let named = Source::file(WHAT, path);
+            read = std::fs::read(path)
+                .map_err(|e| KrafkaError::config(format!("Failed to open {named}: {e}")))?;
+            (&read, named)
+        }
+        PemSource::Pem(bytes) => (
+            bytes,
+            Source {
+                what: WHAT,
+                origin: Origin::Memory,
+            },
+        ),
+    };
+    if bytes.first() == Some(&DER_SEQUENCE) {
+        return Ok(vec![bytes.to_vec().into()]);
+    }
+    let crls: Vec<_> = CertificateRevocationListDer::pem_slice_iter(bytes)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| KrafkaError::config(format!("Failed to parse {named}: {e}")))?;
+    if crls.is_empty() {
+        return Err(KrafkaError::config(format!(
+            "no revocation list found in {named}"
+        )));
+    }
+    Ok(crls)
 }
 
 /// A piece of TLS material and where it came from, for error messages.
@@ -497,8 +586,8 @@ fn load_root_store(config: &TlsConfig) -> Result<RootCertStore> {
         }
 
         let certs = match ca {
-            CaSource::Path(path) => load_certs("CA bundle", path)?,
-            CaSource::Pem(pem) => parse_certs(
+            PemSource::Path(path) => load_certs("CA bundle", path)?,
+            PemSource::Pem(pem) => parse_certs(
                 pem,
                 Source {
                     what: "CA bundle",
@@ -1105,6 +1194,128 @@ mod tests {
         assert!(err.contains("-in <key-file>"), "got: {err}");
     }
 
+    // ── Certificate revocation lists ────────────────────────────────────
+
+    /// The test chain is broker ← intermediate ← root, so a whole-chain check
+    /// needs a list from the intermediate and one from the root.
+    fn crl_config(lists: &[&str]) -> TlsConfig {
+        lists.iter().fold(
+            TlsConfig::new().with_ca_cert_pem(testdata_bytes("crl/root.pem")),
+            |tls, list| tls.with_crl(testdata(&format!("crl/{list}"))),
+        )
+    }
+
+    async fn crl_handshake(config: &TlsConfig) -> Result<()> {
+        setup_crypto_provider();
+        let connector = build_tls_connector(config, Duration::from_secs(30)).await?;
+        test_support::presented_to("crl/broker-chain.pem", "crl/broker.key", &connector)
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn crl_decides_the_handshake() {
+        const REVOKED: &str = "revoked by its issuer";
+        const UNKNOWN: &str = "no configured revocation list";
+        const EXPIRED: &str = "past its next update";
+        let cases: [(&[&str], bool, Option<&str>); 11] = [
+            // Lists, broker's certificate only, why it is refused.
+            (&[], false, None),
+            (&["inter.crl.pem", "root.crl.pem"], false, None),
+            (
+                &["root.crl.pem", "inter-revokes-broker.crl.pem"],
+                false,
+                Some(REVOKED),
+            ),
+            // The form authorities publish.
+            (
+                &["root.crl.pem", "inter-revokes-broker.crl"],
+                false,
+                Some(REVOKED),
+            ),
+            (
+                &["inter.crl.pem", "root-revokes-inter.crl.pem"],
+                false,
+                Some(REVOKED),
+            ),
+            (
+                &["root.crl.pem", "inter-expired.crl.pem"],
+                false,
+                Some(EXPIRED),
+            ),
+            (&["inter.crl.pem"], false, Some(UNKNOWN)),
+            (&["root.crl.pem"], false, Some(UNKNOWN)),
+            (&["inter.crl.pem"], true, None),
+            (&["inter-revokes-broker.crl.pem"], true, Some(REVOKED)),
+            (&["root.crl.pem"], true, Some(UNKNOWN)),
+        ];
+        for (lists, leaf_only, refused) in cases {
+            let mut config = crl_config(lists);
+            if leaf_only {
+                config = config.with_crl_leaf_only();
+            }
+            let outcome = crl_handshake(&config).await;
+            match (refused, outcome) {
+                (None, outcome) => outcome.unwrap_or_else(|e| panic!("{lists:?}: {e}")),
+                (Some(why), outcome) => {
+                    let error = outcome.expect_err(&format!("{lists:?} must refuse"));
+                    assert!(
+                        matches!(error, KrafkaError::Auth { .. }),
+                        "{lists:?}: {error}"
+                    );
+                    assert!(error.is_fatal(), "{lists:?}: {error}");
+                    assert!(error.to_string().contains(why), "{lists:?}: {error}");
+                }
+            }
+        }
+    }
+
+    /// Several PEM blocks in one source count like several sources.
+    #[tokio::test]
+    async fn crl_from_memory_may_hold_several_lists() {
+        let mut both = testdata_bytes("crl/root.crl.pem");
+        both.extend(testdata_bytes("crl/inter.crl.pem"));
+        crl_handshake(&crl_config(&[]).with_crl_pem(both))
+            .await
+            .unwrap();
+
+        let mut revoked = testdata_bytes("crl/root.crl.pem");
+        revoked.extend(testdata_bytes("crl/inter-revokes-broker.crl.pem"));
+        crl_handshake(&crl_config(&[]).with_crl_pem(revoked))
+            .await
+            .unwrap_err();
+    }
+
+    #[test]
+    fn crl_source_without_a_usable_list_is_a_configuration_error() {
+        setup_crypto_provider();
+        let base = || crl_config(&[]);
+        let cases = [
+            (base().with_crl_pem(""), "no revocation list found"),
+            (
+                base().with_crl_pem(testdata_bytes("ca.pem")),
+                "no revocation list found",
+            ),
+            (
+                base().with_crl_pem([0x30, 0x03, 1, 2, 3]),
+                "revocation lists",
+            ),
+            (
+                base().with_crl("/nonexistent/list.crl"),
+                "/nonexistent/list.crl",
+            ),
+            (
+                TlsConfig::insecure().with_crl(testdata("crl/inter.crl.pem")),
+                "no effect",
+            ),
+        ];
+        for (config, expected) in cases {
+            let error = build_tls_config_sync(&config).expect_err(expected);
+            assert!(matches!(error, KrafkaError::Config { .. }), "{error}");
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
+    }
+
     #[test]
     fn material_with_no_certificate_is_rejected_at_build() {
         setup_crypto_provider();
@@ -1427,6 +1638,15 @@ pub(crate) mod test_support {
     pub(crate) async fn presented_by(
         connector: &TlsConnector,
     ) -> Result<Option<CertificateDer<'static>>> {
+        presented_to("server.pem", "server.key", connector).await
+    }
+
+    /// [`presented_by`], against a server that holds another chain.
+    pub(crate) async fn presented_to(
+        chain: &str,
+        key: &str,
+        connector: &TlsConnector,
+    ) -> Result<Option<CertificateDer<'static>>> {
         let provider = resolve_crypto_provider();
         let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
@@ -1434,14 +1654,14 @@ pub(crate) mod test_support {
             .with_client_cert_verifier(Arc::new(AnyClientCert(provider)))
             .with_single_cert(
                 parse_certs(
-                    &testdata_bytes("server.pem"),
+                    &testdata_bytes(chain),
                     Source {
                         what: "certificate",
                         origin: Origin::Memory,
                     },
                 )
                 .unwrap(),
-                PrivateKeyDer::from_pem_slice(&testdata_bytes("server.key")).unwrap(),
+                PrivateKeyDer::from_pem_slice(&testdata_bytes(key)).unwrap(),
             )
             .unwrap();
 

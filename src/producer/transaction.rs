@@ -1243,8 +1243,9 @@ impl TransactionalProducer {
         }
 
         debug!(
-            "Found transaction coordinator: broker {} at {}:{}",
-            response.node_id, response.host, response.port
+            "Found transaction coordinator: broker {} at {}",
+            response.node_id,
+            crate::util::broker_address(&response.host, response.port)
         );
 
         Ok(response.node_id)
@@ -3308,6 +3309,7 @@ mod tests {
                 },
                 identity: None,
                 gate: Some(Arc::clone(&gate)),
+                loads: Arc::default(),
             },
             config.buffer_memory,
             config.max_block,
@@ -3320,6 +3322,7 @@ mod tests {
                 None,
                 config.batch_size,
                 None,
+                Arc::default(),
             )),
             kafka,
             config,

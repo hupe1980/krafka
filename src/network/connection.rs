@@ -5113,6 +5113,45 @@ mod tests {
         assert_eq!(presented_cert(&config).await, cert_der("client"));
     }
 
+    /// A reload applies a new revocation list to the next connection, and a
+    /// broken one leaves the list in force.
+    #[tokio::test]
+    async fn a_reload_applies_a_new_revocation_list_and_keeps_it_over_a_broken_one() {
+        use crate::auth::tls::test_support::{presented_to, testdata_bytes};
+        let dir = std::env::temp_dir().join(format!("krafka-crl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("issuing-ca.crl");
+        let publish = |name: &str| std::fs::write(&list, testdata_bytes(name)).unwrap();
+        publish("crl/inter.crl.pem");
+
+        let tls = crate::auth::TlsConfig::new()
+            .with_ca_cert_pem(testdata_bytes("crl/root.pem"))
+            .with_crl(list.to_str().unwrap())
+            .with_crl_leaf_only();
+        let mut config = ConnectionConfig::builder()
+            .auth(AuthConfig::ssl(tls))
+            .build()
+            .unwrap();
+        let handshake = async |config: &ConnectionConfig| {
+            let connector = current_tls_connector(config);
+            let connector = connector.as_ref().as_ref().expect("a TLS connector");
+            presented_to("crl/broker-chain.pem", "crl/broker.key", connector).await
+        };
+
+        config.init_tls().await.unwrap();
+        handshake(&config).await.expect("not revoked");
+
+        publish("crl/inter-revokes-broker.crl");
+        handshake(&config).await.expect("not reloaded yet");
+        config.refresh_tls().await.unwrap();
+        handshake(&config).await.expect_err("revoked");
+
+        std::fs::write(&list, "half-written").unwrap();
+        config.refresh_tls().await.unwrap_err();
+        handshake(&config).await.expect_err("still revoked");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_failed_identity_fetch_at_init_fails_init() {
         let (tls, _) = rotating_tls(&[]);

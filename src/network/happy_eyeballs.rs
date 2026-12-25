@@ -428,7 +428,7 @@ struct AttemptError {
 
 /// Every attempt failed; the last one is the cause.
 #[derive(Debug, thiserror::Error)]
-#[error("all {count} connection attempts failed:\n{details}")]
+#[error("all {count} connection attempts failed: {details}")]
 struct AllAttemptsError {
     count: usize,
     details: String,
@@ -465,14 +465,14 @@ fn build_combined_error(errors: &[(SocketAddr, KrafkaError)]) -> KrafkaError {
 
     let details: Vec<String> = errors
         .iter()
-        .map(|(addr, e)| format!("  {addr}: {e}"))
+        .map(|(addr, e)| format!("{addr}: {e}"))
         .collect();
 
     KrafkaError::network(std::io::Error::new(
         attempt_kind(last),
         AllAttemptsError {
             count: errors.len(),
-            details: details.join("\n"),
+            details: details.join("; "),
             last: last.clone(),
         },
     ))

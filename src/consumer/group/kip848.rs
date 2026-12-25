@@ -20,6 +20,7 @@ use crate::protocol::{
     ConsumerGroupTopicPartitions, VersionedDecode, VersionedEncode,
     versions::{CONSUMER_GROUP_HEARTBEAT_MAX, CONSUMER_GROUP_HEARTBEAT_MIN},
 };
+use crate::util::printable;
 
 /// Smallest heartbeat interval the task uses, whatever the coordinator asks.
 const MIN_INTERVAL_MS: i32 = 1000;
@@ -284,7 +285,9 @@ impl GroupCoordinator {
         self.apply_heartbeat_response(&response).await?;
         debug!(
             "ConsumerGroupHeartbeat OK for group '{}': member_id='{}', epoch={}",
-            self.group_id, member_id, response.member_epoch
+            self.group_id,
+            printable(&member_id),
+            response.member_epoch
         );
         Ok(response)
     }
@@ -594,7 +597,9 @@ impl GroupCoordinator {
 
         debug!(
             "Leaving group '{}' via KIP-848 heartbeat, member_id='{}', epoch={}",
-            self.group_id, member_id, leave_epoch
+            self.group_id,
+            printable(&member_id),
+            leave_epoch
         );
 
         let Some(hb_version) = conn.negotiate_api_version(

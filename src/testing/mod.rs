@@ -1,5 +1,8 @@
 //! An in-process fake Kafka broker for deterministic client tests.
 //!
+//! Enabled by the `test-broker` feature. Not compiled into production builds,
+//! and not covered by semver: its API may change in any release.
+//!
 //! `FakeBroker` speaks the real Kafka wire protocol — over a TCP listener on
 //! `127.0.0.1:0`, or over in-memory streams with
 //! [`FakeBroker::start_in_memory`](crate::testing::FakeBroker::start_in_memory) — so a real
@@ -45,9 +48,8 @@
 //! # }
 //! ```
 //!
-//! [`Fault`](crate::testing::Fault) narrows a fault to a topic, partition,
-//! group, node or predicate and its
-//! [`FaultHandle`](crate::testing::FaultHandle) counts the hits.
+//! [`Fault`] narrows a fault to a topic, partition, group, node or predicate
+//! and its [`FaultHandle`] counts the hits.
 //! [`add_node`](crate::testing::FakeBroker::add_node),
 //! [`remove_node`](crate::testing::FakeBroker::remove_node) and
 //! [`shuffle_leaders`](crate::testing::FakeBroker::shuffle_leaders) change the
@@ -132,7 +134,7 @@
 //! and sequences rather than on a total ordering of all requests. Over the
 //! in-memory transport, on a current-thread runtime with Tokio's clock paused,
 //! nothing reads the network or the wall clock: with the client's random
-//! draws seeded by [`seed_rng`](crate::testing::seed_rng) and Tokio's runtime seeded too, the same test
+//! draws seeded by [`seed_rng`] and Tokio's runtime seeded too, the same test
 //! sends the same requests at the same simulated times on every run.
 
 mod admin;
