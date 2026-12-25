@@ -13,6 +13,29 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.42.0] — 2026-12-25
+
+### Added
+
+- `ProducerBuilder`, `ConsumerBuilder` and `ShareConsumerBuilder` are `Clone`:
+  one checked builder can build again after a failed connect.
+
+### Changed
+
+- SOCKS5 no longer depends on `tokio-socks`, which brought `thiserror` 1 into
+  every build. A refused tunnel keeps its `std::io::ErrorKind`, such as
+  `ConnectionRefused`.
+- `socket2` 0.6, the version tokio uses.
+- Zstd decoding depends on `zrip-decode` instead of `zrip`, without its unused
+  encoder.
+
+### Fixed
+
+- A proxy username or password SOCKS5 cannot carry (empty, or over 255 bytes)
+  is a `KrafkaError::Config` from `validate`, `connect` and `build`. It was a
+  retriable network error on every connection attempt.
+- The proxy password is scrubbed from the handshake buffer.
+
 ## [0.41.0] — 2026-12-20
 
 ### Breaking
@@ -2134,7 +2157,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/hupe1980/krafka/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/hupe1980/krafka/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/hupe1980/krafka/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/hupe1980/krafka/compare/v0.38.0...v0.39.0

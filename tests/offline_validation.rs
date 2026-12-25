@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use krafka::producer::Acks;
-use krafka::{Kafka, KrafkaError, Properties};
+use krafka::{Kafka, KrafkaError, Properties, ProxyConfig};
 
 const MIB: usize = 1024 * 1024;
 
@@ -92,6 +92,25 @@ fn connection_settings_are_checked_with_the_role() {
         "sasl",
     );
     Kafka::builder("broker:9092").validate().unwrap();
+}
+
+/// SOCKS5 carries 1 to 255 bytes of each proxy credential.
+#[test]
+fn proxy_credentials_are_checked_offline() {
+    let long = |len| "x".repeat(len);
+    let check = |user: String, password: String| {
+        Kafka::builder("broker:9092")
+            .proxy(ProxyConfig::with_credentials("proxy:1080", user, password))
+            .validate()
+    };
+    check(long(1), long(1)).unwrap();
+    check(long(255), long(255)).unwrap();
+    for len in [0, 256] {
+        config_error(check(long(len), long(1)), "proxy username");
+        config_error(check(long(1), long(len)), "proxy password");
+        let report = format!("{:?}", check(long(1), long(len)));
+        assert!(!report.contains("xxx"), "{report}");
+    }
 }
 
 #[test]

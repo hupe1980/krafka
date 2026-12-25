@@ -333,6 +333,10 @@ if let Err(error) = producer.validate() {
 | `ConsumerBuilder` | `validate()` |
 | `ShareConsumerBuilder` | `validate()` |
 
+Every builder is `Clone`: keep a validated one and build from a clone, again
+after a failed connect if need be. Clones share interceptor, partitioner,
+listener, callback and deserializer instances.
+
 Certificate and key files are read by `connect()`, not by `validate()`. A role
 builder from a `KafkaBuilder` (`Kafka::builder(..).producer()`) connects
 itself when built, on a pool of its own; when several clients run in one
@@ -371,7 +375,8 @@ let kafka = Kafka::builder("kafka.internal:9092")
     .await?;
 ```
 
-Proxy credentials are zeroized from memory on drop and redacted in `Debug` output.
+Username and password are 1 to 255 bytes each. They are zeroized from memory on
+drop and redacted in `Debug` output.
 
 ### Proxy With TLS/SASL
 

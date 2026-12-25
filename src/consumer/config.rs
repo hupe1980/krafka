@@ -422,16 +422,9 @@ pub(crate) fn validate(config: &ConsumerConfig, request_timeout: Duration) -> cr
             config.heartbeat_interval, config.session_timeout,
         )));
     }
-    // A request timeout shorter than the session timeout is worth flagging:
-    // requests that legitimately park on the coordinator for close to a
-    // session's length can be aborted client-side, producing rejoin churn
-    // that is hard to attribute.
-    //
-    // It is only a warning, not an error, because the defaults themselves sit
-    // in that configuration — request_timeout is 30 s and session_timeout is
-    // 45 s, matching Java, which likewise dropped this as a hard constraint
-    // when the session default was raised. Rejecting it would make the default
-    // config unbuildable.
+    // Requests that park on the coordinator can be aborted client-side, which
+    // causes rejoins. Only a warning: the defaults (30 s and 45 s, as in Java)
+    // are in this range.
     if request_timeout <= config.session_timeout {
         tracing::debug!(
             request_timeout = ?request_timeout,

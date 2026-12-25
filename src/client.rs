@@ -386,6 +386,7 @@ pub enum GroupMembershipOperation {
 
 /// Where a role builder gets its connection: a connected handle, or the
 /// settings to connect with when the client is built.
+#[derive(Clone)]
 pub(crate) enum Connection {
     Ready(Kafka),
     Pending(Box<KafkaBuilder>),

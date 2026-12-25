@@ -134,8 +134,6 @@ pub(super) async fn connect_via_proxy(
     proxy: &ProxyConfig,
     config: &ConnectionConfig,
 ) -> Result<TcpStream> {
-    use tokio_socks::tcp::Socks5Stream;
-
     debug!("Connecting to {address} via SOCKS5 proxy {}", proxy.address);
 
     // One deadline for DNS, TCP and the SOCKS5 handshake together.
@@ -158,29 +156,16 @@ pub(super) async fn connect_via_proxy(
     let socket = super::happy_eyeballs::create_socket(proxy_addr, config)?;
 
     let proxy_stream = timeout_at(deadline, async {
-        let tcp = socket
+        let mut tcp = socket
             .connect(proxy_addr)
             .await
             .map_err(KrafkaError::network)?;
-
-        // The broker address goes to the proxy as a string, so the proxy
-        // resolves it.
-        let socks = if let Some(ref creds) = proxy.credentials {
-            Socks5Stream::connect_with_password_and_socket(
-                tcp,
-                address,
-                creds.username(),
-                creds.password(),
-            )
+        super::socks5::connect(&mut tcp, address, proxy.credentials.as_ref())
             .await
-        } else {
-            Socks5Stream::connect_with_socket(tcp, address).await
-        }
-        .map_err(|e| {
-            KrafkaError::network(std::io::Error::other(format!("SOCKS5 proxy error: {e}")))
-        })?;
-
-        Ok::<_, KrafkaError>(socks.into_inner())
+            .map_err(|e| {
+                KrafkaError::network(io::Error::new(e.kind(), format!("SOCKS5 proxy error: {e}")))
+            })?;
+        Ok::<_, KrafkaError>(tcp)
     })
     .await
     .map_err(|_| KrafkaError::timeout("SOCKS5 proxy connection"))??;

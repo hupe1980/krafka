@@ -114,52 +114,25 @@ impl BackoffPolicy {
         // below would silently ignore max_backoff, so we canonicalize first.
         let effective_max = self.max_backoff.max(self.initial_backoff);
 
-        // Early-exit once the exponential would already exceed the ceiling.
-        // This avoids evaluating powi() with a potentially large exponent on
-        // every poll in a retry storm.  The threshold is conservative: once
-        // `attempt` is large enough that even a single step would exceed
-        // `effective_max`, all future attempts land at the clamped value.
         let initial_secs = self.initial_backoff.as_secs_f64();
         let effective_max_secs = effective_max.as_secs_f64();
         let exponent = attempt.saturating_sub(1).min(i32::MAX as u32) as i32;
-        // Exponential backoff: initial * multiplier^(attempt-1), clamped.
-        //
-        // `min` carries every edge case, which is why there is no
-        // large-exponent special case here:
-        //
-        // * a growing multiplier overflows `powi` to `+inf`, and
-        //   `inf.min(ceiling)` is the ceiling — the intended answer;
-        // * a shrinking multiplier underflows to `0.0`, and the floor applied
-        //   below lifts it back to `initial_backoff`;
-        // * a non-finite multiplier makes the product `NaN`, and `f64::min`
-        //   returns the non-`NaN` operand rather than propagating it.
-        //
-        // No large-exponent short-circuit: `powi` is repeated squaring (even
-        // `i32::MAX` costs ~31 multiplications), and a multiplier just above
-        // 1.0 is nowhere near the ceiling at attempt 1025.
+        // initial * multiplier^(attempt-1), clamped. `min` also covers the
+        // edges: an overflow to `inf` and a `NaN` product both give the
+        // ceiling, and an underflow to 0 is lifted by the floor below.
         let base_backoff = if initial_secs >= effective_max_secs {
             effective_max_secs
         } else {
             (initial_secs * self.backoff_multiplier.powi(exponent)).min(effective_max_secs)
         };
 
-        // Add ±jitter to prevent thundering herd.
-        // The final .max(initial_backoff) clamps the floor so negative jitter
-        // cannot reduce the delay below the configured initial_backoff.
-        // Read through the accessor so a directly-assigned negative/NaN
-        // jitter_factor cannot produce an empty (panicking) sampling range.
+        // Jitter spreads retries out; the floor below keeps a negative one from
+        // going under `initial_backoff`. The accessor clamps the factor, so the
+        // sampling range is never empty.
         //
-        // `cargo mutants` reports four surviving mutants across the jitter
-        // block below. All four are *equivalent* — no test can distinguish
-        // them, and none should be written to try:
-        //
-        // * `jitter_factor > 0.0` → `>= 0.0`, and `&&` → `||`: `jitter_range`
-        //   is `base_backoff * jitter_factor`, so the two conditions cannot
-        //   disagree except when `base_backoff` is zero — and there
-        //   `random_range(-0.0..=0.0)` returns `0.0` regardless.
-        // * `base_backoff + jitter` → `-`: the jitter is sampled symmetrically
-        //   from `[-range, +range]`, so negating it yields the same
-        //   distribution.
+        // `cargo mutants` survivors here (`> 0.0` → `>= 0.0`, `&&` → `||`,
+        // `+ jitter` → `- jitter`) are equivalent: the range is symmetric, and
+        // zero only where the jitter is zero.
         let jitter_factor = self.jitter_factor();
         let jitter_range = base_backoff * jitter_factor;
         let jitter = if jitter_factor > 0.0 && jitter_range > 0.0 {

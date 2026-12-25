@@ -1166,8 +1166,8 @@ fn decompress_zstd(data: &[u8], max: usize) -> Result<Vec<u8>> {
     if data.is_empty() {
         return Err(KrafkaError::compression("zstd: missing frame"));
     }
-    zrip::decompress_with_limit(data, max).map_err(|e| match e {
-        zrip::DecompressError::OutputTooSmall => KrafkaError::compression(format!(
+    zrip_decode::decompress_with_limit(data, max).map_err(|e| match e {
+        zrip_decode::DecompressError::OutputTooSmall => KrafkaError::compression(format!(
             "zstd decompressed size exceeds maximum {max} bytes (possible compression bomb)"
         )),
         e => KrafkaError::compression(format!("zstd: {e}")),

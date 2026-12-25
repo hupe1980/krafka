@@ -80,6 +80,10 @@ q = "Can Kafka and an HTTP client share an OAuth token?"
 a = "Yes, when the token is valid for both services. Call `OidcTokenProvider::into_cache()`, pass a clone to Kafka and use `cache.token().await?` for HTTP requests."
 
 [[extra.faq]]
+q = "How do I connect to Kafka through a SOCKS5 proxy in Rust?"
+a = "Pass `ProxyConfig::new(\"bastion:1080\")` to `Kafka::builder(..).proxy(..)`, or `ProxyConfig::with_credentials` for a username and password. Every broker connection uses the proxy, which also resolves the broker hostnames. TLS and SASL run inside the tunnel. See [SOCKS5 proxy](https://hupe1980.github.io/krafka/docs/configuration/#socks5-proxy)."
+
+[[extra.faq]]
 q = "What happens when the OAuth identity provider is down?"
 a = "Connections keep using the cached token until it expires. After that, an unreachable provider or a 408, 429 or 5xx answer is a retriable error, so sends and reconnects wait for it to recover. A refused credential is fatal. `FakeBroker::require_sasl_oauthbearer` lets you test this without Kafka."
 

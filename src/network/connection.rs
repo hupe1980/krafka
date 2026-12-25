@@ -98,7 +98,9 @@ impl ProxyConfig {
         }
     }
 
-    /// Create a SOCKS5 proxy configuration with username/password authentication.
+    /// Create a SOCKS5 proxy configuration with username/password
+    /// authentication. Each is 1 to 255 bytes, SOCKS5's limit, checked when
+    /// the connection settings are validated.
     pub fn with_credentials(
         address: impl Into<String>,
         username: impl Into<String>,
@@ -117,6 +119,25 @@ impl ProxyConfig {
     #[inline]
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// Check what SOCKS5 can carry. No error contains a credential.
+    pub(super) fn validate(&self) -> Result<()> {
+        let Some(credentials) = &self.credentials else {
+            return Ok(());
+        };
+        for (what, value) in [
+            ("username", credentials.username()),
+            ("password", credentials.password()),
+        ] {
+            if !(1..=usize::from(u8::MAX)).contains(&value.len()) {
+                return Err(KrafkaError::config(format!(
+                    "proxy {what} is {} bytes; SOCKS5 allows 1 to 255",
+                    value.len()
+                )));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -143,17 +164,13 @@ impl std::fmt::Debug for ProxyConfig {
 
 /// Credentials for SOCKS5 proxy authentication.
 ///
-/// Both fields are stored as [`zeroize::Zeroizing<String>`] so that the
-/// password (and username) are reliably scrubbed from memory when the struct
-/// drops or is cloned — including any intermediate copies produced by the
-/// SOCKS5 handshake path.
+/// Both fields, and the handshake message built from them, are scrubbed from
+/// memory on drop.
 #[derive(Clone, zeroize::ZeroizeOnDrop)]
 pub struct ProxyCredentials {
     /// Proxy username.
     username: zeroize::Zeroizing<String>,
-    /// Proxy password — stored as `Zeroizing<String>` so that any copy of this
-    /// field is also zeroed on drop, providing defense-in-depth beyond the
-    /// struct-level `ZeroizeOnDrop`.
+    /// Proxy password.
     password: zeroize::Zeroizing<String>,
 }
 
@@ -1917,17 +1934,8 @@ impl BrokerConnection {
             }
         }
 
-        // Shut the write half down *before* dropping it.
-        //
-        // For a plain TCP stream, dropping the half closes the socket and the
-        // peer sees FIN either way. For a **split TLS stream** it does not:
-        // the rustls session needs an explicit `shutdown()` to emit the
-        // `close_notify` alert and half-close the TCP connection underneath.
-        // Without it the broker logs an unclean truncation on every normal
-        // disconnect.
-        //
-        // Best-effort: the peer may already be gone, and a failure here has no
-        // bearing on the teardown that follows.
+        // Dropping a split TLS stream sends no `close_notify`, and the broker
+        // logs a truncation. Best effort: the peer may already be gone.
         let _ = writer.shutdown().await;
         drop(writer);
         reader_handle.abort();

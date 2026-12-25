@@ -319,7 +319,7 @@ table is edited by hand. Tracked against
 | Gzip | always | always | `flate2`; best ratio, slowest |
 | Snappy | always | always | `snap`, in snappy-java's stream format as the Java client writes it; raw snappy also decodes |
 | LZ4 | always | always | `lz4_flex`; fastest |
-| Zstd | `zstd` feature | always | Decoding is pure Rust (`zrip`); encoding compiles C zstd through `zstd-sys` |
+| Zstd | `zstd` feature | always | Decoding is pure Rust (`zrip-decode`); encoding compiles C zstd through `zstd-sys` |
 
 ### Protocol safety
 

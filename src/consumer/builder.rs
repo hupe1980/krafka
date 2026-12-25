@@ -17,7 +17,12 @@ use crate::error::Result;
 /// [`Kafka::consumer_without_group`](crate::Kafka::consumer_without_group),
 /// or from [`KafkaBuilder`](crate::KafkaBuilder) to validate offline or to
 /// build a consumer on its own connection.
+///
+/// Cloning copies every setting, credentials included, so one checked builder
+/// can build again after a failed connect. Clones share the
+/// rebalance listener, interceptor and deserializer instances.
 #[must_use = "builders do nothing until .build() is called"]
+#[derive(Clone)]
 pub struct ConsumerBuilder {
     connection: Connection,
     config: ConsumerConfig,

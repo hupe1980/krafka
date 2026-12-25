@@ -46,6 +46,7 @@ krafka/src/
 │   ├── connector.rs   # TCP, SOCKS5, TLS and SASL setup
 │   ├── happy_eyeballs.rs # RFC 8305 address racing
 │   ├── secure.rs      # SASL handshake
+│   ├── socks5.rs      # SOCKS5 proxy handshake
 │   ├── transport.rs   # Socket options
 │   └── pool.rs        # ConnectionPool, keyed by (address, ConnectionPurpose)
 ├── metadata.rs        # (private) ClusterMetadata: the cache and its single writer task

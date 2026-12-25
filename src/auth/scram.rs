@@ -263,18 +263,9 @@ impl ScramClient {
             )));
         }
 
-        // RFC 5802 §5.1: the server nonce is "the client nonce with the
-        // server nonce appended". Two things must hold:
-        //
-        // 1. it starts with our client nonce — proves the server saw
-        //    client-first and is not replaying another session; and
-        // 2. it is strictly longer — proves the server contributed entropy of
-        //    its own.
-        //
-        // Checking only (1) accepts `server_nonce == client_nonce`, i.e. a
-        // server that contributes nothing, which makes the combined nonce
-        // fully client-predictable and defeats the replay protection the
-        // nonce exists to provide.
+        // RFC 5802 §5.1: the server nonce is the client nonce with the server's
+        // own appended. The prefix proves this is not a replay of another
+        // session; the extra length proves the server added entropy.
         if !server_nonce.starts_with(&self.client_nonce) {
             self.state = ScramState::Failed;
             return Err(KrafkaError::auth(

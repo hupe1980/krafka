@@ -2043,17 +2043,9 @@ fn consumer_group_heartbeat(
             member.assignment_dirty = true;
         }
 
-        // What the coordinator believes the member holds only ever *grows*
-        // here; it shrinks solely when the member reports a smaller set.
-        //
-        // That asymmetry is the point. Granting a partition means the member
-        // will start consuming it, so the coordinator must count it as held
-        // immediately or it would hand the same partition to a second member.
-        // Revocation is the opposite: the coordinator has *asked* the member
-        // to let go, but until the member says it has, assuming so would
-        // release the partition to its new owner while the old one is still
-        // reading it — exactly the split-brain reconciliation exists to
-        // prevent.
+        // A grant counts as held at once, or a second member could get the same
+        // partition. A revocation counts only once the member reports the
+        // smaller set: until then it may still be reading.
         for (topic, partitions) in &granted {
             let held = member.owned.entry(topic.clone()).or_default();
             for p in partitions {

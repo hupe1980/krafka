@@ -391,6 +391,8 @@ impl TransportConfigBuilder {
     ///   header plus its smallest useful body.
     /// - `connections_max_idle` or `tls_reload_interval` is `Some(ZERO)` — a
     ///   zero-period background task is a busy loop, not a schedule.
+    /// - `proxy` carries a username or password SOCKS5 cannot: each is 1 to
+    ///   255 bytes.
     ///
     /// Values that are merely unusual (a very deep channel, a 1 GiB response
     /// ceiling) are accepted; the connection layer warns where it matters.
@@ -421,6 +423,9 @@ impl TransportConfigBuilder {
             return Err(KrafkaError::config(
                 "max_connections must be >= 1; pass None for unlimited",
             ));
+        }
+        if let Some(proxy) = &self.0.proxy {
+            proxy.validate()?;
         }
         Ok(self.0)
     }

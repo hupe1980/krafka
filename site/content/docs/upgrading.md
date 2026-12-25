@@ -1,5 +1,5 @@
 +++
-title = "Upgrading to 0.41"
+title = "Upgrading to 0.42"
 description = "Upgrade krafka release by release: Python config checks, typed authorized operations, admin lookups that never create Kafka topics and replaced Rust APIs."
 weight = 22
 
@@ -7,6 +7,11 @@ weight = 22
 slug_id = "upgrading"
 seo_title = "Upgrade krafka: Breaking Changes by Release"
 +++
+
+## From 0.41
+
+No code changes. An empty or over-255-byte SOCKS5 proxy username or password
+fails as `KrafkaError::Config` before connecting.
 
 ## From 0.40
 

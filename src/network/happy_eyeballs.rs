@@ -510,13 +510,10 @@ fn create_socket_raw(
 
     if let Some(interval) = tcp_keepalive {
         let sock_ref = socket2::SockRef::from(&socket);
-        // `with_time` (TCP_KEEPIDLE) only sets how long the connection may sit
-        // idle before the *first* probe. Without `with_interval`
-        // (TCP_KEEPINTVL) the spacing of subsequent probes falls back to the
-        // OS default — 75 s × 9 retries ≈ 11 more minutes on Linux before a
-        // half-open connection is detected, long after the configured idle
-        // window has elapsed. Probe at a quarter of the idle time (min 5 s) so
-        // detection completes on roughly the same timescale.
+        // `with_time` (TCP_KEEPIDLE) is the idle time before the first probe.
+        // Without an interval (TCP_KEEPINTVL) later probes use the OS default,
+        // about 11 more minutes on Linux, so probe at a quarter of the idle
+        // time.
         let probe_interval = (interval / 4).max(Duration::from_secs(5));
         #[allow(unused_mut)]
         let mut keepalive = socket2::TcpKeepalive::new().with_time(interval);
@@ -555,11 +552,8 @@ fn create_socket_raw(
             target_os = "windows",
         )))]
         let _ = probe_interval;
-        // NOTE: `TcpKeepalive::with_retries` (TCP_KEEPCNT) additionally
-        // requires socket2's `all` feature, which this crate does not enable,
-        // so the probe *count* still follows the OS default. With the interval
-        // set, that default (9 probes on Linux) detects a half-open connection
-        // in ~9 × probe_interval rather than ~11 minutes.
+        // The probe count (TCP_KEEPCNT) stays the OS default; setting it needs
+        // socket2's `all` feature.
         sock_ref
             .set_tcp_keepalive(&keepalive)
             .map_err(KrafkaError::network)?;

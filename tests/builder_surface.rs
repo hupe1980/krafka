@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krafka::admin::AdminClient;
-use krafka::consumer::{Consumer, ConsumerRecord};
-use krafka::producer::{Producer, TransactionalProducer};
-use krafka::share_consumer::ShareConsumer;
+use krafka::consumer::{Consumer, ConsumerBuilder, ConsumerRecord};
+use krafka::producer::{Producer, ProducerBuilder, TransactionalProducer};
+use krafka::share_consumer::{ShareConsumer, ShareConsumerBuilder};
 use krafka::{CloseOptions, Kafka, KafkaBuilder, Record};
 
 /// Every connection setting lives on [`KafkaBuilder`], and only there.
@@ -86,6 +86,9 @@ fn every_role_validates_offline_and_builds_from_the_kafka_builder() {
         make().consumer("group").validate()?;
         make().consumer_without_group().validate()?;
         make().share_consumer("group").validate()?;
+        let _: ProducerBuilder = make().producer().clone();
+        let _: ConsumerBuilder = make().consumer("group").clone();
+        let _: ShareConsumerBuilder = make().share_consumer("group").clone();
         let _: Producer = make().producer().build().await?;
         let _: TransactionalProducer = make().producer().build_transactional("tx").await?;
         let _: Consumer = make().consumer("group").build().await?;

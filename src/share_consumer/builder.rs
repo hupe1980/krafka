@@ -21,7 +21,12 @@ use crate::error::{KrafkaError, Result};
 /// with [`Kafka::share_consumer`](crate::Kafka::share_consumer), or with
 /// [`KafkaBuilder::share_consumer`](crate::KafkaBuilder::share_consumer) to
 /// validate offline or to build one on its own connection.
+///
+/// Cloning copies every setting, credentials included, so one checked builder
+/// can build again after a failed connect. Clones share the deserializer
+/// instances and the commit callback.
 #[must_use = "builders do nothing until .build() is called"]
+#[derive(Clone)]
 pub struct ShareConsumerBuilder {
     connection: Connection,
     config: ShareConsumerConfig,

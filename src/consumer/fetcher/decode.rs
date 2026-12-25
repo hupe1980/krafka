@@ -253,17 +253,9 @@ impl PartitionDecoder {
                     // incorrectly filtered.  The offset must still be advanced
                     // past them so that subsequent fetches do not re-process them.
                     if batch.attributes.is_control_batch {
-                        // Only an ABORT marker ends an aborted
-                        // transaction. Clearing on any control
-                        // batch (including COMMIT markers) meant
-                        // the client trusted the marker *type* it
-                        // never looked at, so a coordinator that
-                        // wrote a commit marker for a producer the
-                        // broker had listed as aborted would stop
-                        // the filter early and surface aborted
-                        // records to a `read_committed` consumer.
-                        // Mirrors the Java client's
-                        // `CompletedFetch.containsAbortMarker`.
+                        // Only an ABORT marker ends an aborted transaction,
+                        // as in the Java client: a COMMIT marker must not
+                        // surface aborted records to `read_committed`.
                         if control_batch_is_abort(&batch) {
                             self.aborted_producers.remove(&batch.producer_id);
                         }
@@ -295,15 +287,10 @@ impl PartitionDecoder {
                         continue;
                     }
 
-                    // The log cleaner keeps a batch's header (to preserve the
-                    // producer's last sequence number for idempotence) even after
-                    // compaction has removed every record it originally held.
-                    // Such a batch carries nothing to deliver, but the offset
-                    // range it spans is real and must still be skipped —
-                    // otherwise the position never leaves it and every subsequent
-                    // fetch re-reads the same empty batch forever. Worse, the
-                    // budget check below would read an empty batch as "budget
-                    // exhausted" and throw away every later batch in the response.
+                    // Compaction can remove every record and keep the batch's
+                    // header. Skip the offsets it spans, or every fetch
+                    // re-reads it; the budget check below would also take it
+                    // for an exhausted budget.
                     if batch.records.is_empty() {
                         advance_through_batch(
                             &mut outcome.last_offset,
@@ -369,16 +356,10 @@ impl PartitionDecoder {
                         break;
                     }
 
-                    // The batch was walked to its end, so the position moves to
-                    // the end of the *offset range* it spans — not merely past
-                    // its last surviving record. The two differ on compacted
-                    // topics: when the cleaner has removed a batch's trailing
-                    // records, `batch_end` reaches beyond the last record, and a
-                    // position parked between them re-fetches this same batch,
-                    // finds every record below the fetch offset, delivers
-                    // nothing, and never advances again. Mirrors the Java
-                    // client's `CompletedFetch.nextFetchOffset`, which jumps to
-                    // `batch.nextOffset()` once a batch is drained.
+                    // Move to the end of the offset range the batch spans, not
+                    // past its last record: compaction can remove trailing
+                    // records, and a position left between the two re-fetches
+                    // this batch forever.
                     advance_through_batch(
                         &mut outcome.last_offset,
                         &mut outcome.last_epoch,

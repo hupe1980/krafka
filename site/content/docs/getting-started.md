@@ -1,6 +1,6 @@
 +++
 title = "Getting Started"
-description = "Add krafka to a Tokio project, connect to Apache Kafka 3.9+, and send and receive your first records in Rust. No librdkafka, no C toolchain."
+description = "Add krafka to a Tokio project, connect to Apache Kafka 3.9+, and send and receive your first records in Rust. No librdkafka or OpenSSL."
 weight = 10
 
 [extra]
@@ -11,8 +11,8 @@ seo_title = "Getting Started with Kafka in Rust"
 To use Apache Kafka from Rust, add `krafka` and `tokio`, build a `Kafka`
 handle with `Kafka::builder("host:9092").connect()`, then create a producer
 with `kafka.producer().build()` and a consumer with
-`kafka.consumer("group").build()`. krafka is pure Rust: no librdkafka, no
-OpenSSL, no system libraries.
+`kafka.consumer("group").build()`. krafka is written in Rust and needs no
+librdkafka, OpenSSL or other system library.
 
 ## Quick start
 

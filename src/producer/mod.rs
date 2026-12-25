@@ -883,7 +883,12 @@ impl Drop for Producer {
 /// settings only. Obtain with [`Kafka::producer`], or with
 /// [`KafkaBuilder::producer`](crate::KafkaBuilder::producer) to validate
 /// offline or to build a producer on its own connection.
+///
+/// Cloning copies every setting, credentials included, so one checked builder
+/// can build again after a failed connect. Clones share the partitioner and
+/// interceptor instances.
 #[must_use = "builders do nothing until .build() is called"]
+#[derive(Clone)]
 pub struct ProducerBuilder {
     connection: Connection,
     config: ProducerConfig,

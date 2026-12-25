@@ -15,6 +15,7 @@ pub(crate) mod connector;
 mod happy_eyeballs;
 mod pool;
 mod secure;
+mod socks5;
 mod transport;
 
 pub use connection::{BrokerConnection, ConnectionConfig, DEFAULT_CONNECT_TIMEOUT, ProxyConfig};
