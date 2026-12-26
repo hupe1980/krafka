@@ -249,6 +249,9 @@ A background task heartbeats at the interval the coordinator returns.
   still sent.
 - **Leader moved** (`NOT_LEADER_OR_FOLLOWER` on a fetch): the partition backs
   off (100 ms doubling to 1 s) and fetching resumes on the new leader.
+- **Refused** (a missing ACL, an invalid request): `poll()`, `recv()` and the
+  stream return the broker's error, and the consumer keeps retrying with the
+  same backoff. It stays usable, and access granted later is picked up.
 
 ## Cancellation and wakeup
 

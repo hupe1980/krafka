@@ -21,6 +21,7 @@ use super::completed_fetch::CompletedFetch;
 use super::config::{AcknowledgementMode, ShareConsumerConfig};
 use super::membership::MemberState;
 use super::request_manager;
+use crate::consumer::refusal::is_refusal;
 use crate::consumer::{ConsumerRecord, TopicPartition};
 use crate::error::{KrafkaError, Result};
 use crate::metadata::ClusterMetadata;
@@ -82,8 +83,9 @@ pub(crate) struct State {
     pub book: AckBook,
     /// A `poll()` is waiting for records.
     pub fetch_wanted: bool,
-    /// An error to return from the next `poll()`, after the records that
-    /// preceded it were returned.
+    /// An error to return from the next `poll()`: a record that failed to
+    /// deserialize, after the records that preceded it were returned, or a
+    /// broker's refusal.
     pub deferred_error: Option<KrafkaError>,
     /// An error every `poll()` returns from now on.
     pub fatal: Option<KrafkaError>,
@@ -166,6 +168,21 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    /// Return `error` from the next `poll()` if retrying cannot repair it, and
+    /// return whether that is so. An error already waiting stays: a refusal
+    /// comes back with the next refused attempt.
+    pub(crate) fn defer_refusal(&self, error: &KrafkaError) -> bool {
+        if !is_refusal(error) {
+            return false;
+        }
+        self.state
+            .lock()
+            .deferred_error
+            .get_or_insert_with(|| error.clone());
+        self.records_ready.notify_waiters();
+        true
+    }
+
     /// How long an acknowledgement may be retried in the background.
     pub(crate) fn lock_timeout(&self) -> Duration {
         let ms = self.acquisition_lock_timeout_ms.load(Ordering::Relaxed);

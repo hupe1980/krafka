@@ -33,6 +33,7 @@ use super::session::{FINAL_EPOCH, SessionDelta, SessionPartition, ShareSession};
 use super::state::{Assigned, Backoff, Inner, NodeHandle};
 use crate::BrokerId;
 use crate::consumer::TopicPartition;
+use crate::consumer::refusal::Refusals;
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::metadata::BrokerInfo;
 use crate::network::BrokerConnection;
@@ -372,7 +373,10 @@ impl Manager {
 
     async fn fetch(&mut self, inner: &Arc<Inner>, plan: FetchPlan) {
         match self.send_fetch(inner, &plan).await {
-            Err(error) => self.on_failure(inner, &plan.acks, error, true),
+            Err(error) => {
+                inner.defer_refusal(&error);
+                self.on_failure(inner, &plan.acks, error, true);
+            }
             Ok(response) if !response.error_code.is_ok() => {
                 let error = KrafkaError::broker(
                     response.error_code,
@@ -380,6 +384,7 @@ impl Manager {
                         .error_message
                         .unwrap_or_else(|| "ShareFetch failed".to_string()),
                 );
+                inner.defer_refusal(&error);
                 self.on_failure(inner, &plan.acks, error, true);
             }
             Ok(response) => self.on_fetch(inner, plan, response).await,
@@ -407,6 +412,7 @@ impl Manager {
         let mut resolved = Vec::new();
         let mut moves = Vec::new();
         let mut arrived = false;
+        let mut refusals = Refusals::default();
         {
             let mut state = inner.state.lock();
             for topic in &response.responses {
@@ -448,7 +454,11 @@ impl Manager {
                         state.backoff.insert(tp.clone(), Backoff::after(previous));
                         if acks::is_leader_error(partition.error_code) {
                             moves.push((tp, partition.current_leader.clone()));
-                        } else {
+                        } else if !refusals.note_code(
+                            "ShareFetch",
+                            &(tp.topic.to_string(), tp.partition),
+                            partition.error_code,
+                        ) {
                             warn!(
                                 node,
                                 topic = &*tp.topic,
@@ -482,6 +492,9 @@ impl Manager {
         }
         if arrived {
             inner.records_ready.notify_waiters();
+        }
+        if let Err(error) = refusals.into_result() {
+            inner.defer_refusal(&error);
         }
         inner.report(&resolved);
         self.apply_moves(inner, moves, &response.node_endpoints)

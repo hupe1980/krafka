@@ -274,7 +274,6 @@ pub(crate) struct Batch {
     /// Some written attempt got no answer that proves it was not appended.
     pub(crate) maybe_appended: bool,
     pub(crate) attempts: u32,
-    pub(crate) split_depth: u8,
     /// Send this batch in a request of its own.
     pub(crate) alone: bool,
     pub(crate) last_error: Option<KrafkaError>,
@@ -296,7 +295,6 @@ impl Batch {
             written: false,
             maybe_appended: false,
             attempts: 0,
-            split_depth: 0,
             alone: false,
             last_error: None,
             load,
@@ -328,8 +326,16 @@ impl Batch {
         self.generation = self.generation.max(generation);
     }
 
-    /// Split into two unstamped batches, keeping the deadline. `None` for a
-    /// batch of one record.
+    /// Take the stamp back, so the batch gets a new one when it is drained.
+    /// Returns whether it had one.
+    pub(crate) fn unstamp(&mut self) -> bool {
+        self.encoded = None;
+        self.written = false;
+        self.stamp.take().is_some()
+    }
+
+    /// Split into two batches, keeping the deadline and each record's
+    /// sequence. `None` for a batch of one record.
     pub(crate) fn split(mut self) -> Option<(Self, Self)> {
         let count = self.records.len();
         if count < 2 {
@@ -342,25 +348,29 @@ impl Batch {
         let tail_records = records.split_off(mid);
         let (waiters, tail_waiters) = self.waiters.take().unwrap_or_default().split_off(mid);
         let ratio = |n: usize| self.bytes * n / count;
-        let half = |records: Vec<RecordData>, waiters: Waiters, bytes: usize| Self {
+        let half = |records: Vec<RecordData>, waiters, bytes, stamp| Self {
             records: Arc::new(records),
             waiters: Some(waiters),
             bytes,
             created: self.created,
             deadline: self.deadline,
             generation: self.generation,
-            stamp: None,
+            stamp,
             encoded: None,
             written: false,
-            maybe_appended: false,
+            maybe_appended: self.maybe_appended,
             attempts: 0,
-            split_depth: self.split_depth + 1,
             alone: false,
             last_error: None,
             load: self.load.clone(),
         };
-        let head = half(records, waiters, ratio(mid));
-        let tail = half(tail_records, tail_waiters, ratio(count - mid));
+        let head = half(records, waiters, ratio(mid), self.stamp);
+        let tail = half(
+            tail_records,
+            tail_waiters,
+            ratio(count - mid),
+            self.stamp.map(|stamp| stamp.after(mid)),
+        );
         Some((head, tail))
     }
 }

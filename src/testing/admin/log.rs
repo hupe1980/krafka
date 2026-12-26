@@ -8,7 +8,8 @@ use bytes::{Bytes, BytesMut};
 
 use super::Cx;
 use crate::error::{ErrorCode, Result};
-use crate::protocol::AclOperations;
+use crate::protocol::{AclOperation, AclOperations};
+use crate::testing::handlers::denied;
 use crate::testing::state::{PartitionState, ReassignmentState};
 
 /// Bytes reported as each fake log directory's capacity (1 TiB).
@@ -52,6 +53,9 @@ pub(super) fn offset_for_leader_epoch(
         for &(partition, current, requested) in partitions {
             let answer = match cx.leader_error(topic, partition) {
                 Some(code) => Err(code),
+                None if denied(cx.state, topic, AclOperation::Describe) => {
+                    Err(ErrorCode::TopicAuthorizationFailed)
+                }
                 None => match cx.state.partition(topic, partition) {
                     Some(p) if current >= 0 && current != p.leader_epoch => {
                         Err(if current < p.leader_epoch {

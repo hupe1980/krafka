@@ -38,7 +38,8 @@ impl Identity {
     }
 }
 
-/// The stamp a batch carries on the wire. Never changed once assigned.
+/// The stamp a batch carries on the wire: a sequence for each record. The
+/// halves of a split batch keep the sequences their records had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BatchIdentity {
     pub(crate) producer_id: i64,
@@ -71,6 +72,17 @@ impl PartitionSeq {
             epoch: identity.epoch,
             base_sequence,
             generation: identity.generation,
+        }
+    }
+}
+
+impl BatchIdentity {
+    /// The stamp of the records from `count` on, when the batch is split.
+    pub(crate) fn after(self, count: usize) -> Self {
+        let count = i32::try_from(count).unwrap_or(i32::MAX);
+        Self {
+            base_sequence: next_sequence(self.base_sequence, count),
+            ..self
         }
     }
 }
@@ -119,8 +131,8 @@ pub(crate) enum Action {
     /// Bump the epoch and send the batch again under a new stamp. Only for
     /// a rejection that proves the batch was not appended.
     Restamp,
-    /// Too large: split it in two and send the halves as new batches.
-    Split { bump: bool },
+    /// Too large: split it in two and send the halves under its stamp.
+    Split,
     /// Fail the batch's records with `failure`.
     Fail { failure: Failure, bump: bool },
     /// The producer cannot continue; fail this batch and every later send.
@@ -174,13 +186,7 @@ pub(crate) fn classify(ctx: Context, answer: PartitionAnswer) -> Action {
     match answer.code {
         E::None => Action::Ack { duplicate: false },
         E::DuplicateSequenceNumber if identity => Action::Ack { duplicate: true },
-        E::MessageTooLarge | E::RecordListTooLarge if ctx.record_count > 1 => {
-            if transactional {
-                fail(Failure::Broker)
-            } else {
-                Action::Split { bump }
-            }
-        }
+        E::MessageTooLarge | E::RecordListTooLarge if ctx.record_count > 1 => Action::Split,
         E::OutOfOrderSequenceNumber if identity => fail(Failure::OutOfOrder),
         E::UnknownProducerId if identity => {
             let retention_removed_it = ctx
@@ -298,22 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn too_large_splits_or_aborts() {
-        assert_eq!(
-            classify(ctx(IDEMPOTENT), answer(E::MessageTooLarge)),
-            Action::Split { bump: true }
-        );
-        assert_eq!(
-            classify(ctx(Mode::Plain), answer(E::RecordListTooLarge)),
-            Action::Split { bump: false }
-        );
-        assert!(matches!(
-            classify(ctx(TV1), answer(E::MessageTooLarge)),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
+    fn too_large_splits_until_one_record_is_left() {
+        for mode in [Mode::Plain, IDEMPOTENT, TV1, TV2] {
+            for code in [E::MessageTooLarge, E::RecordListTooLarge] {
+                assert_eq!(classify(ctx(mode), answer(code)), Action::Split);
             }
-        ));
+        }
+        for mode in [TV1, TV2] {
+            let single = Context {
+                record_count: 1,
+                ..ctx(mode)
+            };
+            assert_eq!(
+                classify(single, answer(E::MessageTooLarge)),
+                Action::Fail {
+                    failure: Failure::Abortable,
+                    bump: false
+                }
+            );
+        }
         let single = Context {
             record_count: 1,
             ..ctx(IDEMPOTENT)
@@ -513,6 +522,21 @@ mod tests {
             generation: 0,
         };
         assert!(last.bumped(1).is_none());
+    }
+
+    #[test]
+    fn a_split_stamp_continues_the_range() {
+        let stamp = BatchIdentity {
+            producer_id: 1,
+            epoch: 2,
+            base_sequence: i32::MAX - 1,
+            generation: 3,
+        };
+        let expected = BatchIdentity {
+            base_sequence: 1,
+            ..stamp
+        };
+        assert_eq!(stamp.after(3), expected, "the range wraps as Kafka's does");
     }
 
     #[test]

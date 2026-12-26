@@ -55,9 +55,6 @@ use crate::protocol::{
 /// broker only ever carries other partitions.
 pub(crate) const MAX_IN_FLIGHT_PER_BROKER: usize = 5;
 
-/// How often a batch may be halved after `MESSAGE_TOO_LARGE`.
-const MAX_SPLIT_DEPTH: u8 = 2;
-
 /// Commands drained per loop turn before the engine drains batches, so
 /// concurrent senders coalesce.
 const COMMANDS_PER_TURN: usize = 4096;
@@ -832,19 +829,7 @@ impl Engine {
                 if code != ErrorCode::None && !is_definitive_non_append(code) {
                     batch.maybe_appended = true;
                 }
-                let last_acked_offset = self.partitions.get(&key).and_then(|q| q.last_acked_offset);
-                let action = classify(
-                    Context {
-                        mode: self.mode,
-                        record_count: batch.len(),
-                        last_acked_offset,
-                        epoch_retry_used: self.epoch_retry_used,
-                    },
-                    PartitionAnswer {
-                        code,
-                        log_start_offset,
-                    },
-                );
+                let action = self.classify(&key, &batch, code, log_start_offset);
                 self.act(
                     key,
                     batch,
@@ -869,33 +854,33 @@ impl Engine {
                 }
             }
             BatchOutcome::TooLarge => {
-                let action = if batch.len() > 1 && !matches!(self.mode, Mode::Transactional { .. })
-                {
-                    Action::Split {
-                        bump: batch.stamp.is_some(),
-                    }
-                } else {
-                    Action::Fail {
-                        failure: if matches!(self.mode, Mode::Transactional { .. }) {
-                            Failure::Abortable
-                        } else {
-                            Failure::Broker
-                        },
-                        bump: matches!(self.mode, Mode::Idempotent),
-                    }
-                };
-                self.act(
-                    key,
-                    batch,
-                    action,
-                    ErrorCode::MessageTooLarge,
-                    -1,
-                    -1,
-                    now,
-                    expired,
-                );
+                let code = ErrorCode::MessageTooLarge;
+                let action = self.classify(&key, &batch, code, -1);
+                self.act(key, batch, action, code, -1, -1, now, expired);
             }
         }
+    }
+
+    /// What `code` means for `batch` of `key`.
+    fn classify(
+        &self,
+        key: &PartitionKey,
+        batch: &Batch,
+        code: ErrorCode,
+        log_start_offset: i64,
+    ) -> Action {
+        classify(
+            Context {
+                mode: self.mode,
+                record_count: batch.len(),
+                last_acked_offset: self.partitions.get(key).and_then(|q| q.last_acked_offset),
+                epoch_retry_used: self.epoch_retry_used,
+            },
+            PartitionAnswer {
+                code,
+                log_start_offset,
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -937,6 +922,9 @@ impl Engine {
                     );
                 }
                 self.unstamp(&mut batch);
+                // They are behind this batch, and the bump waits for every
+                // stamped one.
+                self.unstamp_queued(&key, |_| true);
                 self.bump_requested = true;
                 if let Some(queue) = self.partitions.get_mut(&key) {
                     queue.sealed.push_front(batch);
@@ -946,13 +934,13 @@ impl Engine {
                 let error = delivery_timeout(&batch, batch.maybe_appended);
                 self.fail(&key, batch, error);
             }
-            Action::Split { bump }
-                if !expired && batch.deadline > now && batch.split_depth < MAX_SPLIT_DEPTH =>
-            {
-                if bump {
-                    self.bump_requested = true;
+            Action::Split if !expired && batch.deadline > now => {
+                // The halves keep the sequences their records had, so nothing
+                // waits for a new epoch, and a broker that did write an
+                // earlier attempt refuses them instead of writing them twice.
+                if batch.stamp.is_some() {
+                    self.stamped_unresolved += 1;
                 }
-                self.unstamp(&mut batch);
                 warn!(
                     topic = &*key.0,
                     partition = key.1,
@@ -970,12 +958,12 @@ impl Engine {
                     None => unreachable_single_split(),
                 }
             }
-            Action::Split { .. } => {
+            Action::Split => {
                 let error = KrafkaError::broker(
                     code,
                     format!("batch for {}-{} is too large", key.0, key.1),
                 );
-                self.fail(&key, batch, error);
+                self.retry_or_fail(key, batch, error, now, expired);
             }
             Action::Fail { failure, .. } => {
                 let error = match failure {
@@ -1001,19 +989,24 @@ impl Engine {
                              or unclean leader election); failing the batch and bumping the epoch"
                         );
                         KrafkaError::out_of_order_sequence(
+                            code,
                             key.0.to_string(),
                             key.1,
                             format!(
                                 "{code:?}: an earlier batch of this producer is missing from the \
-                                 log; this batch was not written and the producer moved to a new \
-                                 epoch"
+                                 log; {} and the producer moved to a new epoch",
+                                if batch.maybe_appended {
+                                    "an unanswered attempt may have written this batch"
+                                } else {
+                                    "this batch was not written"
+                                }
                             ),
                         )
                     }
-                    Failure::Abortable => KrafkaError::transaction_abortable(format!(
-                        "produce to {}-{} failed with {code:?}",
-                        key.0, key.1
-                    )),
+                    Failure::Abortable => KrafkaError::transaction_refused(
+                        Some(code),
+                        format!("produce to {}-{} failed with {code:?}", key.0, key.1),
+                    ),
                 };
                 self.fail(&key, batch, error);
             }
@@ -1126,6 +1119,10 @@ impl Engine {
             self.stamped_unresolved = self.stamped_unresolved.saturating_sub(1);
             if matches!(self.mode, Mode::Idempotent) {
                 self.bump_requested = true;
+                // The other half of a split batch would leave a gap in the
+                // sequences; it takes new ones, unless an earlier attempt may
+                // have written it.
+                self.unstamp_queued(key, |batch| !batch.maybe_appended);
             }
         }
         if let Some(queue) = self.partitions.get_mut(key) {
@@ -1139,11 +1136,23 @@ impl Engine {
     }
 
     fn unstamp(&mut self, batch: &mut Batch) {
-        if batch.stamp.take().is_some() {
+        if batch.unstamp() {
             self.stamped_unresolved = self.stamped_unresolved.saturating_sub(1);
         }
-        batch.encoded = None;
-        batch.written = false;
+    }
+
+    /// Unstamp the queued batches of `key` that `which` selects. Only the
+    /// halves of split batches are stamped while queued behind another.
+    fn unstamp_queued(&mut self, key: &PartitionKey, which: impl Fn(&Batch) -> bool) {
+        let Some(queue) = self.partitions.get_mut(key) else {
+            return;
+        };
+        for batch in &mut queue.sealed {
+            if batch.stamp.is_some() && which(batch) {
+                batch.unstamp();
+                self.stamped_unresolved = self.stamped_unresolved.saturating_sub(1);
+            }
+        }
     }
 
     /// The producer can send nothing more.

@@ -37,10 +37,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use krafka::admin::{AdminClient, NewTopic};
+use krafka::admin::{
+    AclBinding, AclOperation, AclPermissionType, AclResourceType, AdminClient, NewTopic,
+};
 use krafka::auth::{AuthConfig, TlsConfig};
 use krafka::consumer::AutoOffsetReset;
-use krafka::error::KrafkaError;
+use krafka::error::{ErrorCode, KrafkaError};
 use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, WaitFor};
 use testcontainers::{ContainerAsync, Image, ImageExt, runners::AsyncRunner};
 
@@ -163,6 +165,13 @@ impl SaslKafka {
             ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
             ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
             ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
+            // Everything is allowed until a test sets ACLs on its own topic.
+            (
+                "KAFKA_AUTHORIZER_CLASS_NAME",
+                "org.apache.kafka.metadata.authorizer.StandardAuthorizer",
+            ),
+            ("KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND", "true"),
+            ("KAFKA_SUPER_USERS", "User:ANONYMOUS"),
             ("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR", "1"),
             (
                 "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR",
@@ -894,5 +903,133 @@ async fn broker_contract_sasl() {
             transport,
         ));
         broker_contract::check(builder, &format!("{image}:{tag}"), mode).await;
+    }
+}
+
+/// The broker's authorizer refuses a topic: `poll` returns the refusal,
+/// another topic keeps flowing, and the same consumer reads the topic once an
+/// ACL allows it. With `DESCRIBE` alone the fetch is refused, without it the
+/// topic's metadata, and either way the group exists.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_refused_topic_reaches_the_application() {
+    let broker = broker();
+    let bootstrap = address(&broker, Transport::SaslPlaintext);
+    let auth = || auth(&broker, Mechanism::Plain, Transport::SaslPlaintext);
+    let me = format!("User:{}", PLAIN_USER.0);
+    let admin = admin(bootstrap, auth()).await.unwrap();
+    let kafka = krafka::Kafka::builder(bootstrap)
+        .security(auth())
+        .connect()
+        .await
+        .unwrap();
+    let producer = kafka.producer().build().await.unwrap();
+
+    for (name, described) in [("fetch", true), ("metadata", false)] {
+        for grouped in [false, true] {
+            let context = format!("{name}, grouped: {grouped}");
+            let open = format!("acl-open-{name}-{grouped}");
+            let closed = format!("acl-closed-{name}-{grouped}");
+            let topics = [&open, &closed].map(|t| NewTopic::new(t, 1, 1).unwrap());
+            for (topic, created) in admin
+                .create_topics(topics, Default::default())
+                .await
+                .unwrap()
+            {
+                created.unwrap_or_else(|e| panic!("{topic}: {e}"));
+            }
+            for topic in [&open, &closed] {
+                for i in 0..3 {
+                    let _ = producer
+                        .send(krafka::Record::new(topic, format!("{i}")))
+                        .await
+                        .unwrap();
+                }
+            }
+            let grant = |principal: &str, operation| {
+                AclBinding::new(
+                    AclResourceType::Topic,
+                    closed.as_str(),
+                    principal,
+                    "*",
+                    operation,
+                    AclPermissionType::Allow,
+                )
+            };
+            let allow = |binding| {
+                let admin = &admin;
+                async move {
+                    for (_, result) in admin
+                        .create_acls(vec![binding], Default::default())
+                        .await
+                        .unwrap()
+                    {
+                        result.unwrap();
+                    }
+                }
+            };
+            // An ACL for anybody closes the topic to everybody else.
+            allow(if described {
+                grant(&me, AclOperation::Describe)
+            } else {
+                grant("User:nobody", AclOperation::Read)
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let kafka = krafka::Kafka::builder(bootstrap)
+                .security(auth())
+                .connect()
+                .await
+                .unwrap();
+            let builder = if grouped {
+                kafka.consumer(format!("acl-{name}"))
+            } else {
+                kafka.consumer_without_group()
+            };
+            let consumer = builder
+                .auto_offset_reset(AutoOffsetReset::Earliest)
+                .build()
+                .await
+                .unwrap();
+            consumer.subscribe([&open, &closed]).await.unwrap();
+
+            let (mut from_open, mut from_closed, mut refusals) = (0, 0, 0);
+            let mut allowed = false;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while (from_open, from_closed) != (3, 3) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{context}: {from_open} open, {from_closed} closed, {refusals} refusals"
+                );
+                match consumer.poll(Duration::from_millis(500)).await {
+                    Ok(records) => {
+                        for record in records {
+                            if *record.topic == *open {
+                                from_open += 1;
+                            } else {
+                                assert!(allowed, "{context}: read without access");
+                                from_closed += 1;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        assert_eq!(
+                            error.broker_code(),
+                            Some(ErrorCode::TopicAuthorizationFailed),
+                            "{context}: {error}"
+                        );
+                        assert!(error.to_string().contains(&closed), "{context}: {error}");
+                        refusals += 1;
+                    }
+                }
+                if refusals >= 2 && !allowed {
+                    allow(grant(&me, AclOperation::Read)).await;
+                    allowed = true;
+                }
+            }
+            assert!(refusals >= 2, "{context}");
+            consumer.close().await.unwrap();
+        }
     }
 }

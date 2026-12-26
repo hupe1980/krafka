@@ -250,7 +250,7 @@ cluster is refused with `INCONSISTENT_CLUSTER_ID`. With
        │                                   │ one batch per partition) ────► │
        │                                   │ ◄──────── per-partition answers│
   DeliveryHandle ◄──── outcome ─────────── │ ack / retry (same stamp) /     │
-                                           │ fail + epoch bump / split      │
+                                           │ split / fail + epoch bump      │
 ```
 
 The engine owns all send state (queues, producer identity, in-flight
@@ -313,10 +313,10 @@ pub enum KrafkaError {
     Config { message },                     // Configuration errors
     Closed { message },                     // The client was closed
     Fenced { message },                     // Another producer took over
-    TransactionAbortable { message },       // Abort the open transaction
+    TransactionAbortable { code, message }, // Abort the open transaction
     NoOffset { partitions },                // No offset and no reset policy
     UnknownTopic { topic },
-    OutOfOrderSequence { topic, partition, message },
+    OutOfOrderSequence { code, topic, partition, message },
     IllegalState { message },               // Call not valid in this state
     // … and Compression, Serialization, RecordDeserialization, Wakeup
 }

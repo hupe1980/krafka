@@ -231,6 +231,9 @@ pub enum KrafkaError {
     /// stays usable after `abort()`.
     #[error("transaction must be aborted: {}", printable(message))]
     TransactionAbortable {
+        /// The broker's refusal that ended the transaction; `None` when the
+        /// client ended it, for example after a delivery timeout.
+        code: Option<ErrorCode>,
         /// Human-readable detail.
         message: String,
     },
@@ -262,6 +265,8 @@ pub enum KrafkaError {
         printable(message)
     )]
     OutOfOrderSequence {
+        /// The broker's answer to the batch.
+        code: ErrorCode,
         /// Topic of the rejected batch.
         topic: String,
         /// Partition of the rejected batch.
@@ -453,10 +458,17 @@ impl KrafkaError {
         }
     }
 
-    /// Create a new transaction-abortable error.
+    /// Create a new transaction-abortable error without a broker code.
     #[cold]
     pub fn transaction_abortable(message: impl Into<String>) -> Self {
+        Self::transaction_refused(None, message)
+    }
+
+    /// A transaction-abortable error caused by the broker's `code`.
+    #[cold]
+    pub(crate) fn transaction_refused(code: Option<ErrorCode>, message: impl Into<String>) -> Self {
         Self::TransactionAbortable {
+            code,
             message: message.into(),
         }
     }
@@ -478,11 +490,13 @@ impl KrafkaError {
     /// Create a new out-of-order-sequence error.
     #[cold]
     pub fn out_of_order_sequence(
+        code: ErrorCode,
         topic: impl Into<String>,
         partition: crate::PartitionId,
         message: impl Into<String>,
     ) -> Self {
         Self::OutOfOrderSequence {
+            code,
             topic: topic.into(),
             partition,
             message: message.into(),
@@ -585,6 +599,28 @@ impl KrafkaError {
         )
     }
 
+    /// The Kafka error code behind this error, whichever variant carries it:
+    /// [`Broker`](Self::Broker),
+    /// [`TransactionAbortable`](Self::TransactionAbortable) or
+    /// [`OutOfOrderSequence`](Self::OutOfOrderSequence).
+    ///
+    /// ```
+    /// use krafka::error::{ErrorCode, KrafkaError};
+    ///
+    /// fn record_is_too_large(error: &KrafkaError) -> bool {
+    ///     error.broker_code() == Some(ErrorCode::MessageTooLarge)
+    /// }
+    /// # assert!(record_is_too_large(&KrafkaError::broker(ErrorCode::MessageTooLarge, "")));
+    /// ```
+    #[must_use]
+    pub fn broker_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Broker { code, .. } | Self::OutOfOrderSequence { code, .. } => Some(*code),
+            Self::TransactionAbortable { code, .. } => *code,
+            _ => None,
+        }
+    }
+
     /// Whether the same operation may succeed if tried again.
     ///
     /// True for network errors, timeouts, retriable broker codes and
@@ -670,15 +706,14 @@ impl KrafkaError {
     #[must_use]
     pub fn is_authorization_error(&self) -> bool {
         matches!(
-            self,
-            Self::Broker {
-                code: ErrorCode::TopicAuthorizationFailed
+            self.broker_code(),
+            Some(
+                ErrorCode::TopicAuthorizationFailed
                     | ErrorCode::GroupAuthorizationFailed
                     | ErrorCode::ClusterAuthorizationFailed
                     | ErrorCode::TransactionalIdAuthorizationFailed
-                    | ErrorCode::DelegationTokenAuthorizationFailed,
-                ..
-            }
+                    | ErrorCode::DelegationTokenAuthorizationFailed
+            )
         )
     }
 
@@ -1610,7 +1645,12 @@ mod tests {
             ),
             (KrafkaError::unknown_topic("t"), false, false, false),
             (
-                KrafkaError::out_of_order_sequence("t", 0, "x"),
+                KrafkaError::out_of_order_sequence(
+                    ErrorCode::OutOfOrderSequenceNumber,
+                    "t",
+                    0,
+                    "x",
+                ),
                 false,
                 false,
                 false,
@@ -1653,7 +1693,12 @@ mod tests {
             KrafkaError::transaction_abortable(text()),
             KrafkaError::no_offset(vec![(text(), 0)]),
             KrafkaError::unknown_topic(text()),
-            KrafkaError::out_of_order_sequence(text(), 0, text()),
+            KrafkaError::out_of_order_sequence(
+                ErrorCode::OutOfOrderSequenceNumber,
+                text(),
+                0,
+                text(),
+            ),
             KrafkaError::illegal_state(text()),
         ];
         for error in &errors {

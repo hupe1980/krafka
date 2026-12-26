@@ -23,6 +23,7 @@ use tracing::{debug, trace, warn};
 
 use crate::consumer::Consumer;
 use crate::consumer::fetch_session::FetchSessionClose;
+use crate::consumer::refusal::Refusals;
 use crate::consumer::state::{
     CompletedFetch, FetchTarget, OffsetReset, PartitionKey, SubscriptionKind,
 };
@@ -80,6 +81,8 @@ pub(super) struct FetchRound {
     pub(super) faults: Vec<FetchFault>,
     /// Partitions answered out of range while `auto_offset_reset` is `None`.
     pub(super) no_offset: Vec<PartitionKey>,
+    /// Partitions and requests the brokers refused.
+    pub(super) refusals: Refusals,
 }
 
 /// One partition of a fetch response, matched to the request it answers.
@@ -290,6 +293,7 @@ impl Consumer {
         let mut refresh = Vec::new();
         let mut fetched = Vec::new();
         let mut endpoints = Vec::new();
+        let mut refusals = Refusals::default();
         while let Some(result) = next {
             match result {
                 Ok((broker, targets, response)) => {
@@ -300,8 +304,10 @@ impl Consumer {
                             endpoints.extend(fetch.node_endpoints);
                         }
                         Err(e) => {
-                            self.metrics.record_error();
-                            warn!("Fetch from broker {broker} failed: {e}");
+                            if !refusals.note(&e) {
+                                self.metrics.record_error();
+                                warn!("Fetch from broker {broker} failed: {e}");
+                            }
                             let now = Instant::now();
                             let mut state = self.state.lock();
                             for target in targets {
@@ -345,7 +351,7 @@ impl Consumer {
             }
             next = pending.tasks.try_join_next();
         }
-        let round = self.apply_fetched(fetched, &endpoints, budget, &mut refresh);
+        let round = self.apply_fetched(fetched, &endpoints, budget, &mut refresh, refusals);
         self.repair_metadata(&mut pending, refresh);
         Ok(round)
     }
@@ -422,8 +428,12 @@ impl Consumer {
         endpoints: &[NodeEndpoint],
         mut budget: Option<usize>,
         refresh: &mut Vec<String>,
+        refusals: Refusals,
     ) -> FetchRound {
-        let mut round = FetchRound::default();
+        let mut round = FetchRound {
+            refusals,
+            ..FetchRound::default()
+        };
 
         // Decode outside the lock.
         let mut decoded: Vec<Decoded> = Vec::with_capacity(fetched.len());
@@ -569,7 +579,9 @@ impl Consumer {
                             }
                         }
                         code => {
-                            warn!(topic = &*key.0, partition = key.1, error = ?code, "fetch error");
+                            if !round.refusals.note_code("Fetch", key, code) {
+                                warn!(topic = &*key.0, partition = key.1, error = ?code, "fetch error");
+                            }
                             state.back_off(key, Some(p.target.version), now);
                         }
                     }

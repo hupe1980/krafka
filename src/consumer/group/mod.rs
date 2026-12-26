@@ -17,6 +17,7 @@ use std::time::Duration;
 use ahash::AHashMap as HashMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 pub(crate) use classic::warn_classic_protocol_deprecated;
@@ -25,6 +26,8 @@ use heartbeat::{HeartbeatCommand, HeartbeatController, PollTracker};
 use crate::PartitionId;
 use crate::client::GroupMembershipOperation;
 use crate::consumer::config::{GroupProtocol, PartitionAssignmentStrategy};
+use crate::consumer::refusal::is_refusal;
+use crate::consumer::state::next_backoff;
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::metadata::ClusterMetadata;
 use crate::network::{BrokerConnection, ConnectionPool};
@@ -152,6 +155,20 @@ fn first_unstable_offset(response: &OffsetFetchResponse) -> Option<(&str, Partit
     })
 }
 
+/// The partition counts a classic group's leader assigned from. Only the
+/// leader knows them, so only it can notice that a topic grew.
+#[derive(Debug)]
+struct LeaderView {
+    /// Every topic the group subscribes to; 0 for one without metadata.
+    partitions: std::collections::BTreeMap<String, usize>,
+    check_at: Instant,
+}
+
+/// What the coordinator answered for each partition with a committed offset
+/// or an error.
+pub(crate) type CommittedPositions =
+    HashMap<(String, PartitionId), Result<crate::consumer::CommittedPosition>>;
+
 /// Consumer group state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum GroupState {
@@ -250,8 +267,8 @@ pub(crate) struct GroupCoordinator {
     /// Time since the application last polled; read by whichever heartbeat
     /// task runs.
     poll_tracker: Arc<PollTracker>,
-    /// A non-retriable error the background heartbeat task observed, for the
-    /// next `poll()` to return.
+    /// An error of the background heartbeat task that retrying cannot repair,
+    /// for the next `poll()` to return.
     fatal_error: Arc<Mutex<Option<KrafkaError>>>,
     /// Set when the coordinator fenced this member or no longer knows it on a
     /// path the poll does not drive (an inline KIP-848 heartbeat): its
@@ -270,6 +287,11 @@ pub(crate) struct GroupCoordinator {
     /// round started before that discards its result.
     membership_epoch: AtomicU64,
     subscribed_topics: RwLock<Vec<String>>,
+    /// After a refused join: when the next one may start, and the wait that
+    /// led there.
+    join_pause: Mutex<Option<(Instant, Duration)>>,
+    /// What this member assigned from while it leads a classic group.
+    leader_view: Mutex<Option<LeaderView>>,
     /// The topics the coordinator was last told (classic `JoinGroup`, KIP-848
     /// full heartbeat). A subscription changed while that request was in
     /// flight differs from it, and `needs_rejoin` sends it again.
@@ -349,6 +371,8 @@ impl GroupCoordinator {
             heartbeat_epoch: Arc::new(AtomicU64::new(0)),
             membership_epoch: AtomicU64::new(0),
             subscribed_topics: RwLock::new(Vec::new()),
+            join_pause: Mutex::new(None),
+            leader_view: Mutex::new(None),
             joined_topics: RwLock::new(None),
             subscribed_regex: RwLock::new(None),
             sent_regex: Mutex::new(None),
@@ -681,6 +705,10 @@ impl GroupCoordinator {
             *current = sorted;
             changed
         };
+        if changed {
+            // The new topics may be allowed.
+            *self.join_pause.lock() = None;
+        }
         if changed && self.state() == GroupState::Stable {
             if self.is_consumer_protocol() {
                 // The next poll sends a full heartbeat with the new topics.
@@ -760,6 +788,26 @@ impl GroupCoordinator {
         )
     }
 
+    /// Record how a join ended. One the broker refused is followed by a pause
+    /// of 100 ms doubling to 30 s, so an application that polls on after the
+    /// error does not send a join per poll.
+    pub(crate) fn note_join(&self, error: Option<&KrafkaError>) {
+        let mut pause = self.join_pause.lock();
+        *pause = error.filter(|e| is_refusal(e)).map(|_| {
+            let wait = next_backoff(pause.map(|(_, wait)| wait));
+            (Instant::now() + wait, wait)
+        });
+    }
+
+    /// When the next join may start, if a refused one is still being waited
+    /// out.
+    pub(crate) fn join_paused_until(&self) -> Option<Instant> {
+        self.join_pause
+            .lock()
+            .map(|(until, _)| until)
+            .filter(|until| *until > Instant::now())
+    }
+
     /// The subscription changed while the last join was in flight: that join
     /// carried the old topics, so the coordinator must be told again.
     fn subscription_stale(&self) -> bool {
@@ -775,7 +823,13 @@ impl GroupCoordinator {
     /// heartbeat signalled, an expired poll interval, a fatal error, and with
     /// a subscription also an unresolved protocol, a join to start, finish or
     /// apply, or a stale subscription. Reads every flag without consuming one.
-    pub(crate) fn maintenance_due(&self, has_subscription: bool) -> bool {
+    ///
+    /// The clock is read only by a group leader, into `now`.
+    pub(crate) fn maintenance_due(
+        &self,
+        has_subscription: bool,
+        now: &mut Option<Instant>,
+    ) -> bool {
         if self.delivery_interrupted() || self.fatal_error.lock().is_some() {
             return true;
         }
@@ -793,6 +847,69 @@ impl GroupCoordinator {
             )
             || self.subscription_stale()
             || (protocol == GroupProtocol::Classic && self.subscribed_regex.read().is_some())
+            || self.leader_check_due(now)
+    }
+
+    /// Whether the leader of a classic group has to compare the partition
+    /// counts of the group's topics again.
+    fn leader_check_due(&self, now: &mut Option<Instant>) -> bool {
+        self.leader_view
+            .lock()
+            .as_ref()
+            .is_some_and(|view| view.check_at <= *now.get_or_insert_with(Instant::now))
+    }
+
+    /// The partition count of each of `topics`, 0 for one without metadata,
+    /// and when a leader that assigned from them looks again: after
+    /// `metadata_max_age`, or soon while a topic is missing.
+    fn view_partitions(&self, topics: impl IntoIterator<Item = String>) -> LeaderView {
+        let partitions: std::collections::BTreeMap<String, usize> = topics
+            .into_iter()
+            .map(|topic| {
+                let count = self.metadata.partition_count(&topic).unwrap_or(0);
+                (topic, count)
+            })
+            .collect();
+        let wait = if partitions.values().any(|count| *count == 0) {
+            crate::metadata::DEFAULT_RETRY_BACKOFF_MAX
+        } else {
+            self.metadata.max_age()
+        };
+        LeaderView {
+            partitions,
+            check_at: Instant::now() + wait,
+        }
+    }
+
+    /// As the leader of a stable classic group, ask for a rejoin when a topic
+    /// of the group gained or lost partitions, appeared or was deleted since
+    /// the last assignment. A KIP-848 coordinator does this itself.
+    pub(crate) async fn check_group_partitions(&self) {
+        if !self.leader_check_due(&mut None) || self.state() != GroupState::Stable {
+            return;
+        }
+        let topics: Vec<String> = match self.leader_view.lock().as_ref() {
+            Some(view) => view.partitions.keys().cloned().collect(),
+            None => return,
+        };
+        let names: Vec<&str> = topics.iter().map(String::as_str).collect();
+        let refreshed = self.metadata.refresh_for_topics(Some(&names)).await;
+        let current = self.view_partitions(topics);
+        let mut view = self.leader_view.lock();
+        let Some(view) = view.as_mut() else {
+            return;
+        };
+        if let Err(error) = refreshed {
+            debug!(group = %self.group_id, %error, "checking the group's topics failed");
+            view.check_at = Instant::now() + crate::metadata::DEFAULT_RETRY_BACKOFF_MAX;
+            return;
+        }
+        view.check_at = current.check_at;
+        if view.partitions != current.partitions {
+            info!(group = %self.group_id, "the partitions of the group's topics changed; rejoining");
+            view.partitions = current.partitions;
+            self.request_rejoin("the partitions of a subscribed topic changed");
+        }
     }
 
     /// Record the partitions the consumer owns, for the next JoinGroup.
@@ -1216,10 +1333,13 @@ impl GroupCoordinator {
     /// coordinator answers `UNSTABLE_OFFSET_COMMIT` while a transaction that
     /// staged an offset is unresolved. That is a wait, retried here with a
     /// jittered backoff and a bounded budget.
+    ///
+    /// A partition the group never committed is absent; one the coordinator
+    /// answered with an error carries it, so the two cannot be confused.
     pub(crate) async fn fetch_committed_offsets(
         &self,
         partitions: &HashMap<String, Vec<PartitionId>>,
-    ) -> Result<HashMap<(String, PartitionId), crate::consumer::CommittedPosition>> {
+    ) -> Result<CommittedPositions> {
         let backoff = crate::util::BackoffPolicy::default();
         let mut last_error = None;
 
@@ -1259,7 +1379,7 @@ impl GroupCoordinator {
     async fn fetch_committed_offsets_once(
         &self,
         partitions: &HashMap<String, Vec<PartitionId>>,
-    ) -> Result<HashMap<(String, PartitionId), crate::consumer::CommittedPosition>> {
+    ) -> Result<CommittedPositions> {
         if partitions.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1376,15 +1496,21 @@ impl GroupCoordinator {
         let mut result = HashMap::new();
         for topic in &offset_response.topics {
             for partition in &topic.partitions {
-                if partition.error_code.is_ok() && partition.committed_offset >= 0 {
-                    result.insert(
-                        (topic.name.clone(), partition.partition_index),
-                        crate::consumer::CommittedPosition {
-                            offset: partition.committed_offset,
-                            leader_epoch: partition.committed_leader_epoch,
-                        },
-                    );
-                }
+                let index = partition.partition_index;
+                let position = if !partition.error_code.is_ok() {
+                    Err(KrafkaError::broker(
+                        partition.error_code,
+                        format!("OffsetFetch refused for {}-{index}", topic.name),
+                    ))
+                } else if partition.committed_offset >= 0 {
+                    Ok(crate::consumer::CommittedPosition {
+                        offset: partition.committed_offset,
+                        leader_epoch: partition.committed_leader_epoch,
+                    })
+                } else {
+                    continue;
+                };
+                result.insert((topic.name.clone(), index), position);
             }
         }
         Ok(result)

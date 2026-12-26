@@ -73,17 +73,17 @@ services.
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
 |---|---|---|---|---|---|---|---|---|
-| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
-| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
-| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
-| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-20 |
-| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-20 |
-| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-20 |
-| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
-| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
-| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-20 |
-| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-20 |
-| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-20 |
+| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
+| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
+| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
+| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-26 |
+| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
+| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
 <!-- broker-evidence:end -->
 
 `just broker-record` refreshes the evidence with Docker; `just claims-check`

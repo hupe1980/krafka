@@ -37,6 +37,7 @@ mod offsets;
 mod pattern;
 mod rebalance;
 mod record;
+pub(crate) mod refusal;
 mod state;
 mod stream;
 mod tracker;
@@ -648,7 +649,8 @@ impl Consumer {
     }
 
     /// [`offsets_for_times`](Self::offsets_for_times) for every partition of
-    /// one topic, after refreshing its metadata.
+    /// one topic. The partitions are read from the cluster, not from the
+    /// metadata cache, so ones added a moment ago are included.
     ///
     /// # Errors
     ///
@@ -659,7 +661,7 @@ impl Consumer {
         timestamp: i64,
     ) -> Result<StdHashMap<PartitionId, Result<Offset>>> {
         validate_topic_name(topic)?;
-        self.metadata.refresh_for_topics(Some(&[topic])).await?;
+        self.metadata.force_refresh(Some(&[topic])).await?;
         let info = self
             .metadata
             .topic(topic)
@@ -692,13 +694,16 @@ impl Consumer {
         Ok((low?, high?))
     }
 
-    /// A snapshot of cluster metadata. With `Some(topic)` the topic is
-    /// refreshed first. `None` returns the shared cache, initially empty of
-    /// topics. Use the admin client's `list_topics` for full discovery.
+    /// A snapshot of cluster metadata.
+    ///
+    /// `Some(topic)` asks the cluster about that topic, whatever its cached
+    /// age, so partitions added a moment ago are included. `None` returns the
+    /// shared cache without a request; it is empty of topics until the client
+    /// uses one. Use the admin client's `list_topics` for full discovery.
     pub async fn fetch_metadata(&self, topic: Option<&str>) -> Result<FetchMetadataResult> {
         if let Some(name) = topic {
             validate_topic_name(name)?;
-            self.metadata.refresh_for_topics(Some(&[name])).await?;
+            self.metadata.force_refresh(Some(&[name])).await?;
         }
         let topics = match topic {
             Some(name) => self.metadata.topic(name).into_iter().collect(),
@@ -821,8 +826,17 @@ impl Consumer {
             if self.delivery_interrupted() {
                 break;
             }
-            self.update_positions(None).await?;
-            self.validate_positions().await;
+            // Found by the heartbeat task while this poll was parked.
+            if let Some(error) = self
+                .group_coordinator
+                .as_ref()
+                .and_then(|group| group.take_fatal_error())
+            {
+                return Err(error);
+            }
+            self.returned(self.check_topic_refusals(deadline).await)?;
+            self.returned(self.update_positions(None).await)?;
+            self.returned(self.validate_positions().await)?;
 
             let buffered = self.state.lock().buffered_count();
             let cap = self.config.max_buffered_records;
@@ -853,6 +867,9 @@ impl Consumer {
                 }
                 other => other?,
             };
+            // First: the errors below repeat on every poll until they are
+            // resolved, a refusal only after its backoff.
+            self.returned(round.refusals.into_result())?;
             if !round.no_offset.is_empty() {
                 return Err(KrafkaError::no_offset(round.no_offset));
             }
@@ -869,6 +886,11 @@ impl Consumer {
         }
         self.metrics.empty_polls.inc();
         Ok(Vec::new())
+    }
+
+    /// Count an error `poll` is about to return.
+    fn returned(&self, result: Result<()>) -> Result<()> {
+        result.inspect_err(|_| self.metrics.record_error())
     }
 
     /// Whether `recv` may hand out the next buffered record without the full
@@ -914,7 +936,7 @@ impl Consumer {
             && self
                 .group_coordinator
                 .as_ref()
-                .is_none_or(|group| !group.maintenance_due(state.has_subscription()))
+                .is_none_or(|group| !group.maintenance_due(state.has_subscription(), now))
     }
 
     /// A fast-path `recv` counts as a poll for `max_poll_interval`, at the
@@ -1481,6 +1503,8 @@ impl Consumer {
     ///
     /// # Errors
     ///
+    /// The broker's error if it refuses any of the partitions.
+    ///
     /// [`KrafkaError::IllegalState`] without a `group_id`.
     pub async fn committed(
         &self,
@@ -1506,11 +1530,12 @@ impl Consumer {
                 .or_default()
                 .push(*partition);
         }
-        Ok(coordinator
+        coordinator
             .fetch_committed_offsets(&by_topic)
             .await?
             .into_iter()
-            .collect())
+            .map(|(key, position)| Ok((key, position?)))
+            .collect()
     }
 
     /// Interrupt a [`poll`](Self::poll) / [`recv`](Self::recv) from another

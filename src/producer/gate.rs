@@ -181,9 +181,12 @@ impl TxnGate {
 }
 
 fn abortable(operation: &str, failed: &KrafkaError) -> KrafkaError {
-    KrafkaError::transaction_abortable(format!(
-        "cannot {operation}: a send in this transaction failed ({failed}); abort the transaction"
-    ))
+    KrafkaError::transaction_refused(
+        failed.broker_code(),
+        format!(
+            "cannot {operation}: a send in this transaction failed ({failed}); abort the transaction"
+        ),
+    )
 }
 
 /// One admitted send's place in the transaction's pending count.

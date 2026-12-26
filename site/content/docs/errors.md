@@ -45,12 +45,12 @@ pub enum KrafkaError {
     /// Another producer took over this identity. Fatal.
     Fenced { message: String },
     /// The open transaction must be aborted.
-    TransactionAbortable { message: String },
+    TransactionAbortable { code: Option<ErrorCode>, message: String },
     /// No committed offset and no reset policy.
     NoOffset { partitions: Vec<(String, i32)> },
     UnknownTopic { topic: String },
     /// The broker rejected a batch's sequence number.
-    OutOfOrderSequence { topic: String, partition: i32, message: String },
+    OutOfOrderSequence { code: ErrorCode, topic: String, partition: i32, message: String },
     /// A call that is not valid in the client's current state.
     IllegalState { message: String },
 }
@@ -72,7 +72,7 @@ forge a log line or drive a terminal.
 | `Auth` | SASL failed, a certificate was rejected, the identity provider refused the credential | fatal |
 | `Closed` | A call on a client (or a part it needs) that has been closed; records still unresolved when `close_with` times out | fatal |
 | `Fenced` | Another producer with the same transactional id, or the same idempotent identity, took over | fatal |
-| `TransactionAbortable` | A send or `send_offsets` of the open transaction failed; `commit()` and later sends refuse with it, and `abort()` fails the records it drops with it | requires abort |
+| `TransactionAbortable` | A send or `send_offsets` of the open transaction failed; `commit()` and later sends refuse with it, and `abort()` fails the records it drops with it. `code` is the broker's refusal, if one caused it | requires abort |
 | `DeliveryTimeout { possibly_written }` | A record was not acknowledged within `delivery_timeout`; `possibly_written` says whether the broker may hold it | — |
 | `OutOfOrderSequence` | The broker lost an earlier batch of an idempotent producer's partition; the batch fails and the producer continues on a new epoch | — |
 | `NoOffset` | `auto_offset_reset(AutoOffsetReset::None)` and a partition has no committed offset; `seek_to_timestamp` past the newest record | — |
@@ -101,6 +101,25 @@ Use these predicates to classify a failure without parsing its message.
 `requires_abort()` and `is_fatal()` are never both true. A connection reset
 during a TLS handshake is `Network` (retriable); a certificate the client or
 broker rejects is `Auth` (fatal).
+
+`broker_code()` returns the Kafka error code whichever variant carries it:
+`Broker`, `TransactionAbortable` or `OutOfOrderSequence`. After an abort it says
+what to do with the transaction's records:
+
+```rust,compile
+use krafka::error::{ErrorCode, KrafkaError};
+
+enum Next { Repeat, SetAside, Stop }
+
+fn after_abort(error: &KrafkaError) -> Next {
+    match error.broker_code() {
+        // One record is larger than the topic accepts, or invalid.
+        Some(ErrorCode::MessageTooLarge | ErrorCode::InvalidRecord) => Next::SetAside,
+        _ if error.is_authorization_error() => Next::Stop, // an ACL is missing
+        _ => Next::Repeat,
+    }
+}
+```
 
 ## Authentication and renewal
 
@@ -329,8 +348,8 @@ async fn send_critical_message(producer: &Producer, record: Record) -> krafka::R
             println!("Message sent to {}:{}", metadata.partition, metadata.offset);
             Ok(())
         }
-        Err(KrafkaError::Broker { code: ErrorCode::MessageTooLarge, .. }) => {
-            // The record is larger than the topic accepts; resending cannot help.
+        Err(e) if e.broker_code() == Some(ErrorCode::MessageTooLarge) => {
+            // This one record is larger than the topic accepts; resending cannot help.
             Err(KrafkaError::config("record exceeds the topic's max.message.bytes"))
         }
         Err(e @ KrafkaError::DeliveryTimeout { possibly_written: true, .. }) => {

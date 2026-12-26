@@ -76,6 +76,14 @@ q = "Can a Rust Kafka client check certificate revocation lists (CRLs)?"
 a = "Yes. Pass your CA's lists to `TlsConfig::with_crl`, or set `ssl.crl.location`. krafka refuses a revoked broker certificate, and a missing or expired list, and reloads lists without a restart. See [certificate revocation](https://hupe1980.github.io/krafka/docs/authentication/#certificate-revocation)."
 
 [[extra.faq]]
+q = "Why does my Kafka consumer receive no records and no error?"
+a = "Usually the group starts at the end of the log, has already committed past the records, or subscribes to a topic that does not exist. A missing ACL is not silent in krafka: `poll()` and `recv()` return an error that names the topic. See [troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/#the-consumer-receives-nothing)."
+
+[[extra.faq]]
+q = "How do I fix MESSAGE_TOO_LARGE in a Kafka producer?"
+a = "krafka splits a batch the broker refuses as too large until each part fits, also inside a transaction. The error reaches you only when a single record exceeds the topic's `max.message.bytes`: raise that limit, compress the record or store the payload elsewhere."
+
+[[extra.faq]]
 q = "Does krafka support exactly-once processing?"
 a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
 

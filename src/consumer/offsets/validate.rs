@@ -8,6 +8,7 @@ use tracing::{debug, warn};
 
 use super::reset::needs_metadata_refresh;
 use crate::consumer::Consumer;
+use crate::consumer::refusal::Refusals;
 use crate::consumer::state::PartitionKey;
 use crate::error::{KrafkaError, Result};
 use crate::protocol::{
@@ -40,10 +41,14 @@ impl Consumer {
     /// as a failed attempt and backs the partition off; a fenced or unknown
     /// epoch also forces a metadata refresh. A transport failure leaves the
     /// partition unvalidated for the next poll without blocking its fetch.
-    pub(in crate::consumer) async fn validate_positions(&self) {
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a partition whose position the leader will not check.
+    pub(in crate::consumer) async fn validate_positions(&self) -> Result<()> {
         let pending = self.state.lock().unvalidated(Instant::now());
         if pending.is_empty() {
-            return;
+            return Ok(());
         }
         let results = futures::future::join_all(
             pending
@@ -53,6 +58,7 @@ impl Consumer {
         .await;
 
         let mut refresh: Vec<String> = Vec::new();
+        let mut refusals = Refusals::default();
         {
             let now = Instant::now();
             let mut state = self.state.lock();
@@ -83,6 +89,7 @@ impl Consumer {
                             refresh.push(key.0.clone());
                         }
                         state.back_off(&key, Some(version), now);
+                        refusals.note_code("OffsetForLeaderEpoch", &key, code);
                     }
                     Err(e) => {
                         debug!(
@@ -101,6 +108,7 @@ impl Consumer {
             }
         }
         self.update_gauges();
+        refusals.into_result()
     }
 
     /// Ask the leader where the epoch of the position ends.

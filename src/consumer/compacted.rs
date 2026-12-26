@@ -1384,13 +1384,9 @@ impl CompactedTopicConsumer {
             .build()
             .await?;
 
-        // Refresh metadata to get the latest partition count for the topic.
-        // Consumer::build() fetches an initial snapshot, but it may already
-        // be slightly stale if the topic was recently expanded.
-        consumer
-            .metadata
-            .refresh_for_topics(Some(&[&topic]))
-            .await?;
+        // From the cluster, not the cache: a handle that knew the topic
+        // before it grew would read only some of its partitions.
+        consumer.metadata.force_refresh(Some(&[&topic])).await?;
 
         let partition_count = consumer.metadata.partition_count(&topic).ok_or_else(|| {
             KrafkaError::config(format!("topic '{topic}' not found in cluster metadata"))

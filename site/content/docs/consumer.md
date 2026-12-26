@@ -333,7 +333,8 @@ The level applies to fetches, offset resolution (`ListOffsets`) and lag.
 
 `connect()` discovers brokers without loading topics. `fetch_metadata(None)`
 returns a snapshot of the shared handle’s cache, which starts with no topics.
-Use `fetch_metadata(Some("orders"))` for one topic or `admin().list_topics(...)`
+`fetch_metadata(Some("orders"))` asks the cluster about one topic, whatever is
+cached; use `admin().list_topics(...)`
 for topic names. Listings and local patterns transfer the full catalog.
 Listings cache no routes and local patterns cache only matches. A broker-side
 pattern avoids the scan by looking up assigned topic IDs.
@@ -395,6 +396,9 @@ ones, `on_partitions_assigned`.
   Moving partitions are withheld in the first round and assigned in a follow-up
   round on a later `poll()`; the background task heartbeats and runs the first
   round, so a busy member keeps consuming what it retains.
+- **Added partitions** are picked up without a restart. A KIP-848 coordinator
+  assigns them; in a classic group the leader compares the partition counts
+  every `metadata_max_age` (default 5 minutes) and rejoins when one changed.
 - `on_partitions_assigned` receives only the **newly added** partitions, as in
   Java; call `consumer.assignment()` for the full set.
 
@@ -683,6 +687,19 @@ a leave-group error after the local state has been cleared.
 
 `poll()` returns an empty `Vec` when its timeout elapses with no records; a
 timeout is not an error.
+
+Transient errors are retried inside the consumer. `poll()`, `recv()` and the
+stream return what retrying cannot repair, such as a missing ACL
+(`is_authorization_error()`) or an invalid topic, naming the topic or partition:
+
+- The consumer stays usable. Other partitions keep flowing when you poll on,
+  and access granted later is picked up without a restart.
+- The refused request is repeated after 100 ms, doubling to 30 s, and each
+  refused attempt is returned once.
+- A committed offset that cannot be read is never replaced by
+  `auto_offset_reset`; the partition waits until the lookup succeeds.
+- A KIP-848 coordinator refuses the whole subscription while the client may not
+  describe one of its topics.
 
 ```rust,compile
 use krafka::consumer::Consumer;

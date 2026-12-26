@@ -26,8 +26,8 @@ For Python asyncio, install [krafka from PyPI](https://pypi.org/project/krafka/)
   retry cannot reorder a partition, and `DeliveryTimeout { possibly_written }`
   says whether a timed-out record may be in the log.
 - **Outages retry, refusals stop.** A broker, DNS or identity-provider outage
-  is retried inside the client, and a refused credential fails at once;
-  `is_retriable()` and `is_fatal()` tell the two apart.
+  is retried inside the client. A refused credential or a missing ACL reaches
+  your code as an error with the broker's code, never as an idle topic.
 - **On-demand, read-only metadata.** Connecting discovers brokers. Listing
   topics skips the partition cache, and admin lookups never create a topic.
 - **Independent fetches.** `poll()` and `recv()` return ready records while

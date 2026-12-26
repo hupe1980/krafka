@@ -24,11 +24,11 @@
 - [Production checklist](https://hupe1980.github.io/krafka/docs/production/): what to decide before going live
 - [Metrics](https://hupe1980.github.io/krafka/docs/metrics/): Prometheus, health probes, tracing spans and KIP-714
 - [Testing](https://hupe1980.github.io/krafka/docs/testing/): the in-process fake broker and testcontainers
-- [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/): symptoms, causes and fixes
-- [Errors](https://hupe1980.github.io/krafka/docs/errors/): error kinds and what to retry
+- [Troubleshooting](https://hupe1980.github.io/krafka/docs/troubleshooting/): symptoms, causes and fixes, such as a consumer that receives nothing
+- [Errors](https://hupe1980.github.io/krafka/docs/errors/): error kinds, broker error codes, what to retry and what to do after an abort
 - [Protocol support](https://hupe1980.github.io/krafka/docs/protocol/): APIs, versions, KIPs and tested brokers
 
 ## Optional
 
-- [Upgrading](https://hupe1980.github.io/krafka/docs/upgrading/): breaking changes per release
+- [Upgrading](https://hupe1980.github.io/krafka/docs/upgrading/): migration steps from the previous release
 - [Performance](https://hupe1980.github.io/krafka/docs/performance/), [Architecture](https://hupe1980.github.io/krafka/docs/architecture/), [Project and support](https://hupe1980.github.io/krafka/docs/governance/)

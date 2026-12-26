@@ -1622,6 +1622,11 @@ impl ClusterMetadata {
         self.inner.cache.load().topic_errors.get(topic).copied()
     }
 
+    /// Whether the broker reported an error for any topic.
+    pub(crate) fn has_topic_errors(&self) -> bool {
+        !self.inner.cache.load().topic_errors.is_empty()
+    }
+
     /// Mark `topic` as in use, resetting its idle timer.
     ///
     /// Every accessor that resolves a topic does this already. A topic that

@@ -5014,3 +5014,120 @@ async fn test_join_and_leave_reasons_reach_the_broker() {
         );
     }
 }
+
+/// A 256 KB batch on a topic that takes 20 KB, inside a transaction: the
+/// halves continue the batch's sequences, so the broker appends each record
+/// once, in order, and the transaction commits.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_transaction_splits_a_batch_over_the_topic_limit() {
+    let bootstrap = kafka();
+    let topic = "txn-split";
+    create_topic_with_configs(&bootstrap, topic, 1, &[("max.message.bytes", "20000")]).await;
+    let kafka = krafka::Kafka::builder(&bootstrap).connect().await.unwrap();
+    let producer = kafka
+        .producer()
+        .batch_size(1 << 20)
+        .linger(Duration::from_millis(500))
+        .build_transactional("txn-split")
+        .await
+        .unwrap();
+    let value = |i: usize| format!("{i:04}-{}", "x".repeat(1000));
+    for round in 0..2 {
+        producer.begin().unwrap();
+        let mut sends = Vec::new();
+        for i in 0..256 {
+            let record = krafka::Record::new(topic, value(round * 256 + i));
+            sends.push(producer.enqueue(record).await.unwrap());
+        }
+        for send in sends {
+            let _ = send.await.unwrap();
+        }
+        producer.commit().await.unwrap();
+    }
+
+    // One record over the limit still ends the transaction, and says why.
+    producer.begin().unwrap();
+    let error = producer
+        .send(krafka::Record::new(topic, "y".repeat(30_000)))
+        .await
+        .unwrap_err();
+    assert!(error.requires_abort(), "{error}");
+    assert_eq!(
+        error.broker_code(),
+        Some(krafka::error::ErrorCode::MessageTooLarge)
+    );
+    producer.abort().await.unwrap();
+
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
+        .isolation_level(krafka::consumer::IsolationLevel::ReadCommitted)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign(topic, vec![0]).await.unwrap();
+    let records = poll_for_records(&consumer, 512, Duration::from_secs(1), 20).await;
+    let read: Vec<String> = records
+        .iter()
+        .map(|r| r.value_str().unwrap().to_string())
+        .collect();
+    assert_eq!(read, (0..512).map(value).collect::<Vec<_>>());
+}
+
+/// The leader of a running classic group of two notices added partitions,
+/// and the group shares them.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_classic_group_reads_added_partitions() {
+    use krafka::consumer::GroupProtocol;
+
+    let bootstrap = kafka();
+    let topic = "group-growth";
+    create_topic(&bootstrap, topic, 2).await;
+    let kafka = krafka::Kafka::builder(&bootstrap)
+        .metadata_max_age(Duration::from_secs(1))
+        .connect()
+        .await
+        .unwrap();
+    let mut members = Vec::new();
+    for _ in 0..2 {
+        let consumer = kafka
+            .consumer("group-growth")
+            .group_protocol(GroupProtocol::Classic)
+            .heartbeat_interval(Duration::from_millis(500))
+            .build()
+            .await
+            .unwrap();
+        consumer.subscribe([topic]).await.unwrap();
+        members.push(consumer);
+    }
+    for (partitions, each) in [(2, 1), (6, 3)] {
+        if partitions > 2 {
+            kafka
+                .admin()
+                .create_partitions([(topic, partitions)], Default::default())
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let polls = members.iter().map(|m| m.poll(Duration::from_millis(500)));
+            for polled in futures::future::join_all(polls).await {
+                polled.unwrap();
+            }
+            let mut counts = Vec::new();
+            for member in &members {
+                let assigned = member.assignment().await;
+                counts.push(assigned.get(topic).map_or(0, Vec::len));
+            }
+            if counts == [each, each] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{counts:?} of {partitions} partitions"
+            );
+        }
+    }
+}

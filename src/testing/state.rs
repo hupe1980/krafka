@@ -545,9 +545,8 @@ pub struct TopicState {
     pub partitions: Vec<PartitionState>,
     /// Topic config overrides; unset keys take their defaults.
     pub configs: BTreeMap<String, String>,
-    /// What the broker reports as the client's operations on the topic;
-    /// `None` omits them. Without `Describe` the topic is refused with
-    /// `TOPIC_AUTHORIZATION_FAILED`, as Kafka's authorizer does.
+    /// The client's operations on the topic, reported and enforced; `None`
+    /// reports none and allows all.
     pub authorized_operations: Option<AclOperations>,
 }
 
@@ -567,8 +566,21 @@ impl TopicState {
 
     /// Whether the client may describe the topic.
     pub(crate) fn describable(&self) -> bool {
+        self.allows(AclOperation::Describe)
+    }
+
+    /// Whether the client may perform `operation` on the topic.
+    pub(crate) fn allows(&self, operation: AclOperation) -> bool {
         self.authorized_operations
-            .is_none_or(|ops| ops.contains(AclOperation::Describe))
+            .is_none_or(|ops| ops.contains(operation))
+    }
+
+    /// The topic's `max.message.bytes`, or Kafka's default.
+    pub(crate) fn max_message_bytes(&self) -> usize {
+        self.configs
+            .get("max.message.bytes")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_048_588)
     }
 }
 

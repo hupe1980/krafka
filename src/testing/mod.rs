@@ -1122,12 +1122,26 @@ impl FakeBroker {
         self.with_state(|s| s.create_topic(name, partitions))
     }
 
-    /// Script the operations the broker reports for `topic`; `None` makes it
-    /// omit them. A set without [`AclOperation::Describe`] makes the broker
-    /// refuse to describe the topic with `TOPIC_AUTHORIZATION_FAILED`.
-    /// Returns `false` if the topic does not exist.
+    /// Set what the client may do with `topic`. The broker reports the set
+    /// and answers `TOPIC_AUTHORIZATION_FAILED` to what it leaves out:
+    /// `Read` for fetches, share fetches and offset commits, `Write` for
+    /// produce, `Describe` for metadata, offset lookups, committed offsets
+    /// and the KIP-848 and share-group heartbeats that name the topic.
+    /// `None` reports nothing and allows everything. Returns `false`
+    /// if the topic does not exist.
     ///
-    /// [`AclOperation::Describe`]: crate::admin::AclOperation::Describe
+    /// ```rust,no_run
+    /// use krafka::admin::AclOperation;
+    ///
+    /// # async fn f() -> krafka::Result<()> {
+    /// let broker = krafka::testing::FakeBroker::start().await?;
+    /// broker.create_topic("orders", 1);
+    /// // The client sees the topic and cannot read it.
+    /// let only_describe = [AclOperation::Describe].into_iter().collect();
+    /// broker.set_topic_authorized_operations("orders", Some(only_describe));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn set_topic_authorized_operations(
         &self,
         topic: &str,

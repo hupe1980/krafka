@@ -327,9 +327,11 @@ impl GroupCoordinator {
         // KIP-814: a coordinator that still holds a valid assignment for a
         // rejoining static leader sets `skip_assignment`; the leader then
         // sends nothing and the persisted assignment stands.
-        let assignments = if join_response.is_leader() && !join_response.skip_assignment {
-            self.compute_assignments(&join_response.members).await?
+        let assignments = if join_response.is_leader() {
+            self.compute_assignments(&join_response.members, join_response.skip_assignment)
+                .await?
         } else {
+            *self.leader_view.lock() = None;
             Vec::new()
         };
 
@@ -407,12 +409,15 @@ impl GroupCoordinator {
     /// Compute every member's assignment as the group leader.
     ///
     /// Every member's subscription is decoded; the assignment covers the union
-    /// of the subscribed topics (metadata is refreshed for any the cache does
-    /// not hold), and a member only receives partitions of topics it
-    /// subscribed to.
+    /// of the subscribed topics (metadata is refreshed for any that is missing
+    /// or older than `metadata_max_age`), and a member only receives
+    /// partitions of topics it subscribed to. With `skip` the coordinator
+    /// keeps the assignment it has, and this only records what the leader
+    /// watches.
     async fn compute_assignments(
         &self,
         members: &[JoinGroupResponseMember],
+        skip: bool,
     ) -> Result<Vec<SyncGroupRequestAssignment>> {
         let mut subscriptions = Vec::with_capacity(members.len());
         for m in members {
@@ -432,18 +437,18 @@ impl GroupCoordinator {
         }
 
         let topics = assignor::subscribed_topics(&subscriptions);
-        let missing: Vec<&str> = topics
-            .iter()
-            .filter(|t| self.metadata.topic(t).is_none())
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty()
-            && let Err(e) = self.metadata.refresh_for_topics(Some(&missing)).await
+        let names: Vec<&str> = topics.iter().map(String::as_str).collect();
+        if !names.is_empty()
+            && let Err(e) = self.metadata.refresh_for_topics(Some(&names)).await
         {
             warn!(
                 "Metadata refresh for subscribed topics {:?} failed: {}; assigning what is known",
-                missing, e
+                names, e
             );
+        }
+        *self.leader_view.lock() = Some(self.view_partitions(topics.iter().cloned()));
+        if skip {
+            return Ok(Vec::new());
         }
         let mut partitions: HashMap<String, Vec<PartitionId>> = HashMap::new();
         for topic in &topics {

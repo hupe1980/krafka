@@ -177,7 +177,7 @@ succeed again), `fatal` (rebuild the client) and `code` (the broker's error code
 | `UnknownTopicError` | `BrokerError` | A missing topic or partition. |
 | `ClosedError` | | A call on a closed client. |
 | `FencedError` | | A newer transactional producer took over the id. |
-| `TransactionAbortableError` | | A transaction that must be aborted. |
+| `TransactionAbortableError` | | A transaction that must be aborted; `code` is the broker's refusal, if one caused it. |
 
 ## Cancellation
 

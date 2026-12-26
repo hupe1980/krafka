@@ -146,7 +146,9 @@ async fn run(inner: Weak<Inner>) {
                 wait = if is_fenced(&error) {
                     if first { Duration::ZERO } else { paced }
                 } else {
-                    warn!(group = %inner.config.group_id, "share group heartbeat failed: {error}");
+                    if !inner.defer_refusal(&error) {
+                        warn!(group = %inner.config.group_id, "share group heartbeat failed: {error}");
+                    }
                     wait.min(paced)
                 };
             }
@@ -204,9 +206,18 @@ pub(crate) async fn heartbeat(inner: &Arc<Inner>) -> Result<()> {
     if !response.error_code.is_ok() {
         let error = KrafkaError::broker(
             response.error_code,
-            response
-                .error_message
-                .unwrap_or_else(|| "ShareGroupHeartbeat failed".to_string()),
+            if response.error_code == ErrorCode::TopicAuthorizationFailed {
+                format!(
+                    "the coordinator of share group '{}' refused the subscription {:?}: this \
+                     client may not describe every topic in it",
+                    inner.config.group_id,
+                    inner.member.lock().subscription
+                )
+            } else {
+                response
+                    .error_message
+                    .unwrap_or_else(|| "ShareGroupHeartbeat failed".to_string())
+            },
         );
         if crate::consumer::is_coordinator_retriable(&error) {
             inner.member.lock().coordinator = None;

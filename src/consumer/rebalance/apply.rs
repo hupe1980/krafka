@@ -5,6 +5,7 @@
 //! and no timeout.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -92,7 +93,12 @@ impl Consumer {
 
         if coordinator.is_consumer_protocol() {
             if coordinator.needs_rejoin() {
-                match coordinator.join_consumer_group().await {
+                if self.wait_to_join(&coordinator, budget).await? {
+                    return Ok(true);
+                }
+                let joined = coordinator.join_consumer_group().await;
+                coordinator.note_join(joined.as_ref().err());
+                match joined {
                     Ok(()) => {}
                     // Fenced on the join itself (a subscription change sends
                     // its full heartbeat here): the join reset the member to
@@ -124,7 +130,14 @@ impl Consumer {
         if let Some(outcome) = coordinator.take_pending_rebalance() {
             self.apply_join(&coordinator, outcome).await?;
         }
+        if !coordinator.rejoin_in_flight() {
+            // An unanswered check is made again by the next poll.
+            let _ = tokio::time::timeout(budget, coordinator.check_group_partitions()).await;
+        }
         if !coordinator.rejoin_in_flight() && coordinator.needs_rejoin() {
+            if self.wait_to_join(&coordinator, budget).await? {
+                return Ok(true);
+            }
             if !coordinator.is_cooperative() {
                 // Eager: commit and revoke everything before rejoining, so
                 // the next owner starts only after this member stopped.
@@ -150,12 +163,33 @@ impl Consumer {
         Ok(false)
     }
 
+    /// Wait out the pause after a refused join, for at most `budget`. Returns
+    /// whether the pause lasts longer.
+    async fn wait_to_join(&self, coordinator: &GroupCoordinator, budget: Duration) -> Result<bool> {
+        let woken = self.wakeup_notify.notified();
+        let Some(until) = coordinator.join_paused_until() else {
+            return Ok(false);
+        };
+        if self.wakeup_flag.swap(false, Ordering::AcqRel) {
+            return Err(KrafkaError::Wakeup);
+        }
+        let deadline = Instant::now() + budget;
+        tokio::select! {
+            () = woken => {
+                self.wakeup_flag.store(false, Ordering::Release);
+                Err(KrafkaError::Wakeup)
+            }
+            () = tokio::time::sleep_until(until.min(deadline)) => Ok(until > deadline),
+        }
+    }
+
     /// Apply the outcome of a classic join round.
     async fn apply_join(
         &self,
         coordinator: &Arc<GroupCoordinator>,
         outcome: Result<MemberAssignment>,
     ) -> Result<()> {
+        coordinator.note_join(outcome.as_ref().err());
         match outcome {
             Ok(assignment) => {
                 let protocol = if coordinator.is_cooperative() {
@@ -376,12 +410,6 @@ impl Consumer {
         }
     }
 
-    /// Re-derive a group-less `subscribe()`'s partitions from cluster
-    /// metadata: once per `metadata_max_age` while every topic resolves, on
-    /// every poll while one does not (a topic waiting to be created should not
-    /// wait out a five-minute timer — the refresh goes through the metadata
-    /// writer, whose backoff governs the request rate). A failed refresh keeps
-    /// the current assignment.
     /// Evaluate a client-side pattern against the cluster's topic list and,
     /// when the matched set changed, install it through the one subscription
     /// path (classic rejoin, KIP-848 full heartbeat, group-less resolver).
@@ -439,6 +467,12 @@ impl Consumer {
         Ok(())
     }
 
+    /// Re-derive a group-less `subscribe()`'s partitions from cluster
+    /// metadata: once per `metadata_max_age` while every topic resolves, on
+    /// every poll while one does not (a topic waiting to be created should not
+    /// wait out a five-minute timer — the refresh goes through the metadata
+    /// writer, whose backoff governs the request rate). A failed refresh keeps
+    /// the current assignment.
     pub(in crate::consumer) async fn resolve_standalone_subscription(
         &self,
         force: bool,

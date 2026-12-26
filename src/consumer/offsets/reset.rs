@@ -8,6 +8,7 @@ use ahash::AHashMap as HashMap;
 use tracing::{debug, warn};
 
 use crate::consumer::Consumer;
+use crate::consumer::refusal::Refusals;
 use crate::consumer::state::{OffsetReset, PartitionKey, PendingPosition};
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
@@ -258,7 +259,8 @@ impl Consumer {
     /// # Errors
     ///
     /// [`KrafkaError::NoOffset`] for partitions that have no committed offset
-    /// while `auto_offset_reset` is `None`.
+    /// while `auto_offset_reset` is `None`, or the refusal of a lookup that
+    /// retrying cannot repair.
     pub(in crate::consumer) async fn update_positions(
         &self,
         only: Option<&PartitionKey>,
@@ -273,8 +275,11 @@ impl Consumer {
             .collect();
 
         let mut missing: Vec<PartitionKey> = Vec::new();
+        let mut refusals = Refusals::default();
         if !needing.is_empty() {
-            let without_committed = self.apply_committed_positions(&needing).await;
+            let without_committed = self
+                .apply_committed_positions(&needing, &mut refusals)
+                .await;
             let reset = OffsetReset::from_auto(self.config.auto_offset_reset);
             let mut state = self.state.lock();
             for pending in without_committed {
@@ -330,12 +335,16 @@ impl Consumer {
                             "offset reset failed; backing off"
                         );
                         state.back_off(&p.key, Some(p.version), now);
+                        if let Some(Err(error)) = other {
+                            refusals.note(error);
+                        }
                     }
                 }
             }
         }
 
         self.update_gauges();
+        refusals.into_result()?;
         if missing.is_empty() {
             Ok(())
         } else {
@@ -366,11 +375,17 @@ impl Consumer {
     }
 
     /// Install the group's committed offsets for `needing`; returns the
-    /// partitions the group has never committed.
+    /// partitions the group has never committed. One whose lookup failed is
+    /// not among them: it backs off without a position, since the reset
+    /// policy would skip or repeat records the group did commit.
     ///
     /// The committed leader epoch is installed with the offset (KIP-320), so
     /// the first fetch from it can be checked for divergence.
-    async fn apply_committed_positions(&self, needing: &[PendingPosition]) -> Vec<PendingPosition> {
+    async fn apply_committed_positions(
+        &self,
+        needing: &[PendingPosition],
+        refusals: &mut Refusals,
+    ) -> Vec<PendingPosition> {
         let Some(coordinator) = self.group_coordinator.as_ref() else {
             return needing.to_vec();
         };
@@ -380,22 +395,30 @@ impl Consumer {
         }
         match coordinator.fetch_committed_offsets(&by_topic).await {
             Ok(committed) => {
+                let now = Instant::now();
                 let mut state = self.state.lock();
                 let mut without = Vec::new();
                 for p in needing {
                     match committed.get(&p.key) {
-                        Some(position) if position.offset >= 0 => {
+                        Some(Ok(position)) => {
                             let epoch =
                                 (position.leader_epoch >= 0).then_some(position.leader_epoch);
                             state.set_initial_position(&p.key, p.version, position.offset, epoch);
                         }
-                        _ => without.push(p.clone()),
+                        Some(Err(error)) => {
+                            debug!(%error, "fetching a committed offset failed; backing off");
+                            state.back_off(&p.key, Some(p.version), now);
+                            refusals.note(error);
+                        }
+                        None => without.push(p.clone()),
                     }
                 }
                 without
             }
             Err(e) => {
-                warn!("Fetching committed offsets failed; retrying with backoff: {e}");
+                if !refusals.note(&e) {
+                    warn!("Fetching committed offsets failed; retrying with backoff: {e}");
+                }
                 let now = Instant::now();
                 let mut state = self.state.lock();
                 for p in needing {

@@ -207,19 +207,21 @@ async fn metadata_max_age() {
         .build()
         .await
         .unwrap();
-    consumer.fetch_metadata(Some("t")).await.unwrap();
+    // A group-less subscription reads its topics through the cache.
+    let resubscribe = || consumer.subscribe(["t"]);
+    resubscribe().await.unwrap();
     let start = Instant::now();
     let fetched = broker.request_count(ApiKey::Metadata);
 
     at(start, max_age - MS).await;
-    consumer.fetch_metadata(Some("t")).await.unwrap();
+    resubscribe().await.unwrap();
     assert_eq!(
         broker.request_count(ApiKey::Metadata),
         fetched,
         "refetched early"
     );
     at(start, max_age + MS).await;
-    consumer.fetch_metadata(Some("t")).await.unwrap();
+    resubscribe().await.unwrap();
     assert_eq!(
         broker.request_count(ApiKey::Metadata),
         fetched + 1,

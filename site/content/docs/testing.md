@@ -246,6 +246,11 @@ assert_eq!(broker.request_count(ApiKey::CreateTopics), 2);
 
 Other broker behaviour:
 
+- `set_topic_authorized_operations(topic, ops)` limits what the client may do
+  with a topic. The broker refuses the rest with `TOPIC_AUTHORIZATION_FAILED`,
+  so you can test a missing ACL and a later grant.
+- A topic's `max.message.bytes` is enforced: a larger batch is refused with
+  `MESSAGE_TOO_LARGE`.
 - `set_throttle(api, d)` reports `throttle_time_ms` on every response to that
   API (KIP-219).
 - `require_sasl_plain(user, password)` makes every broker demand SASL/PLAIN,
@@ -784,8 +789,9 @@ Test these against a real broker:
   `abort_transaction`.
 - **Producer-ID exhaustion** at epoch `i16::MAX`.
 - **Replication, retention, compaction and quota enforcement.** One in-memory
-  log per partition; configs and quotas are stored, not applied; ACLs are
-  matched, not enforced. Every broker acts as an in-sync replica, so
+  log per partition; quotas and configs other than `max.message.bytes` are
+  stored, not applied; ACLs are matched, not enforced (use
+  `set_topic_authorized_operations`). Every broker acts as an in-sync replica, so
   `remove_node` never loses a record.
 - **Performance.** Benchmarks against it measure the fake; see
   [Performance](@/docs/performance.md#benchmarking).

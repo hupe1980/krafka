@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{ErrorCode, Result};
-use crate::protocol::{AclOperations, ApiKey};
+use crate::protocol::{AclOperation, AclOperations, ApiKey};
 use crate::protocol::{Decode, Encode, KafkaString, TaggedField, TryEncode};
 
 use super::state::{
@@ -578,7 +578,7 @@ pub(crate) fn dispatch_error(
         }
         ApiKey::OffsetCommit => {
             let req = OffsetCommitReq::read(body, api_version)?;
-            write_offset_commit_response(out, api_version, &req, code)
+            write_offset_commit_response(out, api_version, &req, |_| code)
         }
         ApiKey::OffsetFetch => {
             let req = OffsetFetchReq::read(body, api_version)?;
@@ -588,6 +588,7 @@ pub(crate) fn dispatch_error(
                 &req.group_id,
                 &[],
                 &Default::default(),
+                &[],
                 code,
             )
         }
@@ -1207,6 +1208,16 @@ fn produce(
                 .partition(&topic.name, partition.index)
                 .map(|p| (p.leader, p.leader_epoch));
             match leader {
+                Some(_) if denied(state, &topic.name, AclOperation::Write) => {
+                    write_produce_partition(
+                        out,
+                        partition.index,
+                        ErrorCode::TopicAuthorizationFailed,
+                        -1,
+                        -1,
+                        None,
+                    )?
+                }
                 None => write_produce_partition(
                     out,
                     partition.index,
@@ -1258,6 +1269,23 @@ fn produce(
     write_produce_node_endpoints(out, &hinted_leaders, state)
 }
 
+/// Whether the topic exists and the client may not perform `operation` on it.
+pub(super) fn denied(state: &ClusterState, topic: &str, operation: AclOperation) -> bool {
+    state
+        .topics
+        .get(topic)
+        .is_some_and(|t| !t.allows(operation))
+}
+
+/// Whether the client may not describe one of `topics`: a coordinator then
+/// refuses the whole heartbeat that names them.
+fn denies_describe(state: &ClusterState, topics: Option<&[String]>) -> bool {
+    topics
+        .unwrap_or_default()
+        .iter()
+        .any(|topic| denied(state, topic, AclOperation::Describe))
+}
+
 /// Append one partition's batch on its leader, returning
 /// `(error, base_offset, log_start_offset)`.
 ///
@@ -1291,6 +1319,14 @@ fn append_produce_partition(
             .map_or((-1, -1), |p| (p.next_offset, p.log_start_offset));
         return (ErrorCode::None, next, start);
     };
+    // Checked before any producer state, as `UnifiedLog.append` does.
+    if state
+        .topics
+        .get(topic)
+        .is_some_and(|t| records.len() > t.max_message_bytes())
+    {
+        return (ErrorCode::MessageTooLarge, -1, -1);
+    }
     let producer = batch_producer(records).filter(|b| b.producer_id >= 0);
 
     // Without producer state checks, a transactional write still joins its
@@ -1552,10 +1588,12 @@ fn fetch_inner(
     for topic in &req.topics {
         write_string(out, &topic.topic)?;
         write_array_len(out, topic.partitions.len())?;
+        let refused = denied(state, &topic.topic, AclOperation::Read);
         for partition in &topic.partitions {
             let p = state.partition(&topic.topic, partition.partition);
             let error = match p {
                 None => Some(ErrorCode::UnknownTopicOrPartition),
+                Some(_) if refused => Some(ErrorCode::TopicAuthorizationFailed),
                 Some(p) if p.leader != node_id => Some(ErrorCode::NotLeaderForPartition),
                 // A client whose leader epoch is behind the broker's has
                 // missed a leadership change; a client ahead of the broker is
@@ -1753,6 +1791,15 @@ fn consumer_group_heartbeat(
             subscribed_topic_names: req.subscribed_topic_names.clone(),
             subscribed_topic_regex: req.subscribed_topic_regex.clone(),
         });
+
+    if denies_describe(state, req.subscribed_topic_names.as_deref()) {
+        return write_heartbeat_error(
+            out,
+            ErrorCode::TopicAuthorizationFailed,
+            Some(&req.member_id),
+            0,
+        );
+    }
 
     // Apache Kafka validates a (re-)join before it looks at the group
     // (`GroupCoordinatorService#throwIfConsumerGroupHeartbeatRequestIsInvalid`).
@@ -2196,6 +2243,7 @@ fn list_offsets(
     let mut topics: Vec<(String, Vec<ListOffsetsAnswer>)> = Vec::with_capacity(req.topics.len());
     for topic in &req.topics {
         let mut answers = Vec::with_capacity(topic.partitions.len());
+        let refused = denied(state, &topic.name, AclOperation::Describe);
         for partition in &topic.partitions {
             state.list_offsets_lookups.push(ListOffsetsLookup {
                 node_id,
@@ -2207,6 +2255,9 @@ fn list_offsets(
             let index = partition.partition_index;
             answers.push(match state.partition(&topic.name, index) {
                 None => ListOffsetsAnswer::error(index, ErrorCode::UnknownTopicOrPartition),
+                Some(_) if refused => {
+                    ListOffsetsAnswer::error(index, ErrorCode::TopicAuthorizationFailed)
+                }
                 Some(p) if p.leader != node_id => {
                     ListOffsetsAnswer::error(index, ErrorCode::NotLeaderForPartition)
                 }
@@ -2676,9 +2727,14 @@ fn offset_commit(
         }
     });
 
+    let refused: Vec<bool> = req
+        .topics
+        .iter()
+        .map(|t| denied(state, &t.name, AclOperation::Read))
+        .collect();
     if rejection.is_none() {
         let group = state.groups.entry(req.group_id.clone()).or_default();
-        for topic in &req.topics {
+        for (topic, _) in req.topics.iter().zip(&refused).filter(|(_, r)| !**r) {
             for partition in &topic.partitions {
                 group.offsets.insert(
                     (topic.name.clone(), partition.partition_index),
@@ -2692,37 +2748,43 @@ fn offset_commit(
         }
     }
 
-    write_offset_commit_response(out, api_version, &req, rejection.unwrap_or(ErrorCode::None))
+    write_offset_commit_response(out, api_version, &req, |topic| {
+        rejection.unwrap_or(if refused[topic] {
+            ErrorCode::TopicAuthorizationFailed
+        } else {
+            ErrorCode::None
+        })
+    })
 }
 
-/// One `code` for every partition of `req`, in the v7 or the flexible v8–v9
-/// layout.
+/// The code of each topic of `req`, by its index, for all of its partitions,
+/// in the v7 or the flexible v8–v9 layout.
 fn write_offset_commit_response(
     out: &mut BytesMut,
     api_version: i16,
     req: &OffsetCommitReq,
-    code: ErrorCode,
+    code: impl Fn(usize) -> ErrorCode,
 ) -> Result<()> {
     out.put_i32(0); // throttle_time_ms
     if api_version < 8 {
         write_array_len(out, req.topics.len())?;
-        for topic in &req.topics {
+        for (index, topic) in req.topics.iter().enumerate() {
             write_string(out, &topic.name)?;
             write_array_len(out, topic.partitions.len())?;
             for partition in &topic.partitions {
                 out.put_i32(partition.partition_index);
-                write_error(out, code);
+                write_error(out, code(index));
             }
         }
         return Ok(());
     }
     write_compact_array_len(out, req.topics.len())?;
-    for topic in &req.topics {
+    for (index, topic) in req.topics.iter().enumerate() {
         write_compact_string(out, &topic.name)?;
         write_compact_array_len(out, topic.partitions.len())?;
         for partition in &topic.partitions {
             out.put_i32(partition.partition_index);
-            write_error(out, code);
+            write_error(out, code(index));
             write_empty_tagged_fields(out)?;
         }
         write_empty_tagged_fields(out)?;
@@ -2749,6 +2811,7 @@ fn offset_fetch(
             &req.group_id,
             &[],
             &Default::default(),
+            &[],
             code,
         );
     }
@@ -2773,12 +2836,18 @@ fn offset_fetch(
         }
     };
 
+    let offsets = group.offsets.clone();
+    let refused: Vec<bool> = requested
+        .iter()
+        .map(|(topic, _)| denied(state, topic, AclOperation::Describe))
+        .collect();
     write_offset_fetch_response(
         out,
         api_version,
         &req.group_id,
         &requested,
-        &group.offsets,
+        &offsets,
+        &refused,
         ErrorCode::None,
     )
 }
@@ -2789,6 +2858,7 @@ fn write_offset_fetch_response(
     group_id: &str,
     requested: &[(String, Vec<i32>)],
     offsets: &std::collections::HashMap<(String, i32), CommittedOffset>,
+    refused: &[bool],
     code: ErrorCode,
 ) -> Result<()> {
     let flexible = version >= 6;
@@ -2802,7 +2872,8 @@ fn write_offset_fetch_response(
     } else {
         write_array_len(out, requested.len())?;
     }
-    for (name, partitions) in requested {
+    for (index, (name, partitions)) in requested.iter().enumerate() {
+        let refused = refused.get(index).copied().unwrap_or(false);
         if flexible {
             write_compact_string(out, name)?;
             write_compact_array_len(out, partitions.len())?;
@@ -2812,7 +2883,9 @@ fn write_offset_fetch_response(
         }
         for partition in partitions {
             out.put_i32(*partition);
-            let committed = offsets.get(&(name.clone(), *partition));
+            let committed = offsets
+                .get(&(name.clone(), *partition))
+                .filter(|_| !refused);
             out.put_i64(committed.map_or(NO_COMMITTED_OFFSET, |offset| offset.offset));
             out.put_i32(committed.map_or(-1, |offset| offset.leader_epoch));
             let metadata = committed.and_then(|offset| offset.metadata.as_deref());
@@ -2821,7 +2894,14 @@ fn write_offset_fetch_response(
             } else {
                 write_nullable_string(out, metadata)?;
             }
-            write_error(out, ErrorCode::None);
+            write_error(
+                out,
+                if refused {
+                    ErrorCode::TopicAuthorizationFailed
+                } else {
+                    ErrorCode::None
+                },
+            );
             if flexible {
                 write_empty_tagged_fields(out)?;
             }
@@ -3534,6 +3614,14 @@ fn share_group_heartbeat(
     if req.member_id.is_empty() {
         return write_heartbeat_error(out, ErrorCode::InvalidRequest, None, 0);
     }
+    if denies_describe(state, req.subscribed_topic_names.as_deref()) {
+        return write_heartbeat_error(
+            out,
+            ErrorCode::TopicAuthorizationFailed,
+            Some(&req.member_id),
+            0,
+        );
+    }
 
     if req.member_epoch < 0 {
         if let Some(group) = state.share_groups.get_mut(&req.group_id) {
@@ -4152,6 +4240,20 @@ fn share_fetch(
                 topic_id,
                 partition,
                 ErrorCode::NotLeaderForPartition,
+                ack_error,
+                leader,
+                leader_epoch,
+                Bytes::new(),
+                Vec::new(),
+            ));
+            continue;
+        }
+        if fetching && denied(state, &topic, AclOperation::Read) {
+            any_error = true;
+            entries.push((
+                topic_id,
+                partition,
+                ErrorCode::TopicAuthorizationFailed,
                 ack_error,
                 leader,
                 leader_epoch,

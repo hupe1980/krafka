@@ -14,6 +14,7 @@ use super::{
     is_coordinator_retriable,
 };
 use crate::consumer::config::GroupProtocol;
+use crate::consumer::refusal::is_refusal;
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
     ApiKey, ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse,
@@ -275,6 +276,13 @@ impl GroupCoordinator {
                             .as_deref()
                             .unwrap_or_default()
                     )
+                } else if response.error_code == ErrorCode::TopicAuthorizationFailed {
+                    format!(
+                        "the coordinator of group '{}' refused the subscription {:?}: this client \
+                         may not describe every topic in it",
+                        self.group_id,
+                        self.subscribed_topics.read()
+                    )
                 } else {
                     format!("ConsumerGroupHeartbeat failed: {message}")
                 },
@@ -514,6 +522,12 @@ impl GroupCoordinator {
                                     // Back off an unrecognised error so it
                                     // cannot turn into a hot loop.
                                     send_full = true;
+                                    // The member keeps its partitions; the
+                                    // application hears of each refusal, for
+                                    // example of a topic it may not describe.
+                                    if is_refusal(&error) {
+                                        *coordinator.fatal_error.lock() = Some(error);
+                                    }
                                     unknown_error_backoff = (unknown_error_backoff * 2)
                                         .clamp(Duration::from_millis(100), Duration::from_secs(30));
                                     warn!(

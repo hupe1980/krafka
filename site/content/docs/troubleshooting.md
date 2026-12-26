@@ -28,6 +28,9 @@ enable `krafka::network=debug` to see which broker handled each request.
 - **The topic does not exist.** A subscription to a missing topic assigns
   nothing until the topic is created
   ([Metadata and topic creation](@/docs/consumer.md#metadata-and-topic-creation)).
+- **An error was dropped.** A missing `READ` or `DESCRIBE` ACL is returned by
+  `poll()` and `recv()`, not only logged
+  ([Handling Poll Errors](@/docs/consumer.md#handling-poll-errors)).
 - **The partitions are paused.** `paused_partitions()` lists them.
 - **Nothing calls `poll()` or `recv()`.** The group join and the assignment are
   applied inside them.

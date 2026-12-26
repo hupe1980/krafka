@@ -13,6 +13,45 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.43.0] — 2026-12-26
+
+### Breaking
+
+- `Consumer` and `ShareConsumer` return a broker's refusal that retrying cannot
+  repair, such as a missing ACL, from `poll`, `recv` and the stream. Before, the
+  topic looked idle.
+- `KrafkaError::TransactionAbortable` has `code: Option<ErrorCode>` and
+  `OutOfOrderSequence` has `code: ErrorCode`;
+  `KrafkaError::out_of_order_sequence` takes the code first.
+- `is_authorization_error()` is also true for a transaction ended by a missing
+  ACL. The span field `error.type` of such errors is the broker's code.
+
+### Added
+
+- `KrafkaError::broker_code()`: the Kafka error code, whichever variant carries
+  it. Python's `TransactionAbortableError.code` has it too.
+- The fake broker enforces `set_topic_authorized_operations` and
+  `max.message.bytes`.
+
+### Changed
+
+- A batch the broker refuses as too large is split inside a transaction as well,
+  and until it fits, not only twice. The parts keep their sequence numbers, so
+  splitting no longer costs an idempotent producer an epoch.
+- A refused group join is repeated after 100 ms, doubling to 30 s, instead of on
+  every poll.
+
+### Fixed
+
+- A committed offset the coordinator refused to return counted as never
+  committed, so the consumer reset to `auto_offset_reset` and skipped or
+  repeated records. `committed()` returns the refusal.
+- A classic consumer group never read partitions added to its topics while it
+  was running.
+- `fetch_metadata(Some(topic))`, `offsets_for_times_for_topic` and
+  `CompactedTopicConsumer` answered from cached metadata, so a grown topic could
+  be read only in part.
+
 ## [0.42.0] — 2026-12-25
 
 ### Added
@@ -2166,7 +2205,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.42.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.43.0...HEAD
+[0.43.0]: https://github.com/hupe1980/krafka/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/hupe1980/krafka/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/hupe1980/krafka/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/hupe1980/krafka/compare/v0.39.0...v0.40.0

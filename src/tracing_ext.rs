@@ -202,9 +202,12 @@ pub(crate) fn record_error(span: &Span, error: &KrafkaError) {
 /// The `error.type` of `error`: the Kafka error-code name where the broker
 /// sent one, else a short name of krafka's error kind.
 pub(crate) fn error_type(error: &KrafkaError) -> Cow<'static, str> {
+    if let Some(code) = error.broker_code() {
+        return Cow::Owned(screaming_snake(&format!("{code:?}")));
+    }
     match error {
-        KrafkaError::Broker { code, .. } => Cow::Owned(screaming_snake(&format!("{code:?}"))),
-        KrafkaError::OutOfOrderSequence { .. } => "OUT_OF_ORDER_SEQUENCE_NUMBER".into(),
+        KrafkaError::Broker { .. } => "broker".into(),
+        KrafkaError::OutOfOrderSequence { .. } => "out_of_order_sequence".into(),
         KrafkaError::UnknownTopic { .. } => "UNKNOWN_TOPIC_OR_PARTITION".into(),
         KrafkaError::Network(_) => "network".into(),
         KrafkaError::Protocol { .. } => "protocol".into(),

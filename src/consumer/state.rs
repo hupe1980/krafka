@@ -32,6 +32,7 @@ use super::fetch_session::FetchSessionCache;
 use super::fetcher::{PartitionDecodeOutcome, PartitionDecoder};
 use super::pattern::{SubscriptionPattern, TopicPattern};
 use super::record::{ConsumerRecord, TopicPartition};
+use super::refusal::RefusedTopics;
 use crate::error::{KrafkaError, Result};
 use crate::{BrokerId, Offset, PartitionId};
 
@@ -286,6 +287,11 @@ pub(super) enum SubscriptionKind {
     BrokerPattern(SubscriptionPattern),
 }
 
+/// The wait after a failed attempt that followed one of `previous`.
+pub(super) fn next_backoff(previous: Option<Duration>) -> Duration {
+    (previous.unwrap_or(Duration::ZERO) * 2).clamp(BACKOFF_INITIAL, BACKOFF_MAX)
+}
+
 /// The consumer's mutable state. See the module documentation.
 #[derive(Debug)]
 pub(super) struct SubscriptionState {
@@ -307,6 +313,8 @@ pub(super) struct SubscriptionState {
     pub(super) pattern_retry_at: Option<Instant>,
     /// A fetch found a matched topic unknown: evaluate again on the next poll.
     pub(super) rematch_requested: bool,
+    /// Subscribed topics the cluster refuses to describe.
+    pub(super) refused_topics: Option<RefusedTopics>,
     /// Topics taken by `assign()`; a pattern never adds them to the
     /// metadata-driven group-less subscription.
     pub(super) manual_topics: HashSet<String>,
@@ -337,6 +345,7 @@ impl Default for SubscriptionState {
             pattern_matched_at: None,
             pattern_retry_at: None,
             rematch_requested: false,
+            refused_topics: None,
             manual_topics: HashSet::new(),
             partitions: BTreeMap::new(),
             next_version: 0,
@@ -363,6 +372,7 @@ impl SubscriptionState {
         self.pattern_matched_at = None;
         self.pattern_retry_at = None;
         self.rematch_requested = false;
+        self.refused_topics = None;
         self.generation
     }
 
@@ -620,8 +630,7 @@ impl SubscriptionState {
         if let Some(r) = self.partitions.get_mut(key)
             && version.is_none_or(|v| v == r.version)
         {
-            let previous = r.backoff.map(|(_, d)| d).unwrap_or(Duration::ZERO);
-            let next = (previous * 2).clamp(BACKOFF_INITIAL, BACKOFF_MAX);
+            let next = next_backoff(r.backoff.map(|(_, d)| d));
             r.backoff = Some((now + next, next));
         }
     }

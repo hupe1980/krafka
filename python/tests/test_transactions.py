@@ -75,3 +75,14 @@ async def test_a_transaction_that_sent_nothing_commits_or_aborts_and_stays_usabl
             record = await consumer.getone()
         assert record is not None
         assert record.value == b"after"
+
+
+@run_async
+async def test_a_refused_transaction_carries_the_broker_code() -> None:
+    async with FakeBroker() as broker:
+        broker.create_topic("out")
+        async with krafka.TransactionalProducer(broker.config, "tx-refused") as producer:
+            with pytest.raises(krafka.TransactionAbortableError) as info:
+                async with producer.transaction():
+                    await producer.send("out", b"x" * 2_000_000, partition=0)
+            assert info.value.code == 10, "MESSAGE_TOO_LARGE"

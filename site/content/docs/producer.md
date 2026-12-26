@@ -551,6 +551,10 @@ acknowledged record is written exactly once.
 - `UNKNOWN_PRODUCER_ID` after retention removed the producer's state bumps the
   epoch and resends; otherwise it is handled as an out-of-order sequence.
 - `DUPLICATE_SEQUENCE_NUMBER` is success.
+- A batch refused as too large is halved until each part fits. The parts keep
+  the sequence numbers their records had, so this needs no new epoch and works
+  inside a transaction. `MESSAGE_TOO_LARGE` reaches the caller only for a single
+  record over the topic's `max.message.bytes`; the rest of its batch is written.
 
 For exactly-once across producer restarts, use `TransactionalProducer`.
 In-flight limits are fixed (one batch per partition, 5 requests per broker);
@@ -692,7 +696,8 @@ producer.close().await?;
 - **A failed send fails the transaction.** If any send of the transaction
   failed, awaited or not, later sends and `commit()` return
   `KrafkaError::TransactionAbortable` carrying the first failure. Abort and
-  start again.
+  start again; `broker_code()` says whether
+  [repeating the same records](@/docs/errors.md#what-to-do-next) can help.
 - **Abort drops buffered records.** `abort()` fails buffered records with
   `TransactionAbortable`, waits for those already on the wire, then sends
   `EndTxn(abort)`.

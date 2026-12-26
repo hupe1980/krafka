@@ -308,9 +308,6 @@ impl ShareConsumer {
         if inner.accept_delivered() {
             inner.wake_nodes();
         }
-        if let Some(error) = inner.state.lock().deferred_error.take() {
-            return Err(error);
-        }
 
         let mut demand = None;
         loop {
@@ -318,6 +315,9 @@ impl ShareConsumer {
             tokio::pin!(ready);
             ready.as_mut().enable();
 
+            if let Some(error) = inner.state.lock().deferred_error.take() {
+                return Err(error);
+            }
             if let Some(records) = inner.take_records(max)? {
                 return Ok(Some(records));
             }

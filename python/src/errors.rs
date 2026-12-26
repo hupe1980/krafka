@@ -41,17 +41,13 @@ pub(crate) fn to_py(py: Python<'_>, e: &KrafkaError) -> PyErr {
 
 /// The exception for `e`, with `message` in place of krafka's.
 pub(crate) fn with_message(py: Python<'_>, e: &KrafkaError, message: String) -> PyErr {
-    let code = match e {
-        KrafkaError::Broker { code, .. } => Some(code.to_i16()),
-        _ => None,
-    };
     build(
         py,
         class_name(e),
         message.clone(),
         e.is_retriable(),
         e.is_fatal(),
-        code,
+        e.broker_code().map(|code| code.to_i16()),
     )
     .unwrap_or_else(|_| PyRuntimeError::new_err(message))
 }
