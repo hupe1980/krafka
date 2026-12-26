@@ -507,3 +507,169 @@ async fn broker_contract_plaintext() {
     )
     .await;
 }
+
+/// Records the broker refuses, between small batches of equal size: every
+/// acknowledged record is in the log, at the offset it was given.
+///
+/// Redpanda can answer a sequence range used again under another epoch with
+/// the offset of the earlier batch, and not write it.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn redpanda_writes_what_it_acknowledges_after_a_refusal() {
+    use krafka::admin::NewTopic;
+    use krafka::consumer::AutoOffsetReset;
+
+    const ROUNDS: usize = 200;
+    const BATCHES: usize = 6;
+    const PER_BATCH: usize = 5;
+
+    let bootstrap_servers = redpanda();
+    let kafka = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .unwrap();
+    let topic = "rp-refused";
+    kafka
+        .admin()
+        .create_topics(
+            [NewTopic::new(topic, 1, 1)
+                .unwrap()
+                .with_config("max.message.bytes", "20000")],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let producer = kafka
+        .producer()
+        .batch_size(PER_BATCH * 400)
+        .linger(Duration::from_millis(2))
+        .build()
+        .await
+        .unwrap();
+    let mut acknowledged = Vec::new();
+    let mut refused = 0;
+    for round in 0..ROUNDS {
+        let mut handles = Vec::new();
+        for i in 0..BATCHES * PER_BATCH {
+            let value = format!("{round:04}-{i:04}-{}", "x".repeat(300));
+            let record = krafka::Record::new(topic, value.clone());
+            handles.push((Some(value), producer.enqueue(record).await.unwrap()));
+        }
+        let oversized = krafka::Record::new(topic, "y".repeat(30_000));
+        handles.push((None, producer.enqueue(oversized).await.unwrap()));
+        producer.flush().await.unwrap();
+        for (value, handle) in handles {
+            match (value, handle.await) {
+                (Some(value), Ok(metadata)) => acknowledged.push((metadata.offset, value)),
+                (None, Err(_)) => refused += 1,
+                (value, result) => panic!("round {round}, {value:?}: {result:?}"),
+            }
+        }
+    }
+    assert_eq!(refused, ROUNDS);
+    producer.close().await.unwrap();
+
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign(topic, vec![0]).await.unwrap();
+    let mut log = HashMap::new();
+    for _ in 0..40 {
+        for record in consumer.poll(Duration::from_millis(500)).await.unwrap() {
+            log.insert(record.offset, record.value_str().unwrap().to_string());
+        }
+        if log.len() >= acknowledged.len() {
+            break;
+        }
+    }
+    let lost = acknowledged
+        .iter()
+        .filter(|(offset, value)| log.get(offset) != Some(value))
+        .count();
+    assert_eq!(
+        (lost, log.len()),
+        (0, acknowledged.len()),
+        "acknowledged records missing from the log"
+    );
+}
+
+/// The same refusals inside transactions: each one aborts, and every
+/// committed transaction is in the log exactly once.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn redpanda_writes_what_it_commits_after_an_abort() {
+    use krafka::admin::NewTopic;
+
+    const ROUNDS: usize = 60;
+    const RECORDS: usize = 30;
+
+    let bootstrap_servers = redpanda();
+    let kafka = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .unwrap();
+    let topic = "rp-refused-txn";
+    kafka
+        .admin()
+        .create_topics(
+            [NewTopic::new(topic, 1, 1)
+                .unwrap()
+                .with_config("max.message.bytes", "20000")],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let producer = kafka
+        .producer()
+        .batch_size(2_000)
+        .linger(Duration::from_millis(2))
+        .build_transactional("rp-refused-txn")
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for round in 0..ROUNDS {
+        producer.begin().unwrap();
+        for i in 0..RECORDS {
+            let value = format!("{round:04}-{i:04}-{}", "x".repeat(300));
+            if round % 2 == 1 {
+                expected.push(value.clone());
+            }
+            let record = krafka::Record::new(topic, value);
+            drop(producer.enqueue(record).await.unwrap());
+        }
+        if round % 2 == 0 {
+            let oversized = krafka::Record::new(topic, "y".repeat(30_000));
+            drop(producer.enqueue(oversized).await.unwrap());
+            assert!(producer.commit().await.unwrap_err().requires_abort());
+            producer.abort().await.unwrap();
+        } else {
+            producer.commit().await.unwrap();
+        }
+    }
+    producer.close().await.unwrap();
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
+        .isolation_level(krafka::consumer::IsolationLevel::ReadCommitted)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign(topic, vec![0]).await.unwrap();
+    let mut read = Vec::new();
+    for _ in 0..20 {
+        for record in consumer.poll(Duration::from_millis(500)).await.unwrap() {
+            read.push(record.value_str().unwrap().to_string());
+        }
+        if read.len() >= expected.len() {
+            break;
+        }
+    }
+    assert_eq!(read.len(), expected.len(), "committed records");
+    assert_eq!(read, expected);
+}

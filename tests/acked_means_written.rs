@@ -1,5 +1,5 @@
-//! An acknowledged send is written exactly once; a stamped sequence range is
-//! never reused.
+//! An acknowledged send is written exactly once; a sequence range that may be
+//! in the log is never reused.
 //!
 //! Every test drives an idempotent producer through a fault on the fake
 //! broker, which de-duplicates by `(producer id, epoch, sequence range)` as a
@@ -15,7 +15,7 @@ use std::time::Duration;
 use krafka::error::{ErrorCode, KrafkaError};
 use krafka::producer::{Producer, Record};
 use krafka::testing::ApiKey;
-use krafka::testing::{Control, FakeBroker};
+use krafka::testing::{Control, FakeBroker, Fault};
 
 use support::{History, batch_identities};
 
@@ -272,9 +272,10 @@ async fn unknown_producer_id_without_retention_is_handled_as_out_of_order() {
 }
 
 /// A batch rejected with a definitive non-append error is reported with that
-/// error, and its range is still spent: the next batch moves to a new epoch.
+/// error and wrote nothing: the next batch takes its sequences, under the same
+/// identity.
 #[tokio::test]
-async fn a_definitive_rejection_spends_the_range() {
+async fn a_definitive_rejection_gives_the_range_back() {
     let broker = FakeBroker::start().await.unwrap();
     broker.create_topic("t", 1);
     let producer = producer(&broker).await;
@@ -299,9 +300,83 @@ async fn a_definitive_rejection_spends_the_range() {
     send(&producer, &mut history, "t", "good").await;
     let identities = batch_identities(&broker, "t", 0);
     let (_, epoch, seq, _) = *identities.last().unwrap();
-    assert_eq!((epoch, seq), (1, 0), "{identities:?}");
+    assert_eq!((epoch, seq), (0, 1), "{identities:?}");
     history.assert_holds(&broker, "t");
     producer.close().await.unwrap();
+}
+
+/// A record the broker refuses holds up no other partition: its own is served
+/// again while another partition's request is still on the wire.
+#[tokio::test]
+async fn a_rejection_does_not_wait_for_other_partitions() {
+    let broker = FakeBroker::start_cluster(2).await.unwrap();
+    broker.create_topic("slow", 1);
+    broker.create_topic("t", 1);
+    // A broker answers one connection in order, so the two need their own.
+    assert!(broker.set_leader("slow", 0, 0));
+    assert!(broker.set_leader("t", 0, 1));
+    let producer = producer(&broker).await;
+    let mut history = History::new();
+    send(&producer, &mut history, "t", "warm").await;
+
+    let slow = broker.inject(
+        Fault::new(ApiKey::Produce)
+            .topic("slow")
+            .times(1)
+            .then(Control::Delay(Duration::from_millis(1500))),
+    );
+    let waiting = producer
+        .enqueue(Record::new("slow", "s").partition(0))
+        .await
+        .unwrap();
+    slow.wait(1, REQUEST_TIMEOUT).await.unwrap();
+    broker.inject(
+        Fault::new(ApiKey::Produce)
+            .topic("t")
+            .times(1)
+            .then(Control::Error(ErrorCode::InvalidRecord)),
+    );
+    let started = std::time::Instant::now();
+    send(&producer, &mut history, "t", "bad").await;
+    send(&producer, &mut history, "t", "good").await;
+    assert!(history.sends()[1].result.is_err());
+    assert!(history.sends()[2].result.is_ok());
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "waited {:?} for another partition",
+        started.elapsed()
+    );
+    let _ = waiting.await.unwrap();
+    producer.close().await.unwrap();
+}
+
+/// After a failure that may have spent sequences, Kafka sees the next epoch,
+/// which fences a late write. Redpanda, which can confuse the same sequence
+/// range of two epochs, sees a new producer id.
+#[tokio::test]
+async fn redpanda_gets_a_new_producer_id_instead_of_an_epoch() {
+    for (cluster_id, same_id) in [("kafka-cluster", true), ("redpanda.a1b2", false)] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.create_topic("t", 1);
+        broker.with_state(|s| s.cluster_id = cluster_id.to_string());
+        let producer = producer(&broker).await;
+        let mut history = History::new();
+        send(&producer, &mut history, "t", "warm").await;
+        broker.on_once(ApiKey::Produce, |_| {
+            Control::Error(ErrorCode::OutOfOrderSequenceNumber)
+        });
+        send(&producer, &mut history, "t", "lost").await;
+        send(&producer, &mut history, "t", "next").await;
+        assert!(history.sends()[2].result.is_ok(), "{cluster_id}");
+
+        let identities = batch_identities(&broker, "t", 0);
+        let (first_id, ..) = identities[0];
+        let (id, epoch, seq, _) = *identities.last().unwrap();
+        assert_eq!(id == first_id, same_id, "{cluster_id}: {identities:?}");
+        assert_eq!((epoch, seq), (i16::from(same_id), 0), "{cluster_id}");
+        history.assert_holds(&broker, "t");
+        producer.close().await.unwrap();
+    }
 }
 
 /// A batch that expires before it is ever written reports

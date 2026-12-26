@@ -13,6 +13,21 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.43.1] — 2026-12-26
+
+### Fixed
+
+- On Redpanda, records sent soon after a refused one, such as a record over
+  `max.message.bytes`, could be acknowledged and not written. The refused
+  batch's sequences are used again under the same epoch, and a failure that may
+  have spent them takes a new producer id there. Upgrade if you produce to
+  Redpanda with an idempotent producer.
+
+### Changed
+
+- A refused record no longer makes the idempotent producer's other partitions
+  wait.
+
 ## [0.43.0] — 2026-12-26
 
 ### Breaking
@@ -2205,7 +2220,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.43.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.43.1...HEAD
+[0.43.1]: https://github.com/hupe1980/krafka/compare/v0.43.0...v0.43.1
 [0.43.0]: https://github.com/hupe1980/krafka/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/hupe1980/krafka/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/hupe1980/krafka/compare/v0.40.0...v0.41.0

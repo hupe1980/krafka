@@ -74,7 +74,7 @@ forge a log line or drive a terminal.
 | `Fenced` | Another producer with the same transactional id, or the same idempotent identity, took over | fatal |
 | `TransactionAbortable` | A send or `send_offsets` of the open transaction failed; `commit()` and later sends refuse with it, and `abort()` fails the records it drops with it. `code` is the broker's refusal, if one caused it | requires abort |
 | `DeliveryTimeout { possibly_written }` | A record was not acknowledged within `delivery_timeout`; `possibly_written` says whether the broker may hold it | — |
-| `OutOfOrderSequence` | The broker lost an earlier batch of an idempotent producer's partition; the batch fails and the producer continues on a new epoch | — |
+| `OutOfOrderSequence` | The broker lost an earlier batch of an idempotent producer's partition; the batch fails and the producer restarts its sequences | — |
 | `NoOffset` | `auto_offset_reset(AutoOffsetReset::None)` and a partition has no committed offset; `seek_to_timestamp` past the newest record | — |
 | `Wakeup` | `Consumer::wakeup()` interrupted a blocking consumer call | — |
 | `UnknownTopic` | The consumer has no metadata for the topic after a refresh (`offsets_for_times_for_topic`) | — |

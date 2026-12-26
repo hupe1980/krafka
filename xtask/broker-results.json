@@ -49,9 +49,9 @@
     "revision": "1c830c46b251448d7bfb08cd25c056dda7e262fcf0feff389c01987eba255643",
     "share": "supported"
   },
-  "redpandadata/redpanda:v26.2.4 plaintext": {
+  "redpandadata/redpanda:v26.2.6 plaintext": {
     "date": "2026-12-26",
-    "revision": "83dfe1773b4687d1b9d801106ba3cf0d621a68411909f22c61f64521af38fce0",
+    "revision": "31f6aea5563210d1c9e01b1dceccd51f179efa20b459695e4890eb6af3c5dff3",
     "share": "unsupported"
   }
 }

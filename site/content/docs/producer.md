@@ -543,18 +543,22 @@ The producer is idempotent by default (KIP-679): every batch carries
 `(producer id, epoch, base sequence)`, unchanged across retries, so an
 acknowledged record is written exactly once.
 
-- A batch that fails for good moves the producer to the next epoch (KIP-360)
-  once nothing stamped under the old one is unresolved.
+- A batch the broker refused, or that was never sent, wrote nothing: the next
+  batch of its partition takes its sequences, and no other partition waits.
+- A failed batch that may be in the log moves the producer to the next epoch
+  (KIP-360) once nothing stamped under the old one is unresolved. That also
+  fences a late write. On Redpanda, which can mistake a repeated sequence range
+  of the next epoch for the earlier batch, it takes a new producer id instead.
 - `OUT_OF_ORDER_SEQUENCE_NUMBER` (the broker lost an earlier batch) fails the
-  batch with the non-fatal `KrafkaError::OutOfOrderSequence`, bumps the epoch
-  and increments the `data_loss_detected` metric.
-- `UNKNOWN_PRODUCER_ID` after retention removed the producer's state bumps the
-  epoch and resends; otherwise it is handled as an out-of-order sequence.
+  batch with the non-fatal `KrafkaError::OutOfOrderSequence`, restarts the
+  sequences the same way and increments the `data_loss_detected` metric.
+- `UNKNOWN_PRODUCER_ID` after retention removed the producer's state does the
+  same and resends; otherwise it is handled as an out-of-order sequence.
 - `DUPLICATE_SEQUENCE_NUMBER` is success.
 - A batch refused as too large is halved until each part fits. The parts keep
-  the sequence numbers their records had, so this needs no new epoch and works
-  inside a transaction. `MESSAGE_TOO_LARGE` reaches the caller only for a single
-  record over the topic's `max.message.bytes`; the rest of its batch is written.
+  their records' sequence numbers, so this works inside a transaction too.
+  `MESSAGE_TOO_LARGE` reaches the caller only for a single record over the
+  topic's `max.message.bytes`; the rest of its batch is written.
 
 For exactly-once across producer restarts, use `TransactionalProducer`.
 In-flight limits are fixed (one batch per partition, 5 requests per broker);

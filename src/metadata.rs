@@ -1517,6 +1517,17 @@ impl ClusterMetadata {
         self.inner.cache.load().cluster_id.clone()
     }
 
+    /// Whether the cluster is Redpanda, which prefixes every cluster id so
+    /// that clients can tell.
+    pub(crate) fn is_redpanda(&self) -> bool {
+        self.inner
+            .cache
+            .load()
+            .cluster_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("redpanda."))
+    }
+
     /// Check if metadata needs refresh.
     pub fn needs_refresh(&self) -> bool {
         self.inner.cache.load().is_stale(self.inner.max_age)

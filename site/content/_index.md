@@ -57,7 +57,11 @@ a = "Yes. `pip install krafka` installs an asyncio producer, transactional produ
 
 [[extra.faq]]
 q = "Which Kafka versions does krafka support?"
-a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2. See the broker matrix for tested Redpanda operations."
+a = "Apache Kafka 3.9 and later. KIP-848 consumer groups need Kafka 4.0, share groups Kafka 4.2."
+
+[[extra.faq]]
+q = "Does krafka work with Redpanda?"
+a = "Yes, without any setting: idempotent and transactional producers, consumer groups and admin. Every change is tested against a real Redpanda release. Share groups need Apache Kafka 4.2. See [Redpanda](https://hupe1980.github.io/krafka/docs/protocol/#redpanda)."
 
 [[extra.faq]]
 q = "How do I validate Kafka client configuration without a broker?"

@@ -250,7 +250,7 @@ cluster is refused with `INCONSISTENT_CLUSTER_ID`. With
        │                                   │ one batch per partition) ────► │
        │                                   │ ◄──────── per-partition answers│
   DeliveryHandle ◄──── outcome ─────────── │ ack / retry (same stamp) /     │
-                                           │ split / fail + epoch bump      │
+                                           │ split / fail                   │
 ```
 
 The engine owns all send state (queues, producer identity, in-flight

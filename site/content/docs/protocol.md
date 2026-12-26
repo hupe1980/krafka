@@ -83,7 +83,7 @@ services.
 | `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
 | `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-26 |
 | `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `redpandadata/redpanda:v26.2.4` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `redpandadata/redpanda:v26.2.6` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
 <!-- broker-evidence:end -->
 
 `just broker-record` refreshes the evidence with Docker; `just claims-check`
@@ -363,13 +363,16 @@ Redpanda needs no configuration:
 - Redpanda lacks KIP-890 transaction version 2. `build_transactional` reads
   the finalized `transaction.version` feature and uses the classic
   `AddPartitionsToTxn` protocol when it is absent, as the Java 4.x client does.
+- The idempotent producer recovers from a lost batch with a new producer id
+  rather than a new epoch, under which Redpanda can acknowledge a batch without
+  writing it ([Idempotence](@/docs/producer.md#idempotence)).
 - APIs Redpanda does not implement (share groups, log-dir administration,
   `DescribeQuorum`) fail with `UnknownApiVersion`.
 
 CI gates every merge on the Redpanda release pinned in
 `tests/redpanda/Dockerfile`: produce/consume, the admin topic lifecycle, the
-transaction fallback with `read_committed`, and closing a consumer on a shared
-connection.
+transaction fallback with `read_committed`, delivery after refused records, and
+closing a consumer on a shared connection.
 
 ```sh
 just integration-redpanda                           # the pinned release

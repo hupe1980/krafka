@@ -22,7 +22,7 @@
     "apache/kafka:4.4.0": {
       "share": "supported"
     },
-    "redpandadata/redpanda:v26.2.4": {
+    "redpandadata/redpanda:v26.2.6": {
       "share": "unsupported"
     }
   }

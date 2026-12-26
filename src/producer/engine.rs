@@ -307,7 +307,7 @@ pub(crate) fn spawn(
         brokers: AHashMap::new(),
         requests: FuturesUnordered::new(),
         identity,
-        bump_requested: false,
+        new_identity_requested: false,
         epoch_retry_used: false,
         stamped_unresolved: 0,
         sealed_through: None,
@@ -335,9 +335,9 @@ struct Engine {
     brokers: AHashMap<BrokerId, usize>,
     requests: FuturesUnordered<BoxFuture<'static, RequestDone>>,
     identity: IdentityState,
-    /// A terminal failure of a stamped batch asked for a new epoch; applied
-    /// once no stamped batch is unresolved.
-    bump_requested: bool,
+    /// A failed batch may have spent its sequences; applied once no stamped
+    /// batch is unresolved.
+    new_identity_requested: bool,
     epoch_retry_used: bool,
     /// Stamped batches without a final outcome, under any generation.
     stamped_unresolved: usize,
@@ -601,10 +601,10 @@ impl Engine {
     // ── Drain ───────────────────────────────────────────────────────────
 
     fn drain(&mut self, now: Instant) {
-        self.apply_bump();
+        self.apply_new_identity();
         let can_stamp = match &self.identity {
             IdentityState::Plain => true,
-            IdentityState::Ready(_) => !self.bump_requested,
+            IdentityState::Ready(_) => !self.new_identity_requested,
             _ => false,
         };
         let identity = match &self.identity {
@@ -722,19 +722,30 @@ impl Engine {
         }));
     }
 
-    /// Move to the next epoch once nothing stamped is unresolved.
-    fn apply_bump(&mut self) {
+    /// Move to a new identity once nothing stamped is unresolved: the next
+    /// epoch, which also fences a late write of a batch that got no answer.
+    ///
+    /// Redpanda gets a new producer id. It answers a batch before it applies
+    /// it, and then keeps the batch's sequence range without its epoch: a
+    /// batch with the same range under the next epoch would be acknowledged
+    /// with the old offset and not be written.
+    fn apply_new_identity(&mut self) {
         if matches!(self.identity, IdentityState::Init) {
             self.start_reinit();
             return;
         }
-        if !self.bump_requested || self.stamped_unresolved > 0 {
+        if !self.new_identity_requested || self.stamped_unresolved > 0 {
             return;
         }
         let IdentityState::Ready(identity) = &self.identity else {
             return;
         };
-        match identity.bumped(self.generation + 1) {
+        let next = if self.metadata.is_redpanda() {
+            None
+        } else {
+            identity.bumped(self.generation + 1)
+        };
+        match next {
             Some(next) => {
                 self.generation += 1;
                 debug!(
@@ -743,13 +754,13 @@ impl Engine {
                     "bumped the producer epoch; every partition restarts at sequence 0"
                 );
                 self.identity = IdentityState::Ready(next);
-                self.bump_requested = false;
+                self.new_identity_requested = false;
             }
             None => self.start_reinit(),
         }
     }
 
-    /// Fetch a new producer id: the epoch is exhausted.
+    /// Fetch a new producer id.
     fn start_reinit(&mut self) {
         if self.reinit.is_some() {
             return;
@@ -772,7 +783,7 @@ impl Engine {
                     epoch,
                     generation: self.generation,
                 });
-                self.bump_requested = false;
+                self.new_identity_requested = false;
             }
             // `drain` starts another attempt.
             Err(error) if error.is_retriable() => {
@@ -918,14 +929,14 @@ impl Engine {
                         topic = &*key.0,
                         partition = key.1,
                         "UNKNOWN_PRODUCER_ID after retention removed the producer's batches; \
-                         bumping the epoch and resending"
+                         resending under a new identity"
                     );
                 }
                 self.unstamp(&mut batch);
-                // They are behind this batch, and the bump waits for every
-                // stamped one.
+                // They are behind this batch, and a new identity waits for
+                // every stamped one.
                 self.unstamp_queued(&key, |_| true);
-                self.bump_requested = true;
+                self.new_identity_requested = true;
                 if let Some(queue) = self.partitions.get_mut(&key) {
                     queue.sealed.push_front(batch);
                 }
@@ -965,7 +976,7 @@ impl Engine {
                 );
                 self.retry_or_fail(key, batch, error, now, expired);
             }
-            Action::Fail { failure, .. } => {
+            Action::Fail(failure) => {
                 let error = match failure {
                     Failure::Broker if code == ErrorCode::UnsupportedCompressionType => {
                         let codec = self
@@ -986,7 +997,7 @@ impl Engine {
                             partition = key.1,
                             ?code,
                             "the broker lost an earlier batch of this producer (log truncation \
-                             or unclean leader election); failing the batch and bumping the epoch"
+                             or unclean leader election); failing the batch and taking a new identity"
                         );
                         KrafkaError::out_of_order_sequence(
                             code,
@@ -994,12 +1005,7 @@ impl Engine {
                             key.1,
                             format!(
                                 "{code:?}: an earlier batch of this producer is missing from the \
-                                 log; {} and the producer moved to a new epoch",
-                                if batch.maybe_appended {
-                                    "an unanswered attempt may have written this batch"
-                                } else {
-                                    "this batch was not written"
-                                }
+                                 log; the producer restarts its sequences"
                             ),
                         )
                     }
@@ -1112,17 +1118,24 @@ impl Engine {
         }
     }
 
-    /// Fail a batch's records. A stamped batch spends its range: the
-    /// idempotent producer moves to the next epoch.
+    /// Fail a batch's records. The sequences of a batch that was not written
+    /// go to the partition's next one; if it may have been written, the
+    /// idempotent producer takes a new identity.
     fn fail(&mut self, key: &PartitionKey, mut batch: Batch, error: KrafkaError) {
-        if batch.stamp.take().is_some() {
+        if let Some(stamp) = batch.stamp.take() {
             self.stamped_unresolved = self.stamped_unresolved.saturating_sub(1);
             if matches!(self.mode, Mode::Idempotent) {
-                self.bump_requested = true;
                 // The other half of a split batch would leave a gap in the
                 // sequences; it takes new ones, unless an earlier attempt may
                 // have written it.
                 self.unstamp_queued(key, |batch| !batch.maybe_appended);
+                if batch.maybe_appended {
+                    self.new_identity_requested = true;
+                } else if let Some(queue) = self.partitions.get_mut(key) {
+                    // Certainly not in the log: the next batch takes the
+                    // range, and no other partition waits.
+                    queue.seq.give_back(stamp);
+                }
             }
         }
         if let Some(queue) = self.partitions.get_mut(key) {

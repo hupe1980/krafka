@@ -195,7 +195,7 @@ Measured by `tests/record_decode_allocations.rs`:
 - **Produce.** `Record::new` takes `impl Into<Bytes>`, so a `Vec<u8>`,
   `String` or `Bytes` moves in without a copy; it is copied once into the
   batch, and the encoded batch into the request frame. A retry resends the
-  encoded batch; a batch restamped after an epoch bump is encoded again.
+  encoded batch; a batch sent again under a new identity is encoded again.
   Splitting a batch the broker rejects as too large moves its records.
 
 ## Benchmarking

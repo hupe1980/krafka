@@ -5,12 +5,12 @@
 //!
 //! - A batch is stamped once, when it is first drained, and keeps that stamp
 //!   across every retry ([`BatchIdentity`]).
-//! - A stamped sequence range is never handed out again. A terminal failure of
-//!   a stamped batch moves the whole producer to the next epoch instead
-//!   (KIP-360); every partition then restarts at sequence 0.
+//! - A batch that failed and is certainly not in the log gives its sequence
+//!   range back; the partition's next batch takes it.
+//! - Any other terminal failure spends the range and moves the whole producer
+//!   to a new identity (KIP-360); every partition then restarts at sequence 0.
 //! - [`classify`] decides, from one partition's produce outcome, whether the
-//!   batch is acknowledged, retried, re-stamped, split or failed, and whether
-//!   the producer must bump its epoch.
+//!   batch is acknowledged, retried, re-stamped, split or failed.
 
 use crate::PartitionId;
 use crate::error::ErrorCode;
@@ -74,6 +74,19 @@ impl PartitionSeq {
             generation: identity.generation,
         }
     }
+
+    /// Hand out the range of `stamp`, and all after it, again. The caller
+    /// knows that none of it was appended.
+    ///
+    /// The halves of a split batch may give theirs back in either order: the
+    /// earliest range wins.
+    pub(crate) fn give_back(&mut self, stamp: BatchIdentity) {
+        // Sequences wrap at 2^31, so "before" is the shorter way round.
+        let ahead = self.next.wrapping_sub(stamp.base_sequence) & i32::MAX;
+        if self.generation == stamp.generation && ahead < 1 << 30 {
+            self.next = stamp.base_sequence;
+        }
+    }
 }
 
 impl BatchIdentity {
@@ -128,13 +141,13 @@ pub(crate) enum Action {
     Ack { duplicate: bool },
     /// Retry with the same stamp after a backoff.
     Retry,
-    /// Bump the epoch and send the batch again under a new stamp. Only for
+    /// Take a new identity and send the batch again under a new stamp. Only for
     /// a rejection that proves the batch was not appended.
     Restamp,
     /// Too large: split it in two and send the halves under its stamp.
     Split,
     /// Fail the batch's records with `failure`.
-    Fail { failure: Failure, bump: bool },
+    Fail(Failure),
     /// The producer cannot continue; fail this batch and every later send.
     Fatal,
 }
@@ -171,16 +184,12 @@ pub(crate) fn classify(ctx: Context, answer: PartitionAnswer) -> Action {
     let identity = ctx.mode.has_identity();
     let transactional = matches!(ctx.mode, Mode::Transactional { .. });
     let tv2 = matches!(ctx.mode, Mode::Transactional { tv2: true });
-    // A failed stamped batch spends its range: the idempotent producer bumps
-    // at once, the transactional one when the transaction is aborted.
-    let bump = matches!(ctx.mode, Mode::Idempotent);
-    let fail = |failure| Action::Fail {
-        failure: if transactional {
+    let fail = |failure| {
+        Action::Fail(if transactional {
             Failure::Abortable
         } else {
             failure
-        },
-        bump,
+        })
     };
 
     match answer.code {
@@ -317,10 +326,7 @@ mod tests {
             };
             assert_eq!(
                 classify(single, answer(E::MessageTooLarge)),
-                Action::Fail {
-                    failure: Failure::Abortable,
-                    bump: false
-                }
+                Action::Fail(Failure::Abortable)
             );
         }
         let single = Context {
@@ -329,15 +335,12 @@ mod tests {
         };
         assert_eq!(
             classify(single, answer(E::MessageTooLarge)),
-            Action::Fail {
-                failure: Failure::Broker,
-                bump: true
-            }
+            Action::Fail(Failure::Broker)
         );
     }
 
     #[test]
-    fn a_non_retriable_record_error_fails_and_spends_the_range() {
+    fn a_non_retriable_record_error_fails() {
         for code in [
             E::InvalidRecord,
             E::TopicAuthorizationFailed,
@@ -345,46 +348,31 @@ mod tests {
         ] {
             assert_eq!(
                 classify(ctx(IDEMPOTENT), answer(code)),
-                Action::Fail {
-                    failure: Failure::Broker,
-                    bump: true
-                },
+                Action::Fail(Failure::Broker),
                 "{code:?}"
             );
             assert_eq!(
                 classify(ctx(Mode::Plain), answer(code)),
-                Action::Fail {
-                    failure: Failure::Broker,
-                    bump: false
-                }
+                Action::Fail(Failure::Broker)
             );
             assert_eq!(
                 classify(ctx(TV2), answer(code)),
-                Action::Fail {
-                    failure: Failure::Abortable,
-                    bump: false
-                }
+                Action::Fail(Failure::Abortable)
             );
         }
     }
 
     /// OOSN never resends the identical sequence: it fails the head batch
-    /// non-fatally and bumps.
+    /// non-fatally.
     #[test]
-    fn out_of_order_fails_the_head_batch_and_bumps() {
+    fn out_of_order_fails_the_head_batch() {
         assert_eq!(
             classify(ctx(IDEMPOTENT), answer(E::OutOfOrderSequenceNumber)),
-            Action::Fail {
-                failure: Failure::OutOfOrder,
-                bump: true
-            }
+            Action::Fail(Failure::OutOfOrder)
         );
         assert!(matches!(
             classify(ctx(TV1), answer(E::OutOfOrderSequenceNumber)),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
-            }
+            Action::Fail(Failure::Abortable)
         ));
     }
 
@@ -401,17 +389,11 @@ mod tests {
         };
         assert_eq!(
             classify(ctx(IDEMPOTENT), lost),
-            Action::Fail {
-                failure: Failure::OutOfOrder,
-                bump: true
-            }
+            Action::Fail(Failure::OutOfOrder)
         );
         assert!(matches!(
             classify(ctx(TV1), benign),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
-            }
+            Action::Fail(Failure::Abortable)
         ));
     }
 
@@ -435,10 +417,7 @@ mod tests {
         );
         assert!(matches!(
             classify(ctx(TV2), answer(E::InvalidProducerEpoch)),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
-            }
+            Action::Fail(Failure::Abortable)
         ));
     }
 
@@ -460,10 +439,7 @@ mod tests {
         );
         assert!(matches!(
             classify(ctx(TV1), answer(E::InvalidProducerIdMapping)),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
-            }
+            Action::Fail(Failure::Abortable)
         ));
     }
 
@@ -471,10 +447,7 @@ mod tests {
     fn transaction_abortable_is_abortable() {
         assert!(matches!(
             classify(ctx(TV2), answer(E::TransactionAbortable)),
-            Action::Fail {
-                failure: Failure::Abortable,
-                ..
-            }
+            Action::Fail(Failure::Abortable)
         ));
     }
 
@@ -512,6 +485,40 @@ mod tests {
         let bumped = first.bumped(2).unwrap();
         let stamp = seq.stamp(bumped, 1);
         assert_eq!((stamp.epoch, stamp.base_sequence), (1, 0));
+    }
+
+    #[test]
+    fn a_range_given_back_is_the_next_one_in_any_order() {
+        let identity = Identity {
+            producer_id: 7,
+            epoch: 0,
+            generation: 1,
+        };
+        for start in [0, 100, i32::MAX - 4] {
+            for head_first in [true, false] {
+                let mut seq = PartitionSeq {
+                    generation: 1,
+                    next: start,
+                };
+                let head = seq.stamp(identity, 10);
+                let tail = head.after(5);
+                let order = if head_first {
+                    [head, tail]
+                } else {
+                    [tail, head]
+                };
+                for stamp in order {
+                    seq.give_back(stamp);
+                }
+                assert_eq!(seq.next, start, "head first: {head_first}");
+            }
+        }
+        // A range of an earlier identity says nothing about this one.
+        let mut seq = PartitionSeq::default();
+        let old = seq.stamp(identity, 10);
+        seq.stamp(identity.bumped(2).unwrap(), 3);
+        seq.give_back(old);
+        assert_eq!(seq.next, 3);
     }
 
     #[test]
