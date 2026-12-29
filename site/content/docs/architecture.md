@@ -19,7 +19,7 @@ coordination connection and each producer runs one send-engine task.
 
 | Principle | What it means |
 |---|---|
-| No C library | TLS is rustls; every codec decodes in Rust. The default build compiles C only inside `ring`; the `zstd` (encoding), `rustls-aws-lc-rs` and `aws-msk` features add more. `just no-c` checks the graph |
+| No C library | TLS is rustls; every codec decodes in Rust. The default build compiles C only for `aws-lc-rs`, the TLS backend; the `zstd` (encoding) feature adds more, and `rustls-no-provider` in place of the defaults compiles none. `just no-c` checks the graph |
 | Tokio only | The connection loop, send engine, timers and idle evictor use Tokio directly; cancellation safety is reasoned about in Tokio's semantics |
 | No unsafe code | `#![deny(unsafe_code)]` on the crate |
 | Shared buffers | `bytes::Bytes` throughout; decoded records are slices of the fetched response |

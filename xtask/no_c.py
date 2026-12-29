@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""The default build compiles no C except `ring`'s, and links no system library.
+"""The default build compiles no C except AWS-LC, and links no system library.
 
 For every target in TARGETS the default-feature graph (normal and build edges,
 no dev-dependencies) is resolved with `cargo tree --offline --locked` — no
 build, no network — and the check fails when:
 
-  * `cmake`, `bindgen`, `pkg-config` or `openssl-sys` is anywhere in it;
+  * `cmake`, `bindgen`, `pkg-config` or `openssl-sys` is anywhere in it, other than
+    below a crate in CMAKE_OPTIONAL;
   * a `*-sys` crate is in it that SYS_ALLOWLIST does not name;
-  * a crate other than `ring` reaches `cc` through its build-dependencies.
+  * a crate other than `aws-lc-sys` reaches `cc` through its build-dependencies.
 
 Each violation names the crate and the dependency path from krafka.
+
+The same holds, with no exception for AWS-LC, for `rustls-no-provider` with the
+default features off: that graph compiles no C and holds no built-in backend.
 
 It then resolves each named feature added to the defaults (on the host
 target) and fails when the C it needs differs from FEATURE_C.
@@ -38,7 +42,14 @@ TARGETS = (
 )
 
 # The one crate allowed to compile C in the default build.
-C_ALLOWED = {"ring"}
+C_ALLOWED = {"aws-lc-sys"}
+
+# The built-in crypto backends, which `rustls-no-provider` alone must not pull in.
+BACKENDS = {"ring", "aws-lc-rs", "aws-lc-sys"}
+
+# Crates that depend on the `cmake` and `pkg-config` crates and build without
+# either tool: `just test-aws-lc` builds aws-lc-sys with CMake made unavailable.
+CMAKE_OPTIONAL = {"aws-lc-sys"}
 
 BANNED = {
     "cmake": "needs CMake installed",
@@ -60,13 +71,14 @@ SYS_ALLOWLIST = {
 # causes it.
 FEATURE_C: dict[str, tuple[str | None, str | None]] = {
     "zstd": ("cc", "zstd-sys"),
-    "rustls-aws-lc-rs": ("cmake", "aws-lc-sys"),
-    "aws-msk": ("cmake", "aws-lc-sys"),
+    "ring": ("cc", "ring"),
+    "aws-msk": (None, None),
     "oauth-oidc": (None, None),
     "tls-encrypted-keys": (None, None),
     "native-tls-roots": (None, None),
     "unstable-protocol": (None, None),
     "test-broker": (None, None),
+    "rustls-no-provider": (None, None),
 }
 
 
@@ -162,12 +174,14 @@ def node_id(content: str) -> str:
     return f"{parts[0]} {parts[1]}"
 
 
-def cargo_tree(target: str, features: str | None, manifest: Path) -> Graph:
+def cargo_tree(target: str, features: str | None, manifest: Path, defaults: bool = True) -> Graph:
     cmd = [
         "cargo", "tree", "--offline", "--locked", "--charset", "ascii", "--color", "never",
         "-e", "normal,build", "--target", target,
         "--manifest-path", str(manifest),
     ]
+    if not defaults:
+        cmd.append("--no-default-features")
     if features:
         cmd += ["--features", features]
     out = subprocess.run(cmd, cwd=manifest.parent, capture_output=True, text=True)
@@ -176,15 +190,18 @@ def cargo_tree(target: str, features: str | None, manifest: Path) -> Graph:
     return parse_tree(out.stdout)
 
 
-def violations(graph: Graph) -> list[str]:
+def violations(graph: Graph, c_allowed: set[str] = C_ALLOWED) -> list[str]:
     found: list[str] = []
     for node in sorted(graph.nodes()):
         name = name_of(node)
+        needed_by = {name_of(p) for p, _ in graph.parents.get(node, ())}
+        if name in BANNED and needed_by and needed_by <= CMAKE_OPTIONAL:
+            continue
         if name in BANNED:
             found.append(f"`{name}` ({BANNED[name]}): {graph.path_to(node)}")
-        elif name.endswith("-sys") and name not in SYS_ALLOWLIST:
+        elif name.endswith("-sys") and name not in SYS_ALLOWLIST and name not in c_allowed:
             found.append(f"`{name}` is a -sys crate outside the allowlist: {graph.path_to(node)}")
-        if name in C_ALLOWED:
+        if name in c_allowed:
             continue
         for child, kind in graph.children.get(node, ()):
             if kind == "build" and graph.reaches(child, "cc"):
@@ -196,8 +213,8 @@ def violations(graph: Graph) -> list[str]:
 def c_requirement(graph: Graph, baseline: Graph) -> tuple[str | None, str | None]:
     """The C a feature adds over the default graph, and the crate causing it."""
     new = {name_of(n) for n in graph.nodes()} - {name_of(n) for n in baseline.nodes()}
-    if "cmake" in new:
-        return "cmake", culprit(graph, "cmake")
+    if "cmake" in new and (crate := culprit(graph, "cmake")):
+        return "cmake", crate
     for node in sorted(graph.nodes()):
         name = name_of(node)
         if name in C_ALLOWED or name not in new:
@@ -211,7 +228,7 @@ def c_requirement(graph: Graph, baseline: Graph) -> tuple[str | None, str | None
 def culprit(graph: Graph, tool: str) -> str | None:
     for node in sorted(graph.nodes()):
         for child, kind in graph.children.get(node, ()):
-            if kind == "build" and name_of(child) == tool:
+            if kind == "build" and name_of(child) == tool and name_of(node) not in CMAKE_OPTIONAL:
                 return name_of(node)
     return None
 
@@ -226,6 +243,12 @@ def check(manifest: Path, check_features: bool = True) -> list[str]:
     for target in TARGETS:
         for v in violations(cargo_tree(target, None, manifest)):
             problems.append(f"[{target}] {v}")
+        bare = cargo_tree(target, "rustls-no-provider", manifest, defaults=False)
+        for v in violations(bare, c_allowed=set()):
+            problems.append(f"[{target}, rustls-no-provider only] {v}")
+        for node in sorted(bare.nodes()):
+            if name_of(node) in BACKENDS:
+                problems.append(f"[{target}, rustls-no-provider only] built-in backend: {bare.path_to(node)}")
     if check_features:
         host = host_target()
         baseline = cargo_tree(host, None, manifest)
@@ -251,12 +274,13 @@ def main() -> int:
         return self_test()
     problems = check(ROOT / "Cargo.toml")
     if problems:
-        print("✗ no-c: the default build compiles C beyond ring's, or a feature's C changed", file=sys.stderr)
+        print("✗ no-c: the default build compiles C beyond AWS-LC, or a feature's C changed", file=sys.stderr)
         for p in problems:
             print(f"  {p}", file=sys.stderr)
         return 1
     print(
-        f"✓ no-c: default graph on {len(TARGETS)} targets has no C outside `ring`; "
+        f"✓ no-c: default graph on {len(TARGETS)} targets has no C outside AWS-LC, "
+        f"and none at all with `rustls-no-provider` alone; "
         f"{len(FEATURE_C)} features match their recorded C requirement"
     )
     return 0
@@ -275,6 +299,10 @@ def self_test() -> int:
         "cc-build-dep": ("default = [", "default = [\"zstd\", ", "compiles C"),
         # cmake as a build dependency of the crate itself.
         "cmake-build-dep": ("[dev-dependencies]\n", "[build-dependencies]\ncmake = \"0.1\"\n\n[dev-dependencies]\n", "cmake"),
+        # A second backend, and so a second C build, in the default features.
+        "default-ring": ("default = [", "default = [\"ring\", ", "`ring` compiles C"),
+        # A built-in backend enabled by the feature that promises none.
+        "rustls-no-provider-ring": ("rustls-no-provider = []", "rustls-no-provider = [\"ring\"]", "built-in backend"),
     }
     failures = 0
     for name, (anchor, replacement, expect) in plants.items():

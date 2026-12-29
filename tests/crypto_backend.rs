@@ -1,7 +1,7 @@
 //! Regression test: TLS configuration must not depend on rustls resolving a
 //! crypto backend from its own crate features.
 //!
-//! Cargo features are additive, so `--features rustls-aws-lc-rs` (or
+//! Cargo features are additive, so `--features aws-lc-rs` (or
 //! `--all-features`) leaves *both* `ring` and `aws_lc_rs` enabled on rustls.
 //! In that state `rustls::ClientConfig::builder()` panics unless the
 //! application has already called `CryptoProvider::install_default()`.
@@ -11,7 +11,7 @@
 //! application that just enabled the aws-lc-rs backend. A panic here means the
 //! crate has regressed to feature-based backend resolution somewhere.
 
-#![cfg(feature = "internal")]
+#![cfg(all(feature = "internal", any(feature = "ring", feature = "aws-lc-rs")))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use krafka::auth::TlsConfig;

@@ -26,7 +26,7 @@ use rustls_native_certs::load_native_certs;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::auth::{
     ClientIdentitySource, PemSource, TlsConfig, TlsIdentity, TlsIdentityProviderHandle,
@@ -67,7 +67,7 @@ pub async fn build_tls_config(
     // Cheap: in-memory material is behind `Arc`, so no key bytes are copied.
     let config = config.clone();
     tokio::task::spawn_blocking(move || {
-        client_config(resolve_crypto_provider(), &config, fetched.as_ref())
+        client_config(resolve_crypto_provider()?, &config, fetched.as_ref())
     })
     .await
     .map_err(|e| KrafkaError::config(format!("Failed to spawn blocking task: {e}")))?
@@ -195,7 +195,7 @@ pub(crate) fn is_tls_verdict(error: &std::io::Error) -> bool {
 /// provider; the OIDC builder sets none.
 #[cfg(any(feature = "oauth-oidc", test))]
 pub(crate) fn build_tls_config_sync(config: &TlsConfig) -> Result<ClientConfig> {
-    client_config(resolve_crypto_provider(), config, None)
+    client_config(resolve_crypto_provider()?, config, None)
 }
 
 /// Build a [`ClientConfig`] on `provider`, with `fetched` the identity a
@@ -226,7 +226,7 @@ fn client_config(
     // Never `ClientConfig::builder()`: that helper resolves the backend from
     // rustls' own crate features and *panics* when both `ring` and `aws_lc_rs`
     // are compiled in with no process-level provider installed. Cargo features
-    // are additive, so `--features rustls-aws-lc-rs` keeps the default `ring`
+    // are additive, so `--features ring` keeps the default `aws-lc-rs`
     // and reaches exactly that state — as does `--all-features`. Going through
     // `resolve_crypto_provider` is what makes the additive-backend contract
     // documented in `lib.rs` true on the verifying path, not just the
@@ -714,37 +714,57 @@ fn parse_identity(
     Ok((certs, key))
 }
 
-/// Resolve the crypto provider: prefer the globally-installed default,
-/// fall back to the compiled-in backend (aws-lc-rs when the
-/// `rustls-aws-lc-rs` feature is enabled, else ring).
+/// The process-default provider if the application installed one, else the
+/// compiled-in backend: aws-lc-rs (`aws-lc-rs`) before ring.
 ///
-/// The aws-lc-rs default offers the hybrid post-quantum `X25519MLKEM768`
-/// first (the crate forwards rustls's `prefer-post-quantum`); ring offers no
-/// post-quantum group. An application that installs its own process-default
+/// aws-lc-rs offers the hybrid post-quantum `X25519MLKEM768` first; ring
+/// offers no post-quantum group. An application that installs its own process-default
 /// provider chooses the key-exchange groups itself.
-pub(crate) fn resolve_crypto_provider() -> Arc<CryptoProvider> {
-    CryptoProvider::get_default().cloned().unwrap_or_else(|| {
-        #[cfg(feature = "rustls-aws-lc-rs")]
-        {
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-        }
-        #[cfg(all(feature = "ring", not(feature = "rustls-aws-lc-rs")))]
-        {
-            // rustls 0.23.48 deprecated ring for lacking PQ. This backend
-            // deliberately targets ring-only builds, as documented above.
-            #[allow(deprecated)]
-            let provider = rustls::crypto::ring::default_provider();
-            Arc::new(provider)
-        }
-        // Only reachable when no backend feature is set, which the
-        // `compile_error!` in `lib.rs` already rejects. Present so that the
-        // build fails with that message alone rather than a confusing
-        // type-mismatch alongside it.
-        #[cfg(not(any(feature = "ring", feature = "rustls-aws-lc-rs")))]
-        {
-            unreachable!("lib.rs compile_error! guarantees a crypto backend")
-        }
-    })
+///
+/// # Errors
+///
+/// [`KrafkaError::Config`] when no provider is installed and no backend is
+/// compiled in (`rustls-no-provider` alone).
+pub(crate) fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>> {
+    let (provider, source) = match CryptoProvider::get_default() {
+        Some(installed) => (Arc::clone(installed), "process default"),
+        None => builtin_provider()?,
+    };
+    debug!(provider = source, "TLS crypto provider selected");
+    Ok(provider)
+}
+
+#[cfg(feature = "aws-lc-rs")]
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_provider() -> Result<(Arc<CryptoProvider>, &'static str)> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Ok((Arc::new(provider), "aws-lc-rs"))
+}
+
+// rustls deprecates its ring provider for lacking post-quantum key exchange;
+// the `ring` feature selects it on purpose.
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+#[allow(deprecated, clippy::unnecessary_wraps)]
+fn builtin_provider() -> Result<(Arc<CryptoProvider>, &'static str)> {
+    let provider = rustls::crypto::ring::default_provider();
+    Ok((Arc::new(provider), "ring"))
+}
+
+/// The library's tests stand on Graviola where no backend is compiled in;
+/// `tests/no_provider.rs` covers the build applications get.
+#[cfg(all(test, not(any(feature = "ring", feature = "aws-lc-rs"))))]
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_provider() -> Result<(Arc<CryptoProvider>, &'static str)> {
+    Ok((Arc::new(rustls_graviola::default_provider()), "graviola"))
+}
+
+#[cfg(not(any(test, feature = "ring", feature = "aws-lc-rs")))]
+fn builtin_provider() -> Result<(Arc<CryptoProvider>, &'static str)> {
+    Err(KrafkaError::config(
+        "TLS needs a crypto provider, and none is installed: call \
+         `CryptoProvider::install_default()` on a rustls provider before \
+         connecting, or enable krafka's `ring` or `aws-lc-rs` feature",
+    ))
 }
 
 /// Create the insecure builder that skips certificate verification.
@@ -876,17 +896,8 @@ mod tests {
         assert!(found, "the I/O error must remain in the cause chain");
     }
 
-    fn setup_crypto_provider() {
-        // Install the default crypto provider for tests.
-        #[cfg(feature = "rustls-aws-lc-rs")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(all(feature = "ring", not(feature = "rustls-aws-lc-rs")))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     #[test]
     fn test_build_tls_config_defaults() {
-        setup_crypto_provider();
         let config = TlsConfig::new();
         let result = build_tls_config_sync(&config);
         assert!(result.is_ok());
@@ -895,7 +906,6 @@ mod tests {
     #[test]
     #[cfg(not(feature = "native-tls-roots"))]
     fn test_build_tls_config_native_roots_requires_feature() {
-        setup_crypto_provider();
         // `with_native_roots()` is feature-gated, so set the field directly
         // to exercise the runtime fallback in `load_default_roots`.
         let mut config = TlsConfig::new();
@@ -909,7 +919,6 @@ mod tests {
 
     #[test]
     fn test_build_tls_config_insecure_succeeds() {
-        setup_crypto_provider();
         let config = TlsConfig::insecure();
         let result = build_tls_config_sync(&config);
         assert!(
@@ -932,7 +941,6 @@ mod tests {
 
     #[test]
     fn test_build_tls_connector() {
-        setup_crypto_provider();
         let config = TlsConfig::new();
         let result = build_tls_config_sync(&config).map(|c| TlsConnector::from(Arc::new(c)));
         assert!(result.is_ok());
@@ -940,7 +948,6 @@ mod tests {
 
     #[test]
     fn test_alpn_protocols_set() {
-        setup_crypto_provider();
         let config = TlsConfig::new().with_kafka_alpn();
         let tls_config = build_tls_config_sync(&config).unwrap();
         assert_eq!(tls_config.alpn_protocols, vec![b"kafka".to_vec()]);
@@ -948,7 +955,6 @@ mod tests {
 
     #[test]
     fn test_alpn_protocols_empty_by_default() {
-        setup_crypto_provider();
         let config = TlsConfig::new();
         let tls_config = build_tls_config_sync(&config).unwrap();
         assert!(tls_config.alpn_protocols.is_empty());
@@ -956,7 +962,6 @@ mod tests {
 
     #[test]
     fn test_alpn_custom_protocols() {
-        setup_crypto_provider();
         let config = TlsConfig::new().with_alpn_protocols(vec![b"kafka".to_vec(), b"h2".to_vec()]);
         let tls_config = build_tls_config_sync(&config).unwrap();
         assert_eq!(
@@ -995,7 +1000,6 @@ mod tests {
     }
 
     fn client_auth_error(key: &str, password: Option<&str>) -> String {
-        setup_crypto_provider();
         build_tls_config_sync(&client_auth_config(key, password))
             .expect_err("loading the client key must fail")
             .to_string()
@@ -1003,7 +1007,6 @@ mod tests {
 
     #[test]
     fn unencrypted_key_ignores_a_passphrase() {
-        setup_crypto_provider();
         for password in [None, Some("krafka-test")] {
             build_tls_config_sync(&client_auth_config("client.key", password))
                 .expect("an unencrypted key loads with or without a passphrase");
@@ -1031,7 +1034,6 @@ mod tests {
     #[test]
     #[cfg(feature = "tls-encrypted-keys")]
     fn encrypted_pkcs8_keys_decrypt() {
-        setup_crypto_provider();
         for key in ["client-pbes2.key", "client-scrypt.key"] {
             build_tls_config_sync(&client_auth_config(key, Some("krafka-test")))
                 .unwrap_or_else(|e| panic!("{key} must decrypt: {e}"));
@@ -1041,7 +1043,6 @@ mod tests {
     #[test]
     #[cfg(feature = "tls-encrypted-keys")]
     fn encrypted_key_in_a_bundle_with_its_certificate_decrypts() {
-        setup_crypto_provider();
         let dir = std::env::temp_dir().join(format!("krafka-tls-bundle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bundle = dir.join("bundle.pem");
@@ -1086,7 +1087,6 @@ mod tests {
     /// would see a client without a certificate.
     #[test]
     fn a_key_passphrase_without_a_key_is_a_config_error() {
-        setup_crypto_provider();
         for mut config in [TlsConfig::new(), TlsConfig::insecure()] {
             config.client_key_password = Some(zeroize::Zeroizing::new("krafka-test".into()));
             let err = build_tls_config_sync(&config)
@@ -1132,7 +1132,6 @@ mod tests {
 
     #[tokio::test]
     async fn mtls_from_in_memory_pem_presents_the_client_certificate() {
-        setup_crypto_provider();
         let config = TlsConfig::new()
             .with_ca_cert_pem(testdata_bytes("ca.pem"))
             .with_client_cert_pem(testdata_bytes("client.pem"), testdata_bytes("client.key"));
@@ -1152,7 +1151,6 @@ mod tests {
     /// neither a path nor the key.
     #[test]
     fn a_key_from_memory_loads_like_the_same_file() {
-        setup_crypto_provider();
         let mut cases: Vec<(&str, Option<&str>)> = vec![
             ("client.key", None),
             ("client.key", Some("krafka-test")),
@@ -1186,7 +1184,6 @@ mod tests {
 
     #[test]
     fn legacy_encrypted_key_in_memory_names_the_conversion_without_a_path() {
-        setup_crypto_provider();
         let err = build_tls_config_sync(&pem_auth_config("client-legacy.key", None))
             .unwrap_err()
             .to_string();
@@ -1206,7 +1203,6 @@ mod tests {
     }
 
     async fn crl_handshake(config: &TlsConfig) -> Result<()> {
-        setup_crypto_provider();
         let connector = build_tls_connector(config, Duration::from_secs(30)).await?;
         test_support::presented_to("crl/broker-chain.pem", "crl/broker.key", &connector)
             .await
@@ -1288,7 +1284,6 @@ mod tests {
 
     #[test]
     fn crl_source_without_a_usable_list_is_a_configuration_error() {
-        setup_crypto_provider();
         let base = || crl_config(&[]);
         let cases = [
             (base().with_crl_pem(""), "no revocation list found"),
@@ -1318,7 +1313,6 @@ mod tests {
 
     #[test]
     fn material_with_no_certificate_is_rejected_at_build() {
-        setup_crypto_provider();
         let dir = std::env::temp_dir().join(format!("krafka-tls-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let empty = dir.join("empty.pem");
@@ -1355,7 +1349,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_in_memory_ca_pins() {
-        setup_crypto_provider();
         // `client.pem` is a CA, but not the one that issued `server.pem`.
         let config = TlsConfig::new().with_ca_cert_pem(testdata_bytes("client.pem"));
         let connector = build_tls_connector(&config, Duration::from_secs(30))
@@ -1366,15 +1359,14 @@ mod tests {
 
     #[test]
     fn a_provider_identity_is_parsed_and_named_as_such() {
-        setup_crypto_provider();
         let config = TlsConfig::new()
             .with_client_identity_provider(|| async { Ok(TlsIdentity::from_pem("", Vec::new())) });
         let good =
             TlsIdentity::from_pem(testdata_bytes("client.pem"), testdata_bytes("client.key"));
-        client_config(resolve_crypto_provider(), &config, Some(&good)).unwrap();
+        client_config(test_support::provider(), &config, Some(&good)).unwrap();
 
         let bad = TlsIdentity::from_pem(testdata_bytes("client.pem"), b"not a key".to_vec());
-        let err = client_config(resolve_crypto_provider(), &config, Some(&bad))
+        let err = client_config(test_support::provider(), &config, Some(&bad))
             .unwrap_err()
             .to_string();
         assert!(err.contains("client key (identity provider)"), "got: {err}");
@@ -1387,7 +1379,6 @@ mod tests {
     #[test]
     #[cfg(feature = "tls-encrypted-keys")]
     fn an_identity_passphrase_wins_over_the_config_one() {
-        setup_crypto_provider();
         let identity = |password: Option<&str>| {
             let id = TlsIdentity::from_pem(
                 testdata_bytes("client.pem"),
@@ -1406,7 +1397,7 @@ mod tests {
                 .with_client_key_password(password)
         };
         let build = |config: &TlsConfig, id: &TlsIdentity| {
-            client_config(resolve_crypto_provider(), config, Some(id))
+            client_config(test_support::provider(), config, Some(id))
         };
 
         build(&config("wrong"), &identity(Some("krafka-test")))
@@ -1419,7 +1410,7 @@ mod tests {
 
     // ── key exchange ─────────────────────────────────────────────────────
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(feature = "aws-lc-rs")]
     /// Accept one TLS 1.3 connection with `server`, then report the group
     /// the client negotiated and whether it took a HelloRetryRequest.
     async fn handshake(
@@ -1450,7 +1441,7 @@ mod tests {
 
     /// A TLS 1.3 server holding `server.pem` (issued by `ca.pem`) that
     /// accepts exactly `kx_groups`.
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(feature = "aws-lc-rs")]
     fn server_offering(
         kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
     ) -> rustls::ServerConfig {
@@ -1469,23 +1460,20 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(feature = "aws-lc-rs")]
     fn trusting_test_ca() -> TlsConfig {
         TlsConfig::new().with_ca_cert(testdata("ca.pem"))
     }
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(feature = "aws-lc-rs")]
     mod post_quantum {
         use super::*;
         use rustls::crypto::aws_lc_rs::{DEFAULT_KX_GROUPS, kx_group};
         use rustls::{HandshakeKind, NamedGroup};
 
-        /// Independent of other crates' features: `just test-aws-lc` runs
-        /// this without `aws-msk`, whose dependencies also enable
-        /// `prefer-post-quantum`.
         #[test]
         fn the_hybrid_group_is_offered_first() {
-            let first = resolve_crypto_provider().kx_groups[0].name();
+            let first = test_support::provider().kx_groups[0].name();
             assert_eq!(first, NamedGroup::X25519MLKEM768);
         }
 
@@ -1515,15 +1503,36 @@ mod tests {
             assert_eq!(kind, HandshakeKind::Full);
         }
 
+        /// The groups of a broker on Java 17 or 21. The first ClientHello has
+        /// a secp384r1 share as well, so the fallback costs no round trip.
         #[tokio::test]
-        async fn a_classical_only_server_falls_back_to_x25519() {
-            let (group, _) = handshake(
+        async fn a_classical_only_server_is_reached_without_a_retry() {
+            let (group, kind) = handshake(
+                server_offering(vec![
+                    kx_group::X25519,
+                    kx_group::SECP256R1,
+                    kx_group::SECP384R1,
+                ]),
+                build_tls_config_sync(&trusting_test_ca()).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(group, NamedGroup::secp384r1);
+            assert_eq!(kind, HandshakeKind::Full);
+        }
+
+        /// Negative control: a server that accepts neither share sent first
+        /// asks for another one.
+        #[tokio::test]
+        async fn a_server_without_either_first_share_needs_a_retry() {
+            let (group, kind) = handshake(
                 server_offering(vec![kx_group::X25519]),
                 build_tls_config_sync(&trusting_test_ca()).unwrap(),
             )
             .await
             .unwrap();
             assert_eq!(group, NamedGroup::X25519);
+            assert_eq!(kind, HandshakeKind::FullWithHelloRetryRequest);
         }
 
         /// Negative control: the PQ-only server refuses a client that cannot
@@ -1531,6 +1540,7 @@ mod tests {
         #[cfg(feature = "ring")]
         #[tokio::test]
         async fn ring_cannot_reach_a_pq_only_server() {
+            #[allow(deprecated)]
             let ring = Arc::new(rustls::crypto::ring::default_provider());
             assert!(
                 ring.kx_groups
@@ -1546,11 +1556,11 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     #[test]
     fn ring_offers_no_post_quantum_group() {
         assert!(
-            resolve_crypto_provider()
+            test_support::provider()
                 .kx_groups
                 .iter()
                 .all(|g| g.name() != rustls::NamedGroup::X25519MLKEM768)
@@ -1565,6 +1575,11 @@ pub(crate) mod test_support {
     use super::*;
     use rustls::DistinguishedName;
     use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+
+    /// The provider the client under test uses.
+    pub(crate) fn provider() -> Arc<CryptoProvider> {
+        resolve_crypto_provider().unwrap()
+    }
 
     pub(crate) fn testdata_bytes(name: &str) -> Vec<u8> {
         std::fs::read(format!(
@@ -1647,7 +1662,7 @@ pub(crate) mod test_support {
         key: &str,
         connector: &TlsConnector,
     ) -> Result<Option<CertificateDer<'static>>> {
-        let provider = resolve_crypto_provider();
+        let provider = provider();
         let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()

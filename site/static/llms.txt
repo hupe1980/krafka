@@ -1,6 +1,6 @@
 # krafka
 
-> krafka is an Apache Kafka client for Rust (Tokio) and Python (asyncio). It supports Kafka 3.9+ and Redpanda without librdkafka. It includes transactional producers, consumer groups, admin operations and a test broker.
+> krafka is an Apache Kafka client for Rust (Tokio) and Python (asyncio). It supports Kafka 3.9+ and Redpanda without librdkafka. It includes transactional producers, consumer groups, share groups, admin operations and a test broker. TLS is rustls with aws-lc-rs and post-quantum key exchange by default; ring or any rustls provider can replace it.
 
 - Crate: https://crates.io/crates/krafka
 - Python package: https://pypi.org/project/krafka/
@@ -18,7 +18,7 @@
 - [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
 - [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups and the KRaft quorum
 - [Python](https://hupe1980.github.io/krafka/docs/python/): the asyncio package
-- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, certificate revocation lists, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
+- [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, crypto backends, post-quantum key exchange, certificate revocation lists, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
 - [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Amazon MSK, Azure Event Hubs, Google Managed Kafka, Confluent Cloud
 - [Interceptors](https://hupe1980.github.io/krafka/docs/interceptors/): producer and consumer hooks
 - [Production checklist](https://hupe1980.github.io/krafka/docs/production/): what to decide before going live

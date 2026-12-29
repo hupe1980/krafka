@@ -44,15 +44,16 @@ table.
 | Feature | Default | Gates API versions | Description |
 |---------|---------|--------------------|-------------|
 | `zstd` | no | — | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
-| `aws-msk` | no | — | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `aws-msk` | no | — | Amazon MSK IAM with AWS region discovery and cached credentials. |
 | `oauth-oidc` | no | — | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions, and the RFC 7523 jwt-bearer grant. |
 | `native-tls-roots` | no | — | Platform root certificates for rustls. |
 | `tls-encrypted-keys` | no | — | Passphrase-encrypted PKCS#8 client keys. |
 | `unstable-protocol` | no | `InitProducerId` v6 | Unstable Kafka API versions. Outside semver. |
 | `test-broker` | no | — | In-process fake Kafka cluster for tests. Outside semver. |
 | `internal` | no | — | Private benchmark and fuzzing APIs. Outside semver. |
-| `ring` | **yes** | — | rustls with `ring`. Requires a C compiler. |
-| `rustls-aws-lc-rs` | no | — | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `aws-lc-rs` | **yes** | — | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler. |
+| `ring` | no | — | rustls with `ring`. Builds faster; no post-quantum key exchange. Requires a C compiler (via `ring`). |
+| `rustls-no-provider` | no | — | No built-in TLS backend: your application installs a rustls `CryptoProvider`, or uses no TLS. |
 <!-- /generated -->
 
 ## Connection Configuration (`Kafka::builder`)

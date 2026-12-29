@@ -15,7 +15,9 @@ bytes = "1"
 path = ".."
 # `oauth-oidc` compiles the HTTP parser `fuzz_oidc_http` reaches; `zstd` the
 # encoder `fuzz_decompression_cap` builds zstd bombs with.
-features = ["unstable-protocol", "internal", "oauth-oidc", "zstd"]
+# No target makes a TLS connection, and AWS-LC needs CMake under a sanitizer.
+default-features = false
+features = ["rustls-no-provider", "unstable-protocol", "internal", "oauth-oidc", "zstd"]
 
 # Prevent this from interfering with workspaces
 [workspace]

@@ -11,9 +11,9 @@ seo_title = "Troubleshooting Kafka Consumers and Producers in Rust"
 Most Kafka client problems are configuration, not bugs: a new group starting at
 the end of the log, auto-commit skipping records after a crash, processing that
 outlasts `max_poll_interval`, or brokers advertising an address the client
-cannot reach. Find the symptom below, then check the causes in order. For what an error means and
-whether it is retriable, see [Error Handling](@/docs/errors.md). For a stall,
-start with the busy and active timers in [Metrics](@/docs/metrics.md) and
+cannot reach. Find the symptom below, then check the causes in order. For what
+an error means and whether it is retriable, see
+[Error Handling](@/docs/errors.md). For a stall, start with the busy and active timers in [Metrics](@/docs/metrics.md) and
 enable `krafka::network=debug` to see which broker handled each request.
 
 ## The consumer receives nothing
@@ -116,6 +116,15 @@ there. Later requests go to the addresses the brokers advertise
 (`advertised.listeners`). An address that is reachable only inside a container
 network fails from outside it. Enable `krafka::network=debug` to see which
 broker handled each request.
+
+## The TLS handshake hangs or resets
+
+- **A middlebox drops the large ClientHello.** Post-quantum key exchange makes
+  the first TLS message over 1 KB larger. If plaintext connections work on the
+  same path, [turn the hybrid group off](@/docs/authentication.md#key-exchange-and-post-quantum)
+  to confirm it.
+- **The listener is not TLS.** A plaintext listener closes or ignores a TLS
+  handshake. Check the port against the broker's `listeners`.
 
 ## Authentication fails after running for a while
 

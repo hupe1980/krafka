@@ -456,6 +456,7 @@ impl TlsFront {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
         #[cfg(feature = "ring")]
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         #[cfg(not(feature = "ring"))]
         let provider = rustls::crypto::aws_lc_rs::default_provider();

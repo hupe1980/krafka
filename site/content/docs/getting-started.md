@@ -50,8 +50,9 @@ cargo add krafka --features aws-msk
 
 | Feature | Default | Adds |
 |---|---|---|
-| `ring` | yes | The `ring` TLS crypto backend |
-| `rustls-aws-lc-rs` | | The `aws-lc-rs` TLS backend, with post-quantum key exchange; selected over `ring` when both are on |
+| `aws-lc-rs` | yes | The `aws-lc-rs` TLS backend, with post-quantum key exchange; used when both backends are on |
+| `ring` | | The `ring` TLS backend: builds faster, no post-quantum key exchange |
+| `rustls-no-provider` | | No built-in TLS backend: you [install a rustls provider](@/docs/authentication.md#bring-your-own-provider), or use no TLS |
 | `zstd` | | Zstd *compression* on the producer (Zstd decompression is always available) |
 | `aws-msk` | | AWS MSK IAM with the AWS SDK credential chain |
 | `oauth-oidc` | | The built-in OIDC token provider for SASL/OAUTHBEARER |
@@ -62,7 +63,8 @@ cargo add krafka --features aws-msk
 
 gzip, Snappy and LZ4 compression, Zstd decompression, the share consumer,
 SOCKS5 and client telemetry are always compiled in. The default build compiles
-C only for `ring`; `zstd`, `rustls-aws-lc-rs` and `aws-msk` compile more.
+C only for `aws-lc-rs`; `ring` and `zstd` compile more. With
+`rustls-no-provider` in place of the default features, krafka compiles no C.
 
 ## Prerequisites
 

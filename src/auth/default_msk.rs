@@ -147,7 +147,8 @@ impl DefaultMskProvider {
 
 /// Classify an SDK credential failure: a timeout or a provider error (an STS
 /// 503, an unreachable metadata endpoint) may pass and is retriable; missing
-/// or invalid configuration is not.
+/// or invalid configuration is not, and its message carries the causes, which
+/// `KrafkaError::Config` has no field for.
 fn provider_error(error: CredentialsError) -> KrafkaError {
     let message = format!("Failed to load AWS credentials: {error}");
     match error {
@@ -155,7 +156,15 @@ fn provider_error(error: CredentialsError) -> KrafkaError {
         CredentialsError::ProviderError(_) => {
             KrafkaError::network_caused(std::io::ErrorKind::Other, message, error)
         }
-        _ => KrafkaError::config(message),
+        _ => {
+            let mut message = message;
+            let mut cause = std::error::Error::source(&error);
+            while let Some(e) = cause {
+                message.push_str(&format!(": {e}"));
+                cause = e.source();
+            }
+            KrafkaError::config(message)
+        }
     }
 }
 
@@ -341,6 +350,8 @@ mod tests {
             assert!(!error.is_fatal(), "{error:?}");
             if !retriable {
                 assert!(matches!(error, KrafkaError::Config { .. }), "{error:?}");
+                let cause = std::error::Error::source(&make()).unwrap().to_string();
+                assert!(error.to_string().ends_with(&cause), "{error}");
             }
         }
     }

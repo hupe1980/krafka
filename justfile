@@ -16,20 +16,19 @@ set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 # ── Feature sets ────────────────────────────────────────────────────────────
 #
-# `ring` and `rustls-aws-lc-rs` are additive: with both enabled aws-lc-rs wins
+# `ring` and `aws-lc-rs` are additive: with both enabled aws-lc-rs wins
 # (see `auth::tls::resolve_crypto_provider`), so `--all-features` is a valid
 # configuration and needs no hand-maintained exclusion list.
 
-# Everything except the aws-lc-rs backend, so the default `ring` code paths are
-# the ones that actually execute. `cfg(not(feature = "rustls-aws-lc-rs"))` arms
-# exist in `auth/tls.rs` and `schema_registry/http.rs` and run nowhere else.
+# Everything on the `ring` backend: `cfg(not(feature = "aws-lc-rs"))` arms
+# exist in `auth/tls.rs` and run nowhere else.
 ring_features := "zstd,aws-msk,oauth-oidc,native-tls-roots,tls-encrypted-keys,unstable-protocol,ring"
 
-# Portable subset for macOS and Windows: `ring` needs only the platform C
-# compiler, where aws-lc-rs would also need CMake and NASM. `test-broker` is deliberately included — it binds real
-# TCP listeners and drives real clients over loopback, which is the behaviour
-# most likely to differ between platforms.
-cross_platform_features := "oauth-oidc,tls-encrypted-keys,unstable-protocol,test-broker,ring"
+# Portable subset for macOS and Windows, with the default backend.
+# `test-broker` is deliberately included — it binds real TCP listeners and
+# drives real clients over loopback, which is the behaviour most likely to
+# differ between platforms.
+cross_platform_features := "oauth-oidc,tls-encrypted-keys,unstable-protocol,test-broker,aws-lc-rs"
 
 # Minimum supported Rust version, mirroring `rust-version` in Cargo.toml.
 msrv := "1.95"
@@ -38,8 +37,7 @@ msrv := "1.95"
 # compatibility target. CI's `integration-sasl` matrix reads this list (`just sasl-matrix`).
 sasl_versions := "3.9.0 4.4.0"
 
-# Targets the default feature set must build for with nothing but the C
-# compiler `ring` needs.
+# Targets the default feature set must build for with nothing but a C compiler.
 cross_targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu"
 
 # The files `just mutants` mutation-tests: high-consequence code (the in-flight
@@ -62,7 +60,7 @@ default:
 # Ordered cheapest-first so a formatting slip fails in seconds rather than
 # after a full test run.
 [doc("Everything CI runs (no Docker suites)")]
-ci: fmt-check clippy check benchmark-controls protocol-parity claims-check fuzz-coverage protocol-reachability secret-debug advisory-floors test-reachability config-reachability version-check ci-job-parity workflow-lint no-c no-otel cancel-safety site-check docs-test test-ring test-aws-lc test sim minimal-features doc
+ci: fmt-check clippy check benchmark-controls protocol-parity claims-check fuzz-coverage protocol-reachability secret-debug advisory-floors test-reachability config-reachability version-check ci-job-parity workflow-lint no-c no-otel cancel-safety site-check docs-test test-ring test-aws-lc test-no-provider test sim minimal-features doc
     @echo ""
     @echo "✓ ci passed — Docker suites not included, run 'just integration' for those"
 
@@ -110,33 +108,38 @@ check:
 test *args:
     cargo test --all-features {{args}}
 
-# Test with the *default* crypto backend, which is what most downstream users
-# compile. Type-checking is not enough here: the ring-only arms have to run.
-[doc("Test with the default `ring` backend only")]
+# Test with the `ring` backend. Type-checking is not enough: the ring-only arms
+# have to run.
+[doc("Test with the `ring` backend only")]
 test-ring:
     cargo test --all-targets --no-default-features --features "{{ring_features}}"
 
-# The aws-lc-rs backend without `--all-features`: other features (`aws-msk`)
-# enable rustls's `prefer-post-quantum` through their own dependencies, so only
-# a build without them shows that krafka's own feature turns it on.
-[doc("TLS tests on the aws-lc-rs backend, without --all-features")]
+# The TLS tests on the default features alone, as most users build krafka.
+# `CMAKE` points nowhere, so a build that starts to need CMake fails.
+[doc("TLS tests with the default features")]
 test-aws-lc:
-    cargo test --no-default-features --features "ring,rustls-aws-lc-rs" --lib auth::tls
-    cargo test --no-default-features --features "ring,rustls-aws-lc-rs,internal" --test tls_key_exchange_opt_out
+    CMAKE=/nonexistent cargo test --lib auth::tls
+    CMAKE=/nonexistent cargo test --features internal --test tls_key_exchange_opt_out
+
+# No built-in backend: the library's tests run on Graviola, a third-party
+# provider, and a missing one is an error, not a panic.
+[doc("Tests on a third-party crypto provider, with no built-in backend")]
+test-no-provider:
+    cargo test --no-default-features --features "rustls-no-provider,oauth-oidc,tls-encrypted-keys,test-broker" --lib --test no_provider
 
 # The portable feature subset used on macOS and Windows in CI.
 test-cross-platform:
     cargo test --no-default-features --features "{{cross_platform_features}}"
 
-# Build and test the share consumer under the default `ring` backend alone.
-[doc("Share consumer tests under the default `ring` backend")]
+# Build and test the share consumer with the default features.
+[doc("Share consumer tests with the default features")]
 test-share-consumer:
-    cargo test --no-default-features --features "ring,test-broker" --lib share_consumer
+    cargo test --features "test-broker" --lib share_consumer
 
 # Build the default feature set for musl and windows-gnu targets.
 #
 # Needs each target installed (`rustup target add`) and a C compiler for it,
-# for `ring`; the CI job installs musl-tools and gcc cross compilers.
+# for AWS-LC; the CI job installs musl-tools and gcc cross compilers.
 [doc("Default features build for musl and windows-gnu")]
 cross-build:
     #!/usr/bin/env bash
@@ -146,10 +149,10 @@ cross-build:
         cargo build --locked --lib --target "$t"
     done
 
-# The default graph compiles no C except `ring`'s and links no system library,
+# The default graph compiles no C except AWS-LC and links no system library,
 # on every target; each named feature's C requirement matches its record.
 # Resolves from Cargo.lock without building.
-[doc("No C in the default build except ring's")]
+[doc("No C in the default build except AWS-LC")]
 no-c:
     cargo fetch --locked --quiet
     python3 xtask/no_c.py
@@ -188,8 +191,17 @@ minimal-versions:
 # features are additive and a dependency may well enable the other one.
 [doc("Minimum viable config, and both backends together")]
 minimal-features:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if out=$(cargo check --no-default-features 2>&1); then
+        echo "✗ krafka compiled with no crypto backend chosen" >&2; exit 1
+    fi
+    for f in ring aws-lc-rs rustls-no-provider; do
+        grep -q "krafka needs a TLS crypto backend.*$f" <<<"$out" || { echo "$out" >&2; echo "✗ the compile error does not name $f" >&2; exit 1; }
+    done
+    cargo check --no-default-features --features "rustls-no-provider"
     cargo check --no-default-features --features "ring"
-    cargo check --no-default-features --features "ring,rustls-aws-lc-rs"
+    cargo check --no-default-features --features "ring,aws-lc-rs"
 
 # Check the API version table against Apache Kafka's own message schemas, and
 # the ACL enum bytes (resource type, pattern type, operation, permission type)

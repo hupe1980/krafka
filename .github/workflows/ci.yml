@@ -105,7 +105,7 @@ jobs:
           just-version: "1.58.0"
       - run: just test
 
-  # `ring` is the default backend: the `cfg(not(feature = "rustls-aws-lc-rs"))`
+  # The `ring` backend: the `cfg(not(feature = "aws-lc-rs"))`
   # arms run only here.
   test-ring:
     name: Test (ring backend)
@@ -123,10 +123,9 @@ jobs:
           just-version: "1.58.0"
       - run: just test-ring
 
-  # The aws-lc-rs backend without `--all-features`, which would let `aws-msk`'s
-  # dependencies turn on post-quantum key exchange for krafka.
+  # The default features alone, with CMake made unavailable.
   test-aws-lc:
-    name: Test (aws-lc-rs backend)
+    name: Test (default features)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,6 +139,24 @@ jobs:
         with:
           just-version: "1.58.0"
       - run: just test-aws-lc
+
+  # The library tests on a third-party rustls provider, with neither built-in
+  # backend compiled into krafka.
+  test-no-provider:
+    name: Test (third-party crypto provider)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.58.0"
+      - run: just test-no-provider
 
   # The minimum viable configuration, and both TLS backends together.
   minimal-features:
@@ -181,9 +198,9 @@ jobs:
       - run: just test-cross-platform
 
   # The share consumer is always compiled; this builds and tests it under the
-  # default `ring` backend on every desktop OS.
+  # default features on every desktop OS.
   share-consumer:
-    name: Share consumer (${{ matrix.os }}, ring)
+    name: Share consumer (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -344,10 +361,10 @@ jobs:
           tool: zizmor@1.30.1
       - run: just workflow-lint
 
-  # The default graph compiles no C except `ring`'s, on every target, and no
+  # The default graph compiles no C except AWS-LC, on every target, and no
   # feature set brings in an OpenTelemetry crate.
   no-c:
-    name: Dependency graph (no C outside ring, no OpenTelemetry)
+    name: Dependency graph (no C outside AWS-LC, no OpenTelemetry)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -396,7 +413,7 @@ jobs:
       - run: just sim
 
   # The default feature set builds for musl and windows-gnu with nothing but a
-  # C compiler for `ring`.
+  # C compiler.
   cross-build:
     name: Cross build (default features)
     runs-on: ubuntu-latest
@@ -688,6 +705,7 @@ jobs:
       - test
       - test-ring
       - test-aws-lc
+      - test-no-provider
       - minimal-features
       - cross-platform
       - share-consumer

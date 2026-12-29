@@ -5,7 +5,7 @@
 //!
 //! ## Features
 //!
-//! - **Build requirements** — Rust and a C compiler for `ring` by default.
+//! - **Build requirements** — Rust and a C compiler.
 //!   No librdkafka or OpenSSL required.
 //! - **Compression** — every build decodes Zstd, gzip, Snappy and LZ4 in Rust.
 //!   Enable `zstd` to encode Zstd with libzstd.
@@ -84,10 +84,11 @@
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
-//! | `ring` | **yes** | rustls crypto backend using `ring`. |
-//! | `rustls-aws-lc-rs` | no | rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C and needs CMake. |
+//! | `aws-lc-rs` | **yes** | rustls crypto backend using `aws-lc-rs`; offers post-quantum X25519MLKEM768 key exchange first. Compiles C. |
+//! | `ring` | no | rustls crypto backend using `ring`; builds faster, no post-quantum key exchange. Compiles C. |
+//! | `rustls-no-provider` | no | Build without a built-in crypto backend: your application installs a rustls `CryptoProvider`, or uses no TLS. |
 //! | `zstd` | no | Zstd *encoding* via `zstd` (compiles C). Zstd decoding is always available. |
-//! | `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake via `aws-lc-sys`. |
+//! | `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. |
 //! | `oauth-oidc` | no | OIDC client credentials via HTTP Basic, form secrets or pre-signed RFC 7523 assertions, and the RFC 7523 jwt-bearer grant. |
 //! | `native-tls-roots` | no | Load platform-native root certificates via `rustls-native-certs`. |
 //! | `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys (`ssl.key.password`) via the RustCrypto `pkcs8` crate. |
@@ -100,44 +101,49 @@
 //!
 //! ## TLS crypto backend
 //!
-//! Exactly one rustls crypto backend is used at runtime. `ring` is the default;
-//! `rustls-aws-lc-rs` selects `aws-lc-rs` instead.
+//! TLS runs on [rustls](https://docs.rs/rustls), which takes its cryptography
+//! from a provider. krafka uses the first of these it finds:
 //!
-//! These features are **additive**, as Cargo requires: if two crates in your
-//! dependency graph each select a different backend, the build still succeeds
-//! and `rustls-aws-lc-rs` wins. To pin a specific backend regardless of what
-//! your dependency graph enabled, install it as the process default before
-//! constructing any krafka client:
+//! 1. the provider your application installed as the process default;
+//! 2. `aws-lc-rs`, the default feature;
+//! 3. `ring`, if that feature is enabled.
+//!
+//! The features are **additive**: if two crates in your graph enable
+//! different ones, the build succeeds and this order decides. An installed
+//! provider always wins:
 //!
 //! ```rust,ignore
-//! rustls::crypto::ring::default_provider().install_default().ok();
+//! // At the start of `main`, before any client connects.
+//! rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
 //! ```
 //!
-//! Enabling **neither** backend is a compile error — rustls cannot build a
-//! `ClientConfig` without a crypto provider.
-//!
-//! To disable the default features and pick only what you need, remember that
-//! `default-features = false` also drops `ring`:
+//! `default-features = false` turns `aws-lc-rs` off, so name a replacement:
 //!
 //! ```sh
-//! # `ring` (or `rustls-aws-lc-rs`) is required — without it the build fails.
-//! cargo add krafka --no-default-features --features rustls-aws-lc-rs
+//! cargo add krafka --no-default-features --features ring
+//! # Your own rustls provider, or plaintext connections only:
+//! cargo add krafka --no-default-features --features rustls-no-provider
 //! ```
+//!
+//! With `rustls-no-provider` alone, a TLS client that finds no installed
+//! provider fails to connect with [`KrafkaError::Config`].
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_code)]
 #![deny(private_interfaces, private_bounds, unnameable_types)]
 
-// The backends are additive (Cargo unifies features across the graph);
-// `rustls-aws-lc-rs` wins when both are on — see
-// `auth::tls::resolve_crypto_provider`. At least one is required: rustls
-// cannot construct a `ClientConfig` without a crypto provider.
-#[cfg(not(any(feature = "ring", feature = "rustls-aws-lc-rs")))]
+// `default-features = false` alone is a mistake far more often than a choice,
+// so running without a built-in backend has to be asked for by name.
+#[cfg(not(any(
+    feature = "ring",
+    feature = "aws-lc-rs",
+    feature = "rustls-no-provider"
+)))]
 compile_error!(
-    "krafka requires a rustls crypto backend, but neither `ring` nor \
-     `rustls-aws-lc-rs` is enabled. The default `ring` backend is disabled by \
-     `default-features = false`; re-enable it with `features = [\"ring\"]`, or \
-     select `features = [\"rustls-aws-lc-rs\"]` instead."
+    "krafka needs a TLS crypto backend, and `default-features = false` turned the \
+     default off. Enable one of these features: `aws-lc-rs`; `ring`; or \
+     `rustls-no-provider`, if your application installs its own rustls \
+     `CryptoProvider` or never uses TLS."
 );
 
 // krafka's metrics layer relies on 64-bit atomic operations (AtomicU64).

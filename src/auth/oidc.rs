@@ -1516,14 +1516,13 @@ mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(testdata("server.key")).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(
-            crate::auth::tls::resolve_crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(crate::auth::tls::test_support::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

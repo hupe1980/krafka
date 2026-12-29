@@ -81,7 +81,7 @@ forge a log line or drive a terminal.
 | `IllegalState` | A call that is not valid now: `send` before `begin`, `seek` on an unassigned partition, `committed` without a group | — |
 | `Broker { code }` | The broker answered with an error code; `is_retriable()` and `is_fatal()` follow the code | by code |
 | `Protocol { kind }` | Encoding or decoding failed; see [ProtocolErrorKind](#protocolerrorkind) | by kind |
-| `Config` | An invalid builder setting, named in the message | — |
+| `Config` | An invalid builder setting, named in the message; TLS with no crypto provider | — |
 | `Serialization` | Encoding or decoding failed | — |
 | `RecordDeserialization` | A decoder failed at a particular topic, partition, offset and field | retriable if its source is |
 

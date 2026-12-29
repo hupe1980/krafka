@@ -1,7 +1,7 @@
 [package]
 name = "krafka-python"
 # Kept equal to the root package's version (`just version-check`).
-version = "0.43.1"
+version = "0.44.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Native module of the krafka Python package, an asyncio Apache Kafka client written in Rust"
@@ -21,7 +21,7 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 # The wheel's features: every codec, OIDC, encrypted client keys, the platform's root
-# certificates and the fake broker. `aws-msk` and `rustls-aws-lc-rs` need CMake and stay out.
+# certificates, the fake broker and the default TLS backend. `aws-msk` stays out: it brings the AWS SDK.
 krafka = { path = "..", features = ["zstd", "oauth-oidc", "tls-encrypted-keys", "native-tls-roots", "test-broker"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }

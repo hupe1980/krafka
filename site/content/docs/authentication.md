@@ -1,6 +1,6 @@
 +++
 title = "Authentication"
-description = "Kafka authentication in Rust without OpenSSL: TLS, mTLS and revocation lists, SASL PLAIN and SCRAM, OAUTHBEARER with OIDC, and Amazon MSK IAM."
+description = "Kafka authentication in Rust without OpenSSL: post-quantum TLS, mTLS, revocation lists, SASL PLAIN and SCRAM, OAUTHBEARER with OIDC, and Amazon MSK IAM."
 weight = 70
 
 [extra]
@@ -315,22 +315,55 @@ let provider = OidcTokenProvider::builder("https://keycloak.internal/realms/kafk
 
 ### Crypto backend
 
-krafka's TLS is `rustls`, which needs a crypto backend. `ring` is the default;
-`rustls-aws-lc-rs` selects aws-lc-rs, which adds post-quantum key exchange and
-compiles C (`aws-lc-sys`):
+krafka's TLS is `rustls`, which takes its cryptography from a provider. The
+first of these is used:
+
+1. the provider your application installed as the process default
+2. aws-lc-rs, with the feature `aws-lc-rs`: the default, with post-quantum key
+   exchange
+3. `ring`, with the feature `ring`
+
+Both backends need a C compiler, and nothing else on the common platforms.
+`ring` builds faster and has no post-quantum key exchange. To use it:
 
 ```sh
-cargo add krafka --no-default-features --features rustls-aws-lc-rs
+cargo add krafka --no-default-features --features ring
 ```
 
-With both features enabled, aws-lc-rs is used. A process-default provider
-installed before the first connection takes precedence:
+`aws-lc-rs` compiles AWS-LC and links it statically. If `OPENSSL_DIR` or
+pkg-config points to an installed AWS-LC, the build may link that one instead;
+set `AWS_LC_SYS_USE_SYSTEM=0` to rule that out.
 
-```rust,compile
-rustls::crypto::aws_lc_rs::default_provider()
+#### Bring your own provider
+
+`rustls-no-provider` builds krafka with neither backend, for a platform's own
+cryptography, a validated module, or a build without a C compiler:
+
+```sh
+cargo add krafka --no-default-features --features rustls-no-provider
+cargo add rustls-graviola   # or any other rustls 0.23 provider
+```
+
+Install the provider at the start of `main`:
+
+```rust
+rustls_graviola::default_provider()
     .install_default()
     .expect("crypto provider already installed");
 ```
+
+- Without an installed provider, a TLS client's `connect()` and
+  `OidcTokenProvider::builder(..).build()` return `KrafkaError::Config`, before
+  any connection is opened. `validate()` does not check for it.
+- Plaintext clients, SASL/SCRAM included, need no provider.
+- Check the provider's supported targets. Graviola runs on AArch64 and on
+  x86-64 processors with recent instructions, and panics on others.
+- If another crate in your build enables krafka's `ring` or `aws-lc-rs`, a
+  forgotten install falls back to that backend. The log
+  event `TLS crypto provider selected`, at debug level, says which provider is
+  in use: `process default`, `aws-lc-rs` or `ring`.
+- The AWS SDK behind `aws-msk` brings aws-lc-rs, and so a C compiler, for its
+  own requests.
 
 ### Key exchange and post-quantum
 
@@ -338,12 +371,17 @@ The TLS 1.3 ClientHello offers these groups in preference order.
 
 | Backend | Groups offered | Post-quantum |
 |---|---|---|
-| `ring` (default) | X25519, secp256r1, secp384r1 | no |
-| `rustls-aws-lc-rs` | X25519MLKEM768, X25519, secp256r1, secp384r1 | yes, preferred |
+| `aws-lc-rs` (default) | X25519MLKEM768, secp384r1, X25519, secp256r1 | yes, preferred |
+| `ring` | secp384r1, X25519, secp256r1 | no |
 
-A broker without ML-KEM falls back to X25519. The hybrid share makes the
-ClientHello over 1 KB larger, which some middleboxes mishandle. To opt out or
-choose other groups, install a process-default provider:
+The first message carries key shares for X25519MLKEM768 and secp384r1, so a
+broker without ML-KEM, such as one on Java 17 or 21, uses secp384r1 with no
+extra round trip. A server that accepts neither asks for another group, which
+costs one.
+
+The hybrid share makes the ClientHello over 1 KB larger, and some middleboxes
+drop it: the handshake then hangs or resets while plaintext connections work.
+To opt out, or to choose other groups, install a process-default provider:
 
 ```rust,compile
 use rustls::crypto::{CryptoProvider, aws_lc_rs};

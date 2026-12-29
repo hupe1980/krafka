@@ -13,6 +13,31 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.44.0] — 2026-12-29
+
+### Breaking
+
+- aws-lc-rs is the default TLS backend: TLS 1.3 offers the post-quantum
+  X25519MLKEM768 first and falls back to classical groups. To keep `ring`, set
+  `default-features = false` and `features = ["ring"]`.
+- The feature `rustls-aws-lc-rs` is `aws-lc-rs`. Remove it from your manifest
+  if you use the default features.
+- rustls 0.23.48 is the oldest supported version.
+
+### Added
+
+- The feature `rustls-no-provider` builds krafka without a TLS backend: your
+  application installs any rustls `CryptoProvider`, or uses no TLS. With a
+  pure-Rust provider the build needs no C compiler. (#94)
+- A debug event, `TLS crypto provider selected`, names the provider in use.
+
+### Fixed
+
+- The documentation asked for CMake to build aws-lc-rs and `aws-msk`. A C
+  compiler is enough on the common platforms.
+- With `aws-msk`, a missing or invalid AWS configuration is reported with its
+  cause, not only as "not properly configured".
+
 ## [0.43.1] — 2026-12-26
 
 ### Fixed
@@ -2220,7 +2245,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.43.1...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.44.0...HEAD
+[0.44.0]: https://github.com/hupe1980/krafka/compare/v0.43.1...v0.44.0
 [0.43.1]: https://github.com/hupe1980/krafka/compare/v0.43.0...v0.43.1
 [0.43.0]: https://github.com/hupe1980/krafka/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/hupe1980/krafka/compare/v0.41.0...v0.42.0

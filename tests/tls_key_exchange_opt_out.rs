@@ -4,7 +4,7 @@
 //! Its own integration-test binary, because installing a process default is
 //! global and would change what every other TLS test negotiates.
 
-#![cfg(all(feature = "rustls-aws-lc-rs", feature = "internal"))]
+#![cfg(all(feature = "aws-lc-rs", feature = "internal"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;

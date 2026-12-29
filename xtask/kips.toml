@@ -468,10 +468,13 @@ reason = "APIs such as LeaderAndIsr, UpdateMetadata, Vote and the share-group st
 ceiling = ["AlterConfigs", "SaslHandshake", "SaslAuthenticate"]
 
 [feature.ring]
-description = "rustls with `ring`. Requires a C compiler."
+description = "rustls with `ring`. Builds faster; no post-quantum key exchange."
 
-[feature.rustls-aws-lc-rs]
-description = "rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first."
+[feature.aws-lc-rs]
+description = "rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler."
+
+[feature.rustls-no-provider]
+description = "No built-in TLS backend: your application installs a rustls `CryptoProvider`, or uses no TLS."
 
 [feature.zstd]
 description = "Producer-side Zstd compression."

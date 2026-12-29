@@ -17,8 +17,8 @@ For Python asyncio, install [krafka from PyPI](https://pypi.org/project/krafka/)
 
 ## Why krafka
 
-- **No librdkafka, no OpenSSL.** rustls for TLS; the default build needs Rust
-  and the C compiler `ring` uses.
+- **No librdkafka, no OpenSSL.** TLS is rustls, with post-quantum key exchange
+  by default. The build needs Rust and a C compiler.
 - **Untrusted responses stay bounded.** `unsafe_code`, `panic`, `unwrap` and
   `expect` are denied crate-wide; a malformed frame is a `KrafkaError`, and
   every allocation from a response is bounded.
@@ -139,22 +139,25 @@ KIP-848 groups need Kafka 4.0+, share groups 4.2+.
 | Feature | Default | What it adds |
 |---|---|---|
 | `zstd` | no | Producer-side Zstd compression. Requires a C compiler (via `zstd-sys`). |
-| `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `aws-msk` | no | Amazon MSK IAM with AWS region discovery and cached credentials. |
 | `oauth-oidc` | no | OIDC client credentials via HTTP Basic, form secrets or RFC 7523 assertions, and the RFC 7523 jwt-bearer grant. |
 | `native-tls-roots` | no | Platform root certificates for rustls. |
 | `tls-encrypted-keys` | no | Passphrase-encrypted PKCS#8 client keys. |
 | `unstable-protocol` | no | Unstable Kafka API versions. Outside semver. |
 | `test-broker` | no | In-process fake Kafka cluster for tests. Outside semver. |
-| `ring` | **yes** | rustls with `ring`. Requires a C compiler. |
-| `rustls-aws-lc-rs` | no | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler and CMake (via `aws-lc-sys`). |
+| `aws-lc-rs` | **yes** | rustls with `aws-lc-rs`. Offers post-quantum `X25519MLKEM768` first. Requires a C compiler. |
+| `ring` | no | rustls with `ring`. Builds faster; no post-quantum key exchange. Requires a C compiler (via `ring`). |
+| `rustls-no-provider` | no | No built-in TLS backend: your application installs a rustls `CryptoProvider`, or uses no TLS. |
 <!-- /generated -->
 
 Every build reads Zstd, gzip, Snappy and LZ4 records; enable `zstd` only to
 write Zstd. With both TLS backends enabled, `aws-lc-rs` wins.
-`default-features = false` drops `ring`, so name a backend:
+`default-features = false` drops it, so name `ring`, or bring
+[any rustls provider](https://hupe1980.github.io/krafka/docs/authentication/#crypto-backend):
 
 ```sh
-cargo add krafka --no-default-features --features rustls-aws-lc-rs
+cargo add krafka --no-default-features --features ring
+cargo add krafka --no-default-features --features rustls-no-provider
 ```
 
 ## Status

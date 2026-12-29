@@ -4,7 +4,7 @@
 //! A loopback HTTPS token endpoint that can be switched between answering 503
 //! and issuing a token, in front of a fake broker that requires SASL/OAUTHBEARER.
 
-#![cfg(all(feature = "test-broker", feature = "oauth-oidc"))]
+#![cfg(all(feature = "test-broker", feature = "oauth-oidc", feature = "aws-lc-rs"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -41,7 +41,7 @@ impl IdentityProvider {
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(testdata("server.key")).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

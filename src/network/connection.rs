@@ -3182,7 +3182,7 @@ mod tests {
                     PrivateKeyDer::from_pem_slice(include_bytes!("../auth/testdata/server.key"))
                         .unwrap();
                 let tls = rustls::ServerConfig::builder_with_provider(
-                    crate::auth::tls::resolve_crypto_provider(),
+                    crate::auth::tls::test_support::provider(),
                 )
                 .with_safe_default_protocol_versions()
                 .unwrap()

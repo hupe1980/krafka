@@ -9,7 +9,7 @@ lede = "Produce and consume records, run transactions and manage Kafka topics fr
 
 [[extra.pillars]]
 title = "Build requirements"
-body = "The default build needs Rust and a C compiler for `ring`. It links neither librdkafka nor OpenSSL."
+body = "The build needs Rust and a C compiler. It links neither librdkafka nor OpenSSL."
 
 [[extra.pillars]]
 title = "Bounded decoding"
@@ -25,7 +25,7 @@ body = "Producers are idempotent by default. A delivery timeout tells you whethe
 
 [[extra.faq]]
 q = "Does krafka need librdkafka?"
-a = "No. krafka implements the Kafka protocol in Rust. The default build needs Rust and a C compiler for `ring`, and links neither librdkafka nor OpenSSL."
+a = "No. krafka implements the Kafka protocol in Rust. The build needs Rust and a C compiler, and links neither librdkafka nor OpenSSL."
 
 [[extra.faq]]
 q = "Is krafka an alternative to rust-rdkafka?"
@@ -74,6 +74,14 @@ a = "Kafka 3.9 to 4.4 refuse to end a transaction their coordinator never saw. k
 [[extra.faq]]
 q = "Does one slow Kafka broker block the whole producer?"
 a = "Not for keyless records in krafka. The default partitioner prefers partitions without an unacknowledged batch, so a stalled broker receives little new data and does not fill `buffer_memory`. Records with a key always go to their key's partition. See [partitioning](https://hupe1980.github.io/krafka/docs/producer/#default-partitioning)."
+
+[[extra.faq]]
+q = "Does krafka support post-quantum TLS for Kafka?"
+a = "Yes, by default. TLS 1.3 offers the hybrid X25519MLKEM768 key exchange first. A broker without it, such as one on Java 17 or 21, uses secp384r1 with no extra round trip. See [key exchange](https://hupe1980.github.io/krafka/docs/authentication/#key-exchange-and-post-quantum)."
+
+[[extra.faq]]
+q = "Which TLS crypto library does krafka use, and can I choose another?"
+a = "rustls with aws-lc-rs. The `ring` feature selects ring, and `rustls-no-provider` lets your application install any rustls `CryptoProvider`. See [crypto backend](https://hupe1980.github.io/krafka/docs/authentication/#crypto-backend)."
 
 [[extra.faq]]
 q = "Can a Rust Kafka client check certificate revocation lists (CRLs)?"
@@ -128,7 +136,7 @@ note = "denied crate-wide"
 [[extra.highlights]]
 label = "System libraries to install"
 value = "0"
-note = "only ring compiles C by default"
+note = "a Rust toolchain and a C compiler are enough"
 
 [[extra.highlights]]
 label = "Fake broker"
