@@ -202,6 +202,16 @@ pub enum TimestampType {
 }
 
 impl TimestampType {
+    /// With log append time, the batch maximum is authoritative even
+    /// when the base timestamp and deltas still reflect producer times.
+    #[inline]
+    pub(crate) fn record_timestamp(self, base: i64, max: i64, delta: i64) -> i64 {
+        match self {
+            Self::CreateTime => base.saturating_add(delta),
+            Self::LogAppendTime => max,
+        }
+    }
+
     /// Create from attributes byte.
     #[inline]
     pub fn from_attributes(attributes: i16) -> Self {
