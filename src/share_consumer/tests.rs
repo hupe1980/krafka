@@ -69,6 +69,21 @@ fn process(records: &Bytes, ranges: &[ShareAcquiredRecords]) -> completed_fetch:
 // ── Completed fetch ─────────────────────────────────────────────────────────
 
 #[test]
+fn acquired_record_uses_log_append_time() {
+    use crate::protocol::TimestampType;
+    let mut batch = RecordBatch::new();
+    batch.base_timestamp = 1000;
+    batch.max_timestamp = 9000;
+    batch.attributes.timestamp_type = TimestampType::LogAppendTime;
+    batch.add_record(Record::new(None, None));
+
+    let result = process(&batch.encode().unwrap(), &[acquired(0, 0, 1)]);
+    let record = &result.fetch.records[0];
+    assert_eq!(record.timestamp_type, TimestampType::LogAppendTime);
+    assert_eq!(record.timestamp, 9000);
+}
+
+#[test]
 fn only_acquired_offsets_of_a_whole_batch_are_delivered() {
     // The broker returns the whole batch 0..=9 but acquired only 5..=9.
     let processed = process(&batch(0, 10, false), &[acquired(5, 9, 2)]);

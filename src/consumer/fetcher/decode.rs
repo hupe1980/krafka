@@ -330,7 +330,11 @@ impl PartitionDecoder {
                             topic: Arc::clone(&self.topic),
                             partition: self.partition,
                             offset: record_offset,
-                            timestamp: batch.base_timestamp.saturating_add(record.timestamp_delta),
+                            timestamp: batch.attributes.timestamp_type.record_timestamp(
+                                batch.base_timestamp,
+                                batch.max_timestamp,
+                                record.timestamp_delta,
+                            ),
                             timestamp_type: batch.attributes.timestamp_type,
                             key: record.key,
                             value: record.value,
@@ -577,6 +581,48 @@ mod tests {
             &mut records,
         );
         (records, outcome)
+    }
+
+    #[test]
+    fn record_timestamps_follow_the_batch_timestamp_type() {
+        use crate::protocol::{Compression, TimestampType};
+
+        for codec in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            #[cfg(feature = "zstd")]
+            Compression::Zstd,
+        ] {
+            let mut create = walk_batch(0, 2, &[0, 1, 2]).with_compression(codec);
+            create.base_timestamp = 1000;
+            create.max_timestamp = 1040;
+            create.records[1].timestamp_delta = 40;
+            create.records[2].timestamp_delta = -10;
+            let mut append = create.clone();
+            append.base_offset = 3;
+            append.attributes.timestamp_type = TimestampType::LogAppendTime;
+            append.max_timestamp = 9000;
+
+            let (records, _) = walk(&[create, append], 0, None);
+            let times: Vec<_> = records
+                .iter()
+                .map(|r| (r.timestamp, r.timestamp_type))
+                .collect();
+            use TimestampType::{CreateTime, LogAppendTime};
+            assert_eq!(
+                times,
+                [
+                    (1000, CreateTime),
+                    (1040, CreateTime),
+                    (990, CreateTime),
+                    (9000, LogAppendTime),
+                    (9000, LogAppendTime),
+                    (9000, LogAppendTime),
+                ]
+            );
+        }
     }
 
     #[test]

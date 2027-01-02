@@ -32,6 +32,37 @@ const SHORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Connect timeout paired with [`SHORT_REQUEST_TIMEOUT`].
 const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[tokio::test]
+async fn log_append_time_is_used_for_reads_and_timestamp_lookups() {
+    use crate::admin::{ListOffsetsOptions, OffsetSpec, TopicPartition};
+    use crate::protocol::{Record, RecordBatch, TimestampType};
+
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("events", 1);
+    let mut batch = RecordBatch::new();
+    batch.base_timestamp = 1000;
+    batch.max_timestamp = 9000;
+    batch.attributes.timestamp_type = TimestampType::LogAppendTime;
+    batch.add_record(Record::new(None, None));
+    broker.with_state(|s| {
+        let p = s.partition_mut("events", 0).unwrap();
+        p.log.push(batch.encode().unwrap());
+        p.next_offset = 1;
+    });
+    assert_eq!(broker.all_records("events").unwrap()[0].timestamp, 9000);
+    let tp = TopicPartition::new("events", 0);
+    let admin = admin_for(&broker).await;
+    let offsets = admin
+        .list_offsets(
+            [(tp.clone(), OffsetSpec::Timestamp(9000))],
+            ListOffsetsOptions::default().timeout(SHORT_REQUEST_TIMEOUT),
+        )
+        .await
+        .unwrap();
+    let found = offsets[&tp].as_ref().unwrap();
+    assert_eq!((found.offset, found.timestamp), (0, Some(9000)));
+}
+
 async fn admin_for(broker: &FakeBroker) -> AdminClient {
     crate::Kafka::builder(broker.bootstrap_servers())
         .request_timeout(SHORT_REQUEST_TIMEOUT)

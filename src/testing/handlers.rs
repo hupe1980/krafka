@@ -2324,7 +2324,11 @@ fn first_at_or_after(
             let offset = batch
                 .base_offset
                 .saturating_add(i64::from(record.offset_delta));
-            let record_timestamp = batch.base_timestamp.saturating_add(record.timestamp_delta);
+            let record_timestamp = batch.attributes.timestamp_type.record_timestamp(
+                batch.base_timestamp,
+                batch.max_timestamp,
+                record.timestamp_delta,
+            );
             if offset >= partition.log_start_offset && record_timestamp >= timestamp {
                 return Ok(Some((record_timestamp, offset)));
             }

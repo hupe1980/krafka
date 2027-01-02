@@ -65,7 +65,7 @@ use crate::error::{KrafkaError, Result};
 use crate::{Offset, PartitionId, Timestamp};
 
 /// A single entry in a [`CompactedTable`], carrying the value together with
-/// the provenance metadata (offset and broker timestamp) of the most recent
+/// the provenance metadata (offset and record timestamp) of the most recent
 /// record that wrote it.
 ///
 /// Accessing the timestamp lets callers implement freshness policies such as
@@ -76,9 +76,9 @@ use crate::{Offset, PartitionId, Timestamp};
 pub struct CompactedEntry {
     /// The current value for the key.
     pub value: Bytes,
-    /// Broker-assigned append timestamp (milliseconds since epoch) of the
-    /// record that last wrote this key.  Matches the `timestamp` field of
-    /// the originating [`ConsumerRecord`].
+    /// Timestamp of the record that last wrote this key, in milliseconds
+    /// since the Unix epoch. Matches the originating [`ConsumerRecord`]:
+    /// producer time for `CreateTime`, broker append time for `LogAppendTime`.
     pub timestamp_ms: Timestamp,
     /// Log offset of the record that last wrote this key.
     pub offset: Offset,

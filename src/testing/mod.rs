@@ -1762,7 +1762,11 @@ impl FakeBroker {
                         topic: std::sync::Arc::from(topic),
                         partition: partition_id,
                         offset: base.saturating_add(i64::from(record.offset_delta)),
-                        timestamp: batch.base_timestamp.saturating_add(record.timestamp_delta),
+                        timestamp: batch.attributes.timestamp_type.record_timestamp(
+                            batch.base_timestamp,
+                            batch.max_timestamp,
+                            record.timestamp_delta,
+                        ),
                         timestamp_type: batch.attributes.timestamp_type,
                         key: record.key,
                         value: record.value,

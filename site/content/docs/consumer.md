@@ -53,6 +53,9 @@ what `poll()` has returned, processed or not. For at-least-once, set
 Security (TLS, SASL, AWS MSK IAM) is set on the `Kafka` builder — see the
 [Authentication Guide](@/docs/authentication.md).
 
+`ConsumerRecord::timestamp` is the producer timestamp for `CreateTime`.
+For `LogAppendTime`, every record in a batch shares the broker's append time.
+
 ## Typed keys and values
 
 Call `typed(key, value)` on a built consumer with a decoder for each field.

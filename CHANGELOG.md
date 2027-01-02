@@ -13,6 +13,12 @@ not a complete record.
 
 ## [Unreleased]
 
+### Fixed
+
+- Regular and share consumers now report the broker's append time for
+  every record in a `LogAppendTime` batch. The fake broker uses the same
+  timestamp for reads and timestamp lookups.
+
 ## [0.44.0] — 2026-12-29
 
 ### Breaking
