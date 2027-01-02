@@ -53,7 +53,7 @@ async def test_send_offsets_commits_the_input_position_with_the_output() -> None
             assert record is not None
             async with producer.transaction():
                 await producer.send("out", record.value, partition=0)
-                await producer.send_offsets({("in", 0): record.offset + 1}, consumer)
+                await producer.send_offsets([record], consumer)
         # The group's committed position is past "a": a new member reads nothing.
         async with krafka.Consumer(config, ["in"]) as consumer:
             assert await consumer.poll(0.5) == []

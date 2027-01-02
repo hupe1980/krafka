@@ -499,7 +499,7 @@ async fn a_fenced_producer_reports_fenced() {
 #[tokio::test]
 async fn offset_retries_never_follow_a_recreated_topic() {
     use krafka::consumer::ConsumerGroupMetadata;
-    use krafka::producer::TopicPartitionOffset;
+    use krafka::consumer::{OffsetAndMetadata, TopicPartition};
     for (version, recreate) in [(5, false), (6, false), (6, true)] {
         let broker = Arc::new(broker(2).await);
         broker.create_topic("input", 1);
@@ -522,7 +522,10 @@ async fn offset_retries_never_follow_a_recreated_topic() {
         });
         let group = ConsumerGroupMetadata::new("reader", 7, "member", None);
         let result = producer
-            .send_offsets(&[TopicPartitionOffset::new("input", 0, 42)], &group)
+            .send_offsets(
+                [(TopicPartition::new("input", 0), OffsetAndMetadata::new(42))],
+                &group,
+            )
             .await;
         if recreate {
             assert!(result.is_err());
@@ -552,7 +555,7 @@ async fn offset_retries_never_follow_a_recreated_topic() {
 #[tokio::test]
 async fn a_transaction_that_reached_no_broker_ends_without_end_txn() {
     use krafka::consumer::ConsumerGroupMetadata;
-    use krafka::producer::TopicPartitionOffset;
+    use krafka::consumer::{OffsetAndMetadata, TopicPartition};
     for tv in TV {
         let broker = broker(tv).await;
         let p = txn_producer(&broker, "untouched").await;
@@ -565,7 +568,10 @@ async fn a_transaction_that_reached_no_broker_ends_without_end_txn() {
         p.begin().unwrap();
         let unfenceable = ConsumerGroupMetadata::new("group", -1, "", None);
         let refused = p
-            .send_offsets(&[TopicPartitionOffset::new("orders", 0, 1)], &unfenceable)
+            .send_offsets(
+                [(TopicPartition::new("orders", 0), OffsetAndMetadata::new(1))],
+                &unfenceable,
+            )
             .await
             .unwrap_err();
         assert!(refused.requires_abort(), "TV{tv}: {refused}");
@@ -598,7 +604,7 @@ async fn a_transaction_that_reached_no_broker_ends_without_end_txn() {
 #[tokio::test]
 async fn an_unanswered_transactional_request_still_ends_with_end_txn() {
     use krafka::consumer::ConsumerGroupMetadata;
-    use krafka::producer::TopicPartitionOffset;
+    use krafka::consumer::{OffsetAndMetadata, TopicPartition};
     for tv in TV {
         for offsets in [false, true] {
             let broker = broker(tv).await;
@@ -615,7 +621,10 @@ async fn an_unanswered_transactional_request_still_ends_with_end_txn() {
                 if offsets {
                     let group = ConsumerGroupMetadata::new("reader", 1, "member", None);
                     let _ = p
-                        .send_offsets(&[TopicPartitionOffset::new("orders", 0, 1)], &group)
+                        .send_offsets(
+                            [(TopicPartition::new("orders", 0), OffsetAndMetadata::new(1))],
+                            &group,
+                        )
                         .await;
                 } else {
                     let _ = p.send(rec("lost")).await;

@@ -103,11 +103,13 @@ async with krafka.Consumer(config, topics=["orders"]) as consumer:
 | `await consumer.getone()` | The next record, or `None` once closed. |
 | `await consumer.poll(timeout=1.0)` | Up to `max.poll.records` records, or `[]` after `timeout` seconds. |
 | `await consumer.commit()` | Commits the position after every record returned so far. |
+| `await consumer.commit(records)` | Commits the position after the given records. |
 | `await consumer.commit({("orders", 0): 42})` | Commits explicit next offsets. |
 | `await consumer.subscribe(topics)`, `assign(topic, partitions)`, `seek(topic, partition, offset)` | Change what is read. `assign` is for a consumer without `group.id`. |
 
-A record has `topic`, `partition`, `offset`, `timestamp`, `key`, `value` and `headers`; `key`
-and `value` are `None` for a null. With `enable.auto.commit` left at its default `true`,
+A record has `topic`, `partition`, `offset`, `leader_epoch`, `timestamp`, `timestamp_type`
+(`"CreateTime"` or `"LogAppendTime"`), `key`, `value` and `headers`; `key` and `value` are
+`None` for a null. With `enable.auto.commit` left at its default `true`,
 offsets of returned records are committed in the background; set it to `false` and call
 `commit()` after processing for at-least-once delivery. `close()` from another task ends an
 `async for`.
@@ -123,9 +125,7 @@ async with (
     async with producer.transaction():
         for record in records:
             await producer.send("output", transform(record.value))
-        await producer.send_offsets(
-            {(r.topic, r.partition): r.offset + 1 for r in records}, consumer
-        )
+        await producer.send_offsets(records, consumer)
 ```
 
 `transaction()` commits when the block ends and aborts when it raises, cancellation

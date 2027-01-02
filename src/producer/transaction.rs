@@ -35,6 +35,8 @@
 //! # }
 //! ```
 
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -42,6 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Notify, RwLock};
 use tracing::{debug, info, warn};
 
+use crate::PartitionId;
 use crate::client::CloseOptions;
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
 use crate::metadata::ClusterMetadata;
@@ -49,17 +52,17 @@ use crate::network::{BrokerConnection, ConnectionPool};
 use crate::protocol::{
     AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, AddPartitionsToTxnRequest,
     AddPartitionsToTxnResponse, ApiKey, EndTxnRequest, EndTxnResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, InitProducerIdRequest, InitProducerIdResponse, TxnOffsetCommitRequest,
-    TxnOffsetCommitResponse, VersionedDecode, VersionedEncode, versions,
+    FindCoordinatorResponse, InitProducerIdRequest, InitProducerIdResponse,
+    TxnOffsetCommitPartition, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
+    TxnOffsetCommitTopic, VersionedDecode, VersionedEncode, versions,
 };
-use crate::{Offset, PartitionId};
 
 use super::Producer;
 use super::accumulator::DeliveryHandle;
 use super::gate::TxnGate;
 use super::record::{Record, RecordMetadata, TopicHandle};
 use super::retry::{self, Backoff};
-use crate::consumer::ConsumerGroupMetadata;
+use crate::consumer::{ConsumerGroupMetadata, OffsetAndMetadata, TopicPartition};
 use crate::metrics::Metrics;
 
 /// Name of the cluster-wide finalized feature that gates KIP-890 semantics.
@@ -440,35 +443,6 @@ impl std::fmt::Display for TransactionState {
             Self::Prepared => "Prepared",
             Self::Fatal => "Fatal",
         })
-    }
-}
-
-/// A topic-partition offset used with [`TransactionalProducer::send_offsets`].
-///
-/// The [`next_offset`](TopicPartitionOffset::next_offset) field must be
-/// `last_consumed_offset + 1`, which matches the value returned by
-/// [`Consumer::position`](crate::consumer::Consumer::position). Kafka commits
-/// this value as the next offset the consumer group will start reading from,
-/// so an off-by-one here permanently shifts the group's position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct TopicPartitionOffset {
-    /// Topic name.
-    pub topic: String,
-    /// Partition ID.
-    pub partition: PartitionId,
-    /// The **next** offset to be consumed (`last_consumed_offset + 1`).
-    pub next_offset: Offset,
-}
-
-impl TopicPartitionOffset {
-    /// Construct a new `TopicPartitionOffset`.
-    pub fn new(topic: impl Into<String>, partition: PartitionId, next_offset: Offset) -> Self {
-        Self {
-            topic: topic.into(),
-            partition,
-            next_offset,
-        }
     }
 }
 
@@ -1462,8 +1436,24 @@ impl TransactionalProducer {
     /// Atomically commit consumer offsets as part of the current transaction
     /// (exactly-once consume-transform-produce).
     ///
-    /// Each [`TopicPartitionOffset`] entry specifies a partition and the **next**
-    /// offset to consume (`last_consumed + 1`, matching `Consumer::position()`).
+    /// Takes what [`Consumer::commit_offsets`](crate::consumer::Consumer::commit_offsets)
+    /// takes: pairs of a partition and the **next** offset to read, with its
+    /// leader epoch and metadata.
+    ///
+    /// ```rust,no_run
+    /// # async fn f(
+    /// #     producer: &krafka::producer::TransactionalProducer,
+    /// #     consumer: &krafka::consumer::Consumer,
+    /// #     records: &[krafka::consumer::ConsumerRecord],
+    /// # ) -> krafka::Result<()> {
+    /// let group = consumer.group_metadata().await.expect("the consumer has a group");
+    /// // A later record of a partition replaces an earlier one.
+    /// producer
+    ///     .send_offsets(records.iter().map(|r| (r.topic_partition(), r.next_offset())), &group)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// Under TV1 the consumer group is first registered with the transaction
     /// coordinator (`AddOffsetsToTxn`); under TV2 the group coordinator does
@@ -1492,11 +1482,16 @@ impl TransactionalProducer {
     /// contacting any broker when
     /// [`is_fenceable()`](crate::consumer::ConsumerGroupMetadata::is_fenceable)
     /// is `false`.
-    pub async fn send_offsets(
+    pub async fn send_offsets<P, O>(
         &self,
-        offsets: &[TopicPartitionOffset],
+        offsets: impl IntoIterator<Item = (P, O)>,
         group_metadata: &ConsumerGroupMetadata,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        P: Borrow<TopicPartition>,
+        O: Borrow<OffsetAndMetadata>,
+    {
+        let offsets = offset_topics(offsets);
         self.gate.check_open("send offsets")?;
         self.ensure_reinitialised().await?;
         // Counted like a send, so a commit waits for it and refuses if it
@@ -1509,7 +1504,7 @@ impl TransactionalProducer {
 
     async fn send_offsets_inner(
         &self,
-        offsets: &[TopicPartitionOffset],
+        offsets: Vec<TxnOffsetCommitTopic>,
         group_metadata: &ConsumerGroupMetadata,
     ) -> Result<()> {
         if !group_metadata.is_fenceable() {
@@ -2509,7 +2504,7 @@ fn build_txn_offset_commit_request(
     group_metadata: &ConsumerGroupMetadata,
     producer_id: i64,
     producer_epoch: i16,
-    offsets: &[TopicPartitionOffset],
+    offsets: Vec<TxnOffsetCommitTopic>,
 ) -> TxnOffsetCommitRequest {
     let mut request = TxnOffsetCommitRequest::new(
         transactional_id,
@@ -2520,11 +2515,39 @@ fn build_txn_offset_commit_request(
     request.generation_id = group_metadata.generation_id();
     request.member_id = group_metadata.member_id().to_string();
     request.group_instance_id = group_metadata.group_instance_id().map(str::to_string);
-
-    for tpo in offsets {
-        request = request.add_offset(&tpo.topic, tpo.partition, tpo.next_offset, None);
-    }
+    request.topics = offsets;
     request
+}
+
+/// Group the offsets of a transactional commit by topic. A later entry for a
+/// partition replaces an earlier one.
+fn offset_topics<P, O>(offsets: impl IntoIterator<Item = (P, O)>) -> Vec<TxnOffsetCommitTopic>
+where
+    P: Borrow<TopicPartition>,
+    O: Borrow<OffsetAndMetadata>,
+{
+    let mut topics: BTreeMap<String, BTreeMap<PartitionId, TxnOffsetCommitPartition>> =
+        BTreeMap::new();
+    for (tp, offset) in offsets {
+        let (tp, offset) = (tp.borrow(), offset.borrow());
+        topics.entry(tp.topic.clone()).or_default().insert(
+            tp.partition,
+            TxnOffsetCommitPartition {
+                partition: tp.partition,
+                committed_offset: offset.offset,
+                committed_leader_epoch: offset.leader_epoch.unwrap_or(-1),
+                metadata: offset.metadata.clone(),
+            },
+        );
+    }
+    topics
+        .into_iter()
+        .map(|(name, partitions)| TxnOffsetCommitTopic {
+            name,
+            topic_id: None,
+            partitions: partitions.into_values().collect(),
+        })
+        .collect()
 }
 
 /// Whether an error code permanently fences the producer under `version`.
@@ -2887,11 +2910,15 @@ mod tests {
         let metadata =
             ConsumerGroupMetadata::new("my-group", 42, "member-7", Some("instance-3".to_string()));
         let offsets = vec![
-            TopicPartitionOffset::new("orders", 0, 101),
-            TopicPartitionOffset::new("orders", 1, 55),
+            (
+                TopicPartition::new("orders", 0),
+                OffsetAndMetadata::new(101),
+            ),
+            (TopicPartition::new("orders", 1), OffsetAndMetadata::new(55)),
         ];
 
-        let request = build_txn_offset_commit_request("txn-1", &metadata, 12345, 4, &offsets);
+        let request =
+            build_txn_offset_commit_request("txn-1", &metadata, 12345, 4, offset_topics(offsets));
 
         assert_eq!(request.transactional_id, "txn-1");
         assert_eq!(request.group_id, "my-group");
@@ -2920,7 +2947,7 @@ mod tests {
     #[test]
     fn test_txn_offset_commit_without_static_membership() {
         let metadata = ConsumerGroupMetadata::new("g", 3, "m", None);
-        let request = build_txn_offset_commit_request("txn", &metadata, 1, 0, &[]);
+        let request = build_txn_offset_commit_request("txn", &metadata, 1, 0, Vec::new());
         assert_eq!(request.generation_id, 3);
         assert_eq!(request.member_id, "m");
         assert!(request.group_instance_id.is_none());

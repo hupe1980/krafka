@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator, Iterable, Mapping
 from types import TracebackType
-from typing import Literal, Self, overload
+from typing import Literal, Self, TypeAlias, overload
 
 from . import _native
 from ._native import (
@@ -19,6 +19,17 @@ from ._native import (
 )
 from ._types import Config, HeadersArg, Payload
 from .errors import KafkaError
+
+Offsets: TypeAlias = Mapping[tuple[str, int], int] | Iterable[ConsumerRecord]
+"""What to commit: the processed records, or ``{(topic, partition): next_offset}``."""
+
+
+def _next_offsets(offsets: Offsets) -> list[tuple[str, int, int, int | None]]:
+    if isinstance(offsets, Mapping):
+        return [(topic, partition, offset, None) for (topic, partition), offset in offsets.items()]
+    # The last record of a partition wins.
+    last = {(r.topic, r.partition): r for r in offsets}
+    return [(t, p, r.offset + 1, r.leader_epoch) for (t, p), r in last.items()]
 
 
 class _Client:
@@ -225,13 +236,10 @@ class TransactionalProducer(_Client):
         )
         return result
 
-    async def send_offsets(
-        self, offsets: Mapping[tuple[str, int], int], consumer: Consumer
-    ) -> None:
-        """Commit ``consumer``'s offsets with the open transaction: ``{(topic, partition):
-        next_offset}``, where ``next_offset`` is the offset of the next record to consume."""
-        items = [(topic, partition, offset) for (topic, partition), offset in offsets.items()]
-        await self._native.send_offsets(items, consumer._native)
+    async def send_offsets(self, offsets: Offsets, consumer: Consumer) -> None:
+        """Commit ``consumer``'s offsets with the open transaction: the position after the
+        processed records, or ``{(topic, partition): next_offset}``."""
+        await self._native.send_offsets(_next_offsets(offsets), consumer._native)
 
     async def commit(self) -> None:
         """Commit the open transaction."""
@@ -303,16 +311,11 @@ class Consumer(_Client):
             raise StopAsyncIteration
         return record
 
-    async def commit(self, offsets: Mapping[tuple[str, int], int] | None = None) -> None:
-        """Commit the position after every record returned so far, or ``offsets``:
-        ``{(topic, partition): next_offset}``. A cancelled commit may or may not have been
+    async def commit(self, offsets: Offsets | None = None) -> None:
+        """Commit the position after every record returned so far, after the given records, or
+        at ``{(topic, partition): next_offset}``. A cancelled commit may or may not have been
         applied; committing the same offsets again is safe."""
-        items = (
-            None
-            if offsets is None
-            else [(topic, partition, offset) for (topic, partition), offset in offsets.items()]
-        )
-        await self._native.commit(items)
+        await self._native.commit(None if offsets is None else _next_offsets(offsets))
 
     def wakeup(self) -> None:
         """Make a waiting or the next :meth:`poll` raise; for shutting down from another

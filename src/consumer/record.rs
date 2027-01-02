@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::OffsetAndMetadata;
 pub use crate::protocol::TimestampType;
 use crate::{Headers, Offset, PartitionId, Timestamp};
 
@@ -57,6 +58,23 @@ impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for ConsumerRecord<
             .field("leader_epoch", &self.leader_epoch)
             .field("delivery_count", &self.delivery_count)
             .finish()
+    }
+}
+
+impl<K, V> ConsumerRecord<K, V> {
+    /// The partition this record came from.
+    pub fn topic_partition(&self) -> TopicPartition {
+        TopicPartition::new(&*self.topic, self.partition)
+    }
+
+    /// The offset to commit once this record is processed: the one after it,
+    /// with the record's leader epoch.
+    pub fn next_offset(&self) -> OffsetAndMetadata {
+        OffsetAndMetadata {
+            offset: self.offset.saturating_add(1),
+            leader_epoch: self.leader_epoch,
+            metadata: None,
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "krafka"
-version = "0.44.0"
+version = "0.45.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["hupe1980"]
@@ -132,7 +132,7 @@ tokio = { version = "1.54.1", features = ["test-util", "signal"] }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 rstest = "0.25"
-testcontainers = "0.27"
+testcontainers = "0.29"
 # Property-based testing for wire-protocol encode/decode round-trip invariants.
 proptest = "1"
 # tests/crypto_backend.rs asserts no process-level rustls CryptoProvider is

@@ -96,8 +96,8 @@ are batched (`FindCoordinator` v4+) and cached until the coordinator moves.
 |---|---|
 | Controller | create/delete topics, create partitions, ACL create/delete, incremental alter configs (non-broker resources), client quota alter, SCRAM alter, delegation token create, elect leaders, alter and list reassignments, update features |
 | Group coordinator | describe/delete consumer groups, list/alter/delete group offsets, describe share groups and their offsets, Streams groups |
-| Transaction coordinator | describe transactions |
-| Partition leader | list offsets, delete records, offset for leader epoch, describe producers, the markers of `abort_transaction` |
+| Transaction coordinator | describe transactions, fence producers |
+| Partition leader | list offsets, delete records, offset for leader epoch, describe producers, abort a transaction |
 | A named broker | broker and broker-logger configs, log directories, `list_consumer_groups` and `list_transactions` (every broker), replica log-dir moves |
 | Any broker | describe cluster/ACLs/quotas/features/quorum/topics, other configs, token renew/expire/describe, FindCoordinator |
 
@@ -363,11 +363,15 @@ let ends = admin
     .await?;
 for (tp, result) in &ends {
     match result {
-        Ok(listed) => println!("{}-{}: {}", tp.topic, tp.partition, listed.offset),
+        Ok(Some(listed)) => println!("{}-{}: {}", tp.topic, tp.partition, listed.offset),
+        Ok(None) => println!("{}-{}: no such offset", tp.topic, tp.partition),
         Err(e) => eprintln!("{}-{}: {e}", tp.topic, tp.partition),
     }
 }
 ```
+
+`Ok(None)` means the log has no such offset: no record is as new as the
+timestamp, the partition is empty, or nothing is in tiered storage.
 
 ### Deleting records and leader epochs
 
@@ -477,7 +481,8 @@ let results = admin
 `require_stable(true)` reports only offsets no in-flight transaction can
 retract (KIP-447). A partition whose end offset could not be fetched has an
 `Err` lag, never a lag of zero. `delete_consumer_group_offsets` removes a
-group's committed offsets.
+group's committed offsets. `alter_consumer_group_offsets` also takes an
+`OffsetAndMetadata`, to set the leader epoch and a note with the offset.
 
 ## Share groups (KIP-932)
 
@@ -782,14 +787,7 @@ counts. `alter_user_scram_credentials` takes deletions and upsertions
 ## Transactions
 
 ```rust,compile
-use krafka::admin::{
-    AbortTransactionOptions, DescribeProducersOptions, DescribeTransactionsOptions,
-    ListTransactionsOptions, TopicPartition,
-};
-
-let producers = admin
-    .describe_producers([TopicPartition::new("events", 0)], DescribeProducersOptions::default())
-    .await?;
+use krafka::admin::{DescribeTransactionsOptions, ListTransactionsOptions};
 
 let transactions = admin
     .describe_transactions(["payments-tx"], DescribeTransactionsOptions::default())
@@ -801,21 +799,56 @@ if let Ok(tx) = &transactions["payments-tx"] {
 let per_broker = admin
     .list_transactions(ListTransactionsOptions::default().states(vec!["Ongoing".into()]))
     .await?;
-
-// Abort a hanging transaction.
-let aborted = admin
-    .abort_transaction("payments-tx", AbortTransactionOptions::default())
-    .await?;
 ```
-
-`abort_transaction` writes ABORT markers at each partition's leader, taking
-the coordinator epoch from the partitions' producer state unless
-`AbortTransactionOptions::coordinator_epoch` sets it. Partitions that disagree
-on the epoch give a retriable `CONCURRENT_TRANSACTIONS` (the transaction is
-mid-transition).
 
 `list_transactions` asks every broker and returns a result per broker;
 `transactional_id_pattern` needs Kafka 4.1+ (KIP-1152).
+
+### Ending a transaction
+
+An open transaction keeps `read_committed` consumers from reading past it. To
+end one whose producer is gone, without waiting for its timeout, fence its
+transactional ID. The coordinator aborts the transaction on every partition,
+and a producer still using the ID fails as fenced:
+
+```rust,compile
+use krafka::admin::FenceProducersOptions;
+
+let fenced = admin
+    .fence_producers(["payments-tx"], FenceProducersOptions::default())
+    .await?;
+if let Ok(producer) = &fenced["payments-tx"] {
+    println!("fenced up to epoch {}", producer.producer_epoch);
+}
+```
+
+A *hanging* transaction (KIP-664) is open on a partition and unknown to its
+coordinator. Find its producer on the partition and write the abort marker
+there:
+
+```rust,compile
+use krafka::admin::{AbortTransactionSpec, TopicPartition};
+
+let partition = TopicPartition::new("events", 0);
+let producers = admin
+    .describe_producers([partition.clone()], Default::default())
+    .await?;
+// Open for longer than any transaction timeout in use.
+let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+let cutoff = cutoff.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+if let Ok(states) = &producers[&partition] {
+    for state in states {
+        let open = state.current_transaction_start_offset.is_some();
+        if open && state.last_timestamp < cutoff {
+            let spec = AbortTransactionSpec::new(partition.clone(), state);
+            admin.abort_transaction(spec, Default::default()).await?;
+        }
+    }
+}
+```
+
+Use `abort_transaction` only when `describe_transactions` does not list the
+partition under any transactional ID.
 
 ## KRaft quorum
 

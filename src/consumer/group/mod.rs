@@ -54,12 +54,8 @@ use crate::util::printable;
 /// position initialisation, which backs off, becomes the outer loop.
 const UNSTABLE_OFFSET_MAX_ATTEMPTS: u32 = 5;
 
-/// How many times a join re-discovers the coordinator and retries.
-///
-/// `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE` and
-/// `COORDINATOR_LOAD_IN_PROGRESS` are all retriable after re-discovery: the
-/// group moved, or its coordinator is still loading `__consumer_offsets`.
-pub(crate) const COORDINATOR_REDISCOVERY_MAX_ATTEMPTS: u32 = 5;
+/// The longest pause between joins while the coordinator is not ready.
+const COORDINATOR_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Whether an error means "ask FindCoordinator again and retry".
 pub(crate) fn is_coordinator_retriable(error: &KrafkaError) -> bool {
@@ -72,6 +68,13 @@ pub(crate) fn is_coordinator_retriable(error: &KrafkaError) -> bool {
             ..
         }
     )
+}
+
+/// Whether a join failed only because the coordinator cannot answer yet: it
+/// moved, still loads the group's log, or is out of reach.
+pub(crate) fn awaits_coordinator(error: &KrafkaError) -> bool {
+    is_coordinator_retriable(error)
+        || matches!(error, KrafkaError::Network(_) | KrafkaError::Timeout { .. })
 }
 
 /// Longest reason sent in `JoinGroup` or `LeaveGroup`, in bytes; the Java
@@ -484,24 +487,12 @@ impl GroupCoordinator {
     }
 
     /// Resolve [`GroupProtocol::Auto`] from the coordinator connection's
-    /// handshake, once for the member's life. Returns the resolved protocol,
-    /// or `None` when the coordinator cannot be reached yet: the next poll
-    /// tries again.
-    pub(crate) async fn resolve_protocol(&self) -> Result<Option<GroupProtocol>> {
+    /// handshake, once for the member's life.
+    pub(crate) async fn resolve_protocol(&self) -> Result<GroupProtocol> {
         if let Some(protocol) = self.resolved_protocol() {
-            return Ok(Some(protocol));
+            return Ok(protocol);
         }
-        let conn = match self.get_coordinator_connection().await {
-            Ok(conn) => conn,
-            Err(error) if is_coordinator_retriable(&error) || error.is_retriable() => {
-                debug!(
-                    group = %self.group_id,
-                    "GroupProtocol::Auto waits for the coordinator: {error}"
-                );
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
+        let conn = self.get_coordinator_connection().await?;
         let heartbeat = conn.negotiate_api_version(
             ApiKey::ConsumerGroupHeartbeat,
             CONSUMER_GROUP_HEARTBEAT_MAX,
@@ -528,7 +519,7 @@ impl GroupCoordinator {
                  leader assigns with partition_assignment_strategy"
             }
         );
-        Ok(Some(protocol))
+        Ok(protocol)
     }
 
     // ── KIP-800 reasons ─────────────────────────────────────────────────
@@ -788,18 +779,33 @@ impl GroupCoordinator {
         )
     }
 
-    /// Record how a join ended. One the broker refused is followed by a pause
-    /// of 100 ms doubling to 30 s, so an application that polls on after the
-    /// error does not send a join per poll.
+    /// Record how a join ended. One that failed is followed by a pause of
+    /// 100 ms that doubles, to 1 s while the coordinator is not ready and to
+    /// 30 s when it refused the member.
     pub(crate) fn note_join(&self, error: Option<&KrafkaError>) {
         let mut pause = self.join_pause.lock();
-        *pause = error.filter(|e| is_refusal(e)).map(|_| {
-            let wait = next_backoff(pause.map(|(_, wait)| wait));
-            (Instant::now() + wait, wait)
+        let previous = pause.map(|(_, wait)| wait);
+        *pause = error.and_then(|error| {
+            let wait = if awaits_coordinator(error) {
+                let wait = next_backoff(previous).min(COORDINATOR_BACKOFF_MAX);
+                // Once per outage, when the quick retries did not help.
+                if wait == COORDINATOR_BACKOFF_MAX && previous != Some(wait) {
+                    warn!(
+                        group = self.group_id(),
+                        "the group coordinator is not ready; polls keep trying to join: {error}"
+                    );
+                }
+                wait
+            } else if is_refusal(error) {
+                next_backoff(previous)
+            } else {
+                return None;
+            };
+            Some((Instant::now() + wait, wait))
         });
     }
 
-    /// When the next join may start, if a refused one is still being waited
+    /// When the next join may start, if a failed one is still being waited
     /// out.
     pub(crate) fn join_paused_until(&self) -> Option<Instant> {
         self.join_pause

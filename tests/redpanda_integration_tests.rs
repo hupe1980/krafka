@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, WaitFor};
+use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, ImageSelection, WaitFor};
 use testcontainers::{Image, ImageExt, runners::AsyncRunner};
 
 /// The pinned release: the `FROM` line of this file is the one record of it.
@@ -70,8 +70,8 @@ impl Image for Redpanda {
         &self.image
     }
 
-    fn tag(&self) -> &str {
-        &self.tag
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::from_tag(&self.tag)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

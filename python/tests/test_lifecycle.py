@@ -99,8 +99,16 @@ async def test_poll_returns_a_batch_and_commit_persists_positions() -> None:
             await consumer.commit({("t", 0): 3})
         async with krafka.Consumer(config, ["t"]) as consumer:
             record = await consumer.getone()
+            assert record is not None
+            assert record.offset == 3
+            # The position after the last of the given records.
+            await consumer.commit(records[:2])
+        async with krafka.Consumer(config, ["t"]) as consumer:
+            record = await consumer.getone()
         assert record is not None
-        assert record.offset == 3
+        assert record.offset == 2
+        assert record.leader_epoch == 0
+        assert record.timestamp_type == "CreateTime"
 
 
 @run_async

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use krafka::consumer::{
     Consumer as RsConsumer, ConsumerRecord as RsRecord, OffsetAndMetadata, TopicPartition,
 };
-use krafka::{CloseOptions, Properties};
+use krafka::{CloseOptions, Properties, TimestampType};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
@@ -16,6 +16,21 @@ use crate::{Slot, config, errors, probe, quote, seconds, spawn, started};
 #[pyclass(module = "krafka._native", frozen)]
 pub struct ConsumerRecord {
     inner: RsRecord,
+}
+
+/// A next offset as Python passes it: topic, partition, offset, leader epoch.
+pub(crate) type NextOffset = (String, i32, i64, Option<i32>);
+
+pub(crate) fn next_offsets(
+    offsets: Vec<NextOffset>,
+) -> impl Iterator<Item = (TopicPartition, OffsetAndMetadata)> {
+    offsets
+        .into_iter()
+        .map(|(topic, partition, offset, epoch)| {
+            let mut next = OffsetAndMetadata::new(offset);
+            next.leader_epoch = epoch;
+            (TopicPartition::new(topic, partition), next)
+        })
 }
 
 fn wrap(records: Vec<RsRecord>) -> Vec<ConsumerRecord> {
@@ -45,6 +60,19 @@ impl ConsumerRecord {
     #[getter]
     fn timestamp(&self) -> i64 {
         self.inner.timestamp
+    }
+
+    #[getter]
+    fn timestamp_type(&self) -> &'static str {
+        match self.inner.timestamp_type {
+            TimestampType::LogAppendTime => "LogAppendTime",
+            _ => "CreateTime",
+        }
+    }
+
+    #[getter]
+    fn leader_epoch(&self) -> Option<i32> {
+        self.inner.leader_epoch
     }
 
     #[getter]
@@ -179,21 +207,13 @@ impl Consumer {
     fn commit<'py>(
         &self,
         py: Python<'py>,
-        offsets: Option<Vec<(String, i32, i64)>>,
+        offsets: Option<Vec<NextOffset>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let consumer = self.started(py)?;
         spawn(py, async move {
             match offsets {
                 None => consumer.commit().await,
-                Some(offsets) => {
-                    let offsets = offsets.into_iter().map(|(topic, partition, offset)| {
-                        (
-                            TopicPartition::new(topic, partition),
-                            OffsetAndMetadata::new(offset),
-                        )
-                    });
-                    consumer.commit_offsets(offsets).await
-                }
+                Some(offsets) => consumer.commit_offsets(next_offsets(offsets)).await,
             }
         })
     }

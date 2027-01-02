@@ -143,6 +143,9 @@ impl ShareConsumer {
     /// Subscribe to `topics`, replacing the current subscription, and join
     /// the group. Takes any collection of topic names, like
     /// [`Consumer::subscribe`](crate::consumer::Consumer::subscribe).
+    ///
+    /// While the group coordinator is not ready the join goes on in the
+    /// background, and [`health`](Self::health) reports `Rebalancing`.
     pub async fn subscribe(&self, topics: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
         if self.is_closed() {
             return Err(KrafkaError::closed("share consumer is closed"));
@@ -160,7 +163,6 @@ impl ShareConsumer {
         }
         self.0.metadata.refresh_for_topics(Some(&topics)).await?;
         membership::join(&self.0).await?;
-        membership::start(&self.0);
         debug!(group = %self.0.config.group_id, topics = topics.len(), "subscribed");
         Ok(())
     }

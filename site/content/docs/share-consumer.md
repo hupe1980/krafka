@@ -239,7 +239,9 @@ in both acknowledgement modes. No record is accepted before it was delivered.
 ## Membership
 
 A background task heartbeats at the interval the coordinator returns.
-`subscribe()` retries coordinator-not-ready errors (up to five attempts).
+While the coordinator is unreachable, loading or moving, `subscribe()` returns
+and the task keeps trying to join. `subscribe()` fails when the coordinator
+refuses the member.
 
 - **Fenced** (`FENCED_MEMBER_EPOCH`, `UNKNOWN_MEMBER_ID`): the member drops
   all buffered and delivered records and pending acknowledgements (reported to

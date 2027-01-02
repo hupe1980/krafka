@@ -470,7 +470,7 @@ async fn earliest_pending_upload_sends_minus_six_on_v11() {
         )
         .await
         .unwrap();
-    assert!(result[&tp].is_ok(), "{:?}", result[&tp]);
+    assert!(matches!(result[&tp], Ok(None)), "{:?}", result[&tp]);
     let lookups = broker.list_offsets_lookups();
     assert_eq!(lookups.len(), 1);
     assert_eq!(lookups[0].timestamp, -6);

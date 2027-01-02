@@ -13,11 +13,55 @@ not a complete record.
 
 ## [Unreleased]
 
+## [0.45.0] — 2027-01-02
+
+### Breaking
+
+- `TopicPartitionOffset` is removed: `send_offsets` takes what
+  `commit_offsets` takes, pairs of `TopicPartition` and `OffsetAndMetadata`.
+  The leader epoch and metadata are now committed with the transaction.
+- `OffsetAndMetadata::with_epoch(o, e)` is `new(o).with_leader_epoch(e)`, and
+  `with_metadata(o, m)` is `new(o).with_metadata(m)`.
+- `AdminClient::list_offsets` returns `Ok(None)` for an offset the log does not
+  have, at once. It was a retriable error, repeated until the timeout.
+- `AdminClient::abort_transaction` takes an `AbortTransactionSpec`, one
+  partition and producer from `describe_producers`, and reaches a transaction
+  its coordinator no longer knows. To end one by transactional ID, use
+  `fence_producers`.
+- A negative timestamp in an offset lookup is a `KrafkaError::Config`. It
+  selected the start, end or newest record.
+
+### Added
+
+- `AdminClient::fence_producers` ends the transactions of transactional IDs and
+  fences their producers.
+- `ConsumerRecord::next_offset()` and `topic_partition()`, for committing what
+  was processed.
+- `alter_consumer_group_offsets` also takes an `OffsetAndMetadata`.
+- The fake broker honours `message.timestamp.type`, answers max-timestamp
+  lookups, sends consumers to a follower (`set_preferred_read_replica`) and
+  models a hanging transaction (`forget_transaction`).
+- Python: records have `timestamp_type` and `leader_epoch`, and `commit` and
+  `send_offsets` take the processed records.
+
 ### Fixed
 
-- Regular and share consumers now report the broker's append time for
-  every record in a `LogAppendTime` batch. The fake broker uses the same
-  timestamp for reads and timestamp lookups.
+- Regular and share consumers report the broker's append time for every record
+  in a `LogAppendTime` batch, in `CompactedEntry::timestamp_ms` and `is_stale`
+  too. (#95)
+- A group or share consumer no longer fails while its coordinator is loading,
+  moving or unreachable: `poll()` keeps joining within its timeout, and a share
+  consumer's `subscribe()` returns and joins in the background. A long wait
+  is logged once at `warn`.
+- With `client_rack`, every second fetch went to the leader instead of the
+  closest replica.
+- An out-of-range answer from a lagging replica no longer resets the position.
+- A reported log divergence above the position no longer skips records.
+- A `ByDuration` reset no longer skips a record appended during the lookup.
+- `close()` after the member was dropped from its group reports the partitions
+  lost and commits nothing.
+- A rebootstrap opens new connections. A live one kept the client on the
+  cluster it was told to leave.
 
 ## [0.44.0] — 2026-12-29
 
@@ -2251,7 +2295,8 @@ Initial development: wire protocol, producer, consumer, admin client,
 authentication (SASL PLAIN / SCRAM / OAUTHBEARER / AWS MSK IAM), TLS,
 compression codecs, schema registry integration and the metrics layer.
 
-[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.44.0...HEAD
+[Unreleased]: https://github.com/hupe1980/krafka/compare/v0.45.0...HEAD
+[0.45.0]: https://github.com/hupe1980/krafka/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/hupe1980/krafka/compare/v0.43.1...v0.44.0
 [0.43.1]: https://github.com/hupe1980/krafka/compare/v0.43.0...v0.43.1
 [0.43.0]: https://github.com/hupe1980/krafka/compare/v0.42.0...v0.43.0

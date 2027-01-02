@@ -45,7 +45,7 @@ a = "Not in krafka. `describe_topic`, `describe_topics` and other admin lookups 
 
 [[extra.faq]]
 q = "How do I check whether my Kafka principal may write to a topic?"
-a = "Describe the topic with `include_authorized_operations(true)` and test `authorized_operations` for `AclOperation::Write`. It works on Kafka and, through Metadata, on Redpanda (tested with v26.2). `None` means the broker did not report operations, not that they were denied. See [checking permissions](https://hupe1980.github.io/krafka/docs/admin/#checking-permissions)."
+a = "Describe the topic with `include_authorized_operations(true)` and test `authorized_operations` for `AclOperation::Write`. It works on Kafka and, through Metadata, on Redpanda (tested with v26.3). `None` means the broker did not report operations, not that they were denied. See [checking permissions](https://hupe1980.github.io/krafka/docs/admin/#checking-permissions)."
 
 [[extra.faq]]
 q = "Does Kafka consumer polling wait for every broker?"
@@ -98,6 +98,14 @@ a = "krafka splits a batch the broker refuses as too large until each part fits,
 [[extra.faq]]
 q = "Does krafka support exactly-once processing?"
 a = "Yes, for Kafka-to-Kafka processing. Commit output records and consumed offsets in one transaction with `TransactionalProducer`. Downstream consumers must use `read_committed`."
+
+[[extra.faq]]
+q = "How do I abort a hanging Kafka transaction from Rust?"
+a = "Call `AdminClient::fence_producers` with the transactional ID: the coordinator aborts its transaction and fences the producer. If the coordinator no longer knows the transaction, find its producer with `describe_producers` and pass it to `abort_transaction`. See [ending a transaction](https://hupe1980.github.io/krafka/docs/admin/#ending-a-transaction)."
+
+[[extra.faq]]
+q = "Why does a Kafka record have another timestamp than the producer set?"
+a = "The topic has `message.timestamp.type=LogAppendTime`, so the broker replaces the timestamp with its own append time. In krafka `ConsumerRecord::timestamp_type` tells the two apart."
 
 [[extra.faq]]
 q = "How do I connect to Amazon MSK with IAM from Rust?"

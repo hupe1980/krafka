@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, WaitFor};
+use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, ImageSelection, WaitFor};
 use testcontainers::{Image, ImageExt, runners::AsyncRunner};
 
 /// Time to wait after topic creation for metadata propagation.
@@ -119,8 +119,8 @@ impl Image for ApacheKafka {
         &self.image
     }
 
-    fn tag(&self) -> &str {
-        &self.tag
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::from_tag(&self.tag)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -3789,7 +3789,6 @@ async fn test_transactional_producer_epoch_fencing() {
 #[ignore = "requires Docker"]
 async fn test_transactional_send_offsets() {
     use krafka::consumer::{AutoOffsetReset, IsolationLevel};
-    use krafka::producer::TopicPartitionOffset;
 
     let bootstrap_servers = kafka();
 
@@ -3868,10 +3867,9 @@ async fn test_transactional_send_offsets() {
         let _ = txn_producer.send(out).await.expect("send to dst failed");
 
         // Commit the consumer offset atomically with the output message.
-        let offsets = [TopicPartitionOffset::new(
-            src_topic,
-            record.partition,
-            record.offset + 1, // next offset to consume
+        let offsets = [(
+            record.topic_partition(),
+            record.next_offset().with_metadata("from the transaction"),
         )];
         // KIP-447: the commit must carry the consumer's live group identity so
         // the group coordinator can fence a zombie committer. Re-read it every
@@ -3886,7 +3884,7 @@ async fn test_transactional_send_offsets() {
             "consumer group metadata must carry a real generation for EOS"
         );
         txn_producer
-            .send_offsets(&offsets, &group_metadata)
+            .send_offsets(offsets, &group_metadata)
             .await
             .expect("send_offsets failed");
 
@@ -3894,6 +3892,22 @@ async fn test_transactional_send_offsets() {
     }
 
     txn_producer.close().await.unwrap();
+
+    // The group has the epoch and the note of the last record of each partition.
+    let committed = krafka::Kafka::builder(&bootstrap_servers)
+        .connect()
+        .await
+        .expect("connect failed")
+        .admin()
+        .list_consumer_group_offsets(group_id, Default::default())
+        .await
+        .expect("list offsets failed");
+    assert!(!committed.is_empty());
+    for offset in committed.values() {
+        let offset = offset.as_ref().unwrap();
+        assert!(offset.leader_epoch.is_some(), "{offset:?}");
+        assert_eq!(offset.metadata.as_deref(), Some("from the transaction"));
+    }
 
     // Step 4: Verify destination contains the transformed messages.
     let dst_consumer = krafka::Kafka::builder(&bootstrap_servers)
@@ -5130,4 +5144,181 @@ async fn test_classic_group_reads_added_partitions() {
             );
         }
     }
+}
+
+/// A `LogAppendTime` topic: the broker's time reaches the send, the consumer
+/// and the offset lookups, whatever timestamp the producer set.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_log_append_time_topic() {
+    use krafka::admin::{OffsetSpec, TopicPartition};
+    use krafka::consumer::AutoOffsetReset;
+
+    let bootstrap = kafka();
+    let topic = "log-append-time";
+    create_topic_with_configs(
+        &bootstrap,
+        topic,
+        1,
+        &[("message.timestamp.type", "LogAppendTime")],
+    )
+    .await;
+    let kafka = krafka::Kafka::builder(&bootstrap).connect().await.unwrap();
+    let admin = kafka.admin();
+    let partition = TopicPartition::new(topic, 0);
+    let lookup = async |spec| {
+        admin
+            .list_offsets([(partition.clone(), spec)], Default::default())
+            .await
+            .unwrap()
+            .remove(&partition)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(lookup(OffsetSpec::MaxTimestamp).await, None);
+
+    let producer = kafka
+        .producer()
+        .linger(Duration::from_millis(200))
+        .build()
+        .await
+        .unwrap();
+    let mut sends = Vec::new();
+    for i in 0..3 {
+        let record = krafka::Record::new(topic, format!("v{i}")).timestamp(1_000 * (i + 1));
+        sends.push(producer.enqueue(record).await.unwrap());
+    }
+    let mut sent = Vec::new();
+    for send in sends {
+        sent.push(send.await.unwrap().timestamp);
+    }
+    assert!(sent.iter().all(|&t| t > 1_600_000_000_000), "{sent:?}");
+
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign(topic, vec![0]).await.unwrap();
+    let records = poll_for_records(&consumer, 3, Duration::from_secs(1), 20).await;
+    let read: Vec<i64> = records.iter().map(|r| r.timestamp).collect();
+    assert_eq!(read, sent);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.timestamp_type == krafka::TimestampType::LogAppendTime)
+    );
+
+    let newest = lookup(OffsetSpec::MaxTimestamp).await.unwrap();
+    assert_eq!(newest.timestamp, sent.iter().max().copied());
+    assert_eq!(
+        lookup(OffsetSpec::Timestamp(newest.timestamp.unwrap() + 1)).await,
+        None
+    );
+}
+
+/// Ending a transaction from outside: through its coordinator, and with a
+/// marker on one partition.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_admin_ends_open_transactions() {
+    use krafka::admin::{AbortTransactionSpec, TopicPartition};
+    use krafka::consumer::{AutoOffsetReset, IsolationLevel};
+
+    let bootstrap = kafka();
+    let topic = "admin-ends-transactions";
+    create_topic(&bootstrap, topic, 2).await;
+    let kafka = krafka::Kafka::builder(&bootstrap).connect().await.unwrap();
+    let admin = kafka.admin();
+    let mut open = Vec::new();
+    for partition in 0..2 {
+        let producer = kafka
+            .producer()
+            .build_transactional(format!("admin-ends-{partition}"))
+            .await
+            .unwrap();
+        producer.begin().unwrap();
+        let record = krafka::Record::new(topic, "aborted").partition(partition);
+        let _ = producer.send(record).await.unwrap();
+        open.push(producer);
+    }
+
+    let fenced = admin
+        .fence_producers(["admin-ends-0"], Default::default())
+        .await
+        .unwrap();
+    assert!(fenced["admin-ends-0"].is_ok(), "{fenced:?}");
+    assert!(open[0].commit().await.is_err(), "the producer is fenced");
+
+    let partition = TopicPartition::new(topic, 1);
+    let producers = admin
+        .describe_producers([partition.clone()], Default::default())
+        .await
+        .unwrap();
+    let state = &producers[&partition].as_ref().unwrap()[0];
+    assert!(state.current_transaction_start_offset.is_some());
+    admin
+        .abort_transaction(
+            AbortTransactionSpec::new(partition, state),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    // Both partitions are readable past the aborted records.
+    let plain = kafka.producer().build().await.unwrap();
+    for partition in 0..2 {
+        let record = krafka::Record::new(topic, "after").partition(partition);
+        let _ = plain.send(record).await.unwrap();
+    }
+    let consumer = kafka
+        .consumer_without_group()
+        .auto_offset_reset(AutoOffsetReset::Earliest)
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .build()
+        .await
+        .unwrap();
+    consumer.assign(topic, vec![0, 1]).await.unwrap();
+    let records = poll_for_records(&consumer, 2, Duration::from_secs(1), 20).await;
+    let values: Vec<_> = records.iter().map(|r| r.value_str().unwrap()).collect();
+    assert_eq!(values, ["after", "after"]);
+}
+
+/// New groups of every protocol join at once, and no poll fails while their
+/// coordinator gets ready.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn test_new_groups_join_at_once() {
+    use krafka::consumer::{AutoOffsetReset, GroupProtocol};
+
+    let bootstrap = kafka();
+    let topic = "new-groups";
+    create_topic(&bootstrap, topic, 1).await;
+    let kafka = krafka::Kafka::builder(&bootstrap).connect().await.unwrap();
+    let producer = kafka.producer().build().await.unwrap();
+    let _ = producer
+        .send(krafka::Record::new(topic, "v"))
+        .await
+        .unwrap();
+    let joins = (0..8).map(|i| {
+        let builder = kafka.consumer(format!("new-groups-{i}"));
+        async move {
+            let consumer = builder
+                .group_protocol(if i % 2 == 0 {
+                    GroupProtocol::Auto
+                } else {
+                    GroupProtocol::Classic
+                })
+                .auto_offset_reset(AutoOffsetReset::Earliest)
+                .build()
+                .await
+                .unwrap();
+            consumer.subscribe([topic]).await.unwrap();
+            let records = poll_for_records(&consumer, 1, Duration::from_millis(500), 60).await;
+            assert_eq!(records.len(), 1, "group {i}");
+            consumer.close().await.unwrap();
+        }
+    });
+    futures::future::join_all(joins).await;
 }

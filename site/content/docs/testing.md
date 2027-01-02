@@ -405,8 +405,8 @@ broker.all_records("orders")?;                 // every data record in the log
 
 To assert fencing, re-initialise a transactional ID: `transactional_producer`
 must show the same producer ID at a higher epoch (and under TV2, every
-completed transaction bumps it). Two setters reach the coordinator's
-intermediate states:
+completed transaction bumps it). Three methods reach the
+coordinator's other states:
 
 ```rust
 // EndTxn leaves the transaction prepared; the producer's next InitProducerId,
@@ -418,6 +418,10 @@ broker.hold_transaction_markers(false); // write them now
 
 // The coordinator times the transaction out: epoch bumped, abort markers.
 broker.abort_transaction("checkout-0");
+
+// The coordinator forgets the transaction and its partitions keep it open: a
+// hanging transaction, for code that finds and aborts one.
+broker.forget_transaction("checkout-0");
 ```
 
 ### Idempotence
@@ -766,7 +770,7 @@ client sends are not advertised, so the client refuses them before sending.
 
 | Area | Behaviour |
 |---|---|
-| Produce and fetch | Fetch long-polls for `max_wait_ms` until `min_bytes`; `ListOffsets` latest is the last stable offset under `read_committed`; `Metadata` auto-creates a named topic when allowed |
+| Produce and fetch | Fetch long-polls for `max_wait_ms` until `min_bytes`; `ListOffsets` latest is the last stable offset under `read_committed`; a `LogAppendTime` topic stamps batches with the broker's clock; `set_preferred_read_replica` sends consumers to a follower (KIP-392); `Metadata` auto-creates a named topic when allowed |
 | Idempotence | De-duplication over the last five batches, sequence and epoch checks |
 | Transactions | `InitProducerId` with KIP-360 fencing (an open transaction is aborted before a new incarnation), TV1 and TV2, `TxnOffsetCommit` with KIP-447 fencing, `EndTxn` with real control batches; staged offsets apply only on commit |
 | Classic groups | `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, offsets, `DescribeGroups` with the members' own subscription and assignment bytes |
@@ -789,8 +793,8 @@ Test these against a real broker:
   `abort_transaction`.
 - **Producer-ID exhaustion** at epoch `i16::MAX`.
 - **Replication, retention, compaction and quota enforcement.** One in-memory
-  log per partition; quotas and configs other than `max.message.bytes` are
-  stored, not applied; ACLs are matched, not enforced (use
+  log per partition; quotas and configs other than `max.message.bytes` and
+  `message.timestamp.type` are stored, not applied; ACLs are matched, not enforced (use
   `set_topic_authorized_operations`). Every broker acts as an in-sync replica, so
   `remove_node` never loses a record.
 - **Performance.** Benchmarks against it measure the fake; see
@@ -805,7 +809,7 @@ single-node KRaft broker advertising `localhost:9092`, so the container's port
 
 ```toml
 [dev-dependencies]
-testcontainers = "0.27"
+testcontainers = "0.29"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::consumer::TopicPartition;
-use crate::error::{KrafkaError, Result};
+use crate::consumer::{OffsetAndMetadata, TopicPartition};
+use crate::error::{KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
     ApiKey, OffsetCommitRequest, OffsetCommitRequestPartition, OffsetCommitRequestTopic,
     OffsetCommitResponse, OffsetDeletePartitionRequest, OffsetDeleteRequest, OffsetDeleteResponse,
@@ -185,17 +185,23 @@ impl AdminClient {
     /// Set a consumer group's committed offsets at its coordinator. The group
     /// must have no active members. Returns a result per partition.
     ///
+    /// Takes a plain offset, or an [`OffsetAndMetadata`] to set the leader
+    /// epoch and the note as well.
+    ///
     /// # Errors
     ///
     /// The call fails for a closed client or an invalid topic name.
-    pub async fn alter_consumer_group_offsets(
+    pub async fn alter_consumer_group_offsets<O: Into<OffsetAndMetadata>>(
         &self,
         group_id: impl Into<String>,
-        offsets: impl IntoIterator<Item = (TopicPartition, i64)>,
+        offsets: impl IntoIterator<Item = (TopicPartition, O)>,
         options: AlterConsumerGroupOffsetsOptions,
     ) -> Result<HashMap<TopicPartition, Result<()>>> {
         let group_id = group_id.into();
-        let offsets: HashMap<TopicPartition, i64> = offsets.into_iter().collect();
+        let offsets: HashMap<TopicPartition, OffsetAndMetadata> = offsets
+            .into_iter()
+            .map(|(tp, offset)| (tp, offset.into()))
+            .collect();
         validate_topics(offsets.keys().map(|tp| tp.topic.as_str()))?;
         let call = self.call("AlterConsumerGroupOffsets", Mode::Write, options.timeout)?;
         let group = &group_id;
@@ -218,15 +224,18 @@ impl AdminClient {
                                 topic_id: None,
                                 partitions: indexes
                                     .into_iter()
-                                    .map(|partition| OffsetCommitRequestPartition {
-                                        partition_index: partition,
-                                        committed_offset: offsets_ref
-                                            [&TopicPartition::new(name, partition)],
-                                        // An administratively set offset has no
-                                        // record behind it, so no leader epoch.
-                                        committed_leader_epoch: -1,
-                                        commit_timestamp: -1,
-                                        committed_metadata: None,
+                                    .map(|partition| {
+                                        let offset =
+                                            &offsets_ref[&TopicPartition::new(name, partition)];
+                                        OffsetCommitRequestPartition {
+                                            partition_index: partition,
+                                            committed_offset: offset.offset,
+                                            committed_leader_epoch: offset
+                                                .leader_epoch
+                                                .unwrap_or(-1),
+                                            commit_timestamp: -1,
+                                            committed_metadata: offset.metadata.clone(),
+                                        }
                                     })
                                     .collect(),
                             })
@@ -364,6 +373,13 @@ impl AdminClient {
                 let lag = committed.and_then(|committed| {
                     let end = end_offsets.get(&tp).cloned().unwrap_or_else(|| {
                         Err(KrafkaError::timeout("ListOffsets returned no end offset"))
+                    })?;
+                    // Every log has an end.
+                    let end = end.ok_or_else(|| {
+                        KrafkaError::protocol_kind(
+                            ProtocolErrorKind::Malformed,
+                            format!("no end offset for {tp:?}"),
+                        )
                     })?;
                     Ok(ConsumerGroupLag {
                         committed_offset: committed.offset,

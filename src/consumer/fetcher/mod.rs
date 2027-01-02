@@ -498,10 +498,7 @@ impl Consumer {
                     now,
                 );
                 if let Some(replica) = p.preferred_read_replica {
-                    state.set_preferred_replica(
-                        key,
-                        (replica >= 0).then_some((replica, replica_expiry)),
-                    );
+                    state.set_preferred_replica(key, Some((replica, replica_expiry)));
                 }
 
                 // The broker compared our (position, epoch) with its log and
@@ -516,7 +513,7 @@ impl Consumer {
                             topic = &*key.0,
                             partition = key.1,
                             old_position = old,
-                            new_position = diverging.end_offset,
+                            new_position = old.min(diverging.end_offset),
                             diverging_epoch = diverging.epoch,
                             "Log truncation detected; rewinding the position"
                         );
@@ -540,6 +537,17 @@ impl Consumer {
                         state.rematch_requested = true;
                     }
                     match p.error_code {
+                        // A replica may lag behind the leader. Only the
+                        // leader knows the range, so ask it at once.
+                        ErrorCode::OffsetOutOfRange if p.target.preferred_replica.is_some() => {
+                            debug!(
+                                topic = &*key.0,
+                                partition = key.1,
+                                offset = p.target.offset,
+                                "offset out of range on a replica; asking the leader"
+                            );
+                            state.drained = true;
+                        }
                         ErrorCode::OffsetOutOfRange => match reset {
                             Some(reset) => {
                                 warn!(
@@ -830,7 +838,9 @@ impl FetchClient {
                     high_watermark: p.high_watermark,
                     last_stable_offset: p.last_stable_offset,
                     log_start_offset: p.log_start_offset,
-                    preferred_read_replica: (fetch_version >= 11)
+                    // Only a leader names a replica. A replica answers -1,
+                    // which leaves the choice as it is.
+                    preferred_read_replica: (p.preferred_read_replica >= 0)
                         .then_some(p.preferred_read_replica),
                     diverging_epoch: p.diverging_epoch,
                     current_leader: p.current_leader,

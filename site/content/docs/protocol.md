@@ -73,17 +73,17 @@ services.
 <!-- broker-evidence:begin -->
 | Image | Listener | Group join | Idempotent send | Read committed | Offset commit | Client ID | Share | UTC date |
 |---|---|---|---|---|---|---|---|---|
-| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
-| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
-| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
-| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
-| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
-| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2026-12-26 |
-| `redpandadata/redpanda:v26.2.6` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2026-12-26 |
+| `apache/kafka-native:3.9.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
+| `apache/kafka:4.0.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
+| `apache/kafka:4.1.0` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
+| `apache/kafka:4.2.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2027-01-02 |
+| `apache/kafka:4.3.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2027-01-02 |
+| `apache/kafka:4.4.0` | PLAINTEXT | pass | pass | pass | pass | pass | supported | 2027-01-02 |
+| `apache/kafka:3.9.0` | SASL_SSL | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
+| `apache/kafka:3.9.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
+| `apache/kafka:4.4.0` | SASL_SSL | pass | pass | pass | pass | pass | supported | 2027-01-02 |
+| `apache/kafka:4.4.0` | SASL_PLAINTEXT | pass | pass | pass | pass | pass | supported | 2027-01-02 |
+| `redpandadata/redpanda:v26.3.3` | PLAINTEXT | pass | pass | pass | pass | pass | unsupported | 2027-01-02 |
 <!-- broker-evidence:end -->
 
 `just broker-record` refreshes the evidence with Docker; `just claims-check`
@@ -220,10 +220,10 @@ table is edited by hand. Tracked against
 | KIP-360 | Improve reliability of idempotent/transactional producer | implemented | `InitProducerId` v3+, `producer::TransactionalProducer` |  |
 | KIP-368 | Allow SASL connections to periodically re-authenticate | partial | `auth::AuthConfig` | The pool replaces connections due for renewal on checkout. In-band re-authentication is not implemented. |
 | KIP-373 | Allow users to create delegation tokens for other users | implemented | `CreateDelegationToken` v3+, `DescribeDelegationToken` v3+, `CreateDelegationTokenOptions::owner`, `admin::DelegationToken` |  |
-| KIP-392 | Allow consumers to fetch from closest replica | implemented | `Fetch` v11+, `OffsetForLeaderEpoch` v3+ |  |
+| KIP-392 | Allow consumers to fetch from closest replica | implemented | `Fetch` v11+, `OffsetForLeaderEpoch` v3+, test `java_semantics::the_leader_is_asked_once_and_the_replica_serves_the_rest` |  |
 | KIP-405 | Kafka tiered storage | implemented | `ListOffsets` v8+, `OffsetSpec::EarliestLocal` | Tiered storage itself is broker-side; the client part is the local log-start offset spec and the OFFSET_MOVED_TO_TIERED_STORAGE error. |
 | KIP-429 | Kafka consumer incremental rebalance protocol | implemented | `PartitionAssignmentStrategy::CooperativeSticky`, `consumer::ConsumerRebalanceListener` |  |
-| KIP-447 | Producer scalability for exactly once semantics | implemented | `TxnOffsetCommit` v3+, `TransactionalProducer::send_offsets`, `consumer::ConsumerGroupMetadata` |  |
+| KIP-447 | Producer scalability for exactly once semantics | implemented | `TxnOffsetCommit` v3+, test `java_semantics::a_transaction_commits_the_epoch_and_the_metadata`, `consumer::ConsumerGroupMetadata` |  |
 | KIP-455 | Create an administrative API for replica reassignment | implemented | `AlterPartitionReassignments` v0+, `ListPartitionReassignments` v0+, `admin::AlterPartitionReassignmentsOptions`, `admin::PartitionReassignment` |  |
 | KIP-460 | Admin leader election RPC | implemented | `ElectLeaders` v1+, `admin::ElectionType` |  |
 | KIP-464 | Defaults for AdminClient#createTopic | implemented | `CreateTopics` v4+, `admin::NewTopic` |  |
@@ -237,7 +237,7 @@ table is edited by hand. Tracked against
 | KIP-584 | Versioning scheme for features | implemented | `ApiVersions` v3+, `UpdateFeatures` v1+, `admin::FeatureMetadata`, `admin::UpdateFeaturesOptions` |  |
 | KIP-599 | Throttle create topic, create partition and delete topic operations | implemented | `CreateTopics` v6+, `CreatePartitions` v3+, `DeleteTopics` v5+ |  |
 | KIP-651 | Support PEM format for SSL certificates and private key | implemented | `auth::TlsIdentity` |  |
-| KIP-664 | Provide tooling to detect and abort hanging transactions | implemented | `DescribeProducers` v0+, `DescribeTransactions` v0+, `ListTransactions` v0+, `WriteTxnMarkers` v1+, `admin::ProducerState`, `admin::TransactionDescription`, `admin::TransactionListing`, `admin::AbortTransactionOptions` |  |
+| KIP-664 | Provide tooling to detect and abort hanging transactions | implemented | `DescribeProducers` v0+, `DescribeTransactions` v0+, `ListTransactions` v0+, `WriteTxnMarkers` v1+, `admin::ProducerState`, `admin::TransactionDescription`, `admin::TransactionListing`, `admin::AbortTransactionSpec` |  |
 | KIP-679 | Producer will enable the strongest delivery guarantee by default | implemented | `ProducerBuilder::idempotent` |  |
 | KIP-699 | Update FindCoordinator to resolve multiple coordinators at a time | implemented | `FindCoordinator` v4+, test `admin_metadata::coordinator_pages_route_by_key_and_fall_back_on_v3` |  |
 | KIP-714 | Client metrics and observability | implemented | `GetTelemetrySubscriptions` v0+, `PushTelemetry` v0+, `ListConfigResources` v0+, `ProducerBuilder::metrics_push`, `Consumer::client_instance_id` |  |
@@ -267,7 +267,7 @@ table is edited by hand. Tracked against
 | KIP-1082 | Require client-generated IDs over the ConsumerGroupHeartbeat RPC | implemented | `ConsumerGroupHeartbeat` v1+ |  |
 | KIP-1092 | Extend Consumer#close with an option to leave the group or not | implemented | `GroupMembershipOperation::RemainInGroup`, `CloseOptions::group_membership_operation` |  |
 | KIP-1102 | Enable clients to rebootstrap based on timeout or error code | implemented | `Metadata` v13+, `KafkaBuilder::metadata_recovery_rebootstrap_trigger` |  |
-| KIP-1106 | Add duration based offset reset option for consumer clients | implemented | `AutoOffsetReset::ByDuration` |  |
+| KIP-1106 | Add duration based offset reset option for consumer clients | implemented | `AutoOffsetReset::ByDuration`, test `java_semantics::a_duration_reset_delivers_a_record_appended_meanwhile` |  |
 | KIP-1123 | Rack-aware partitioning for Kafka producer | implemented | `ProducerBuilder::partitioner_rack_aware` |  |
 | KIP-1139 | Add support for OAuth jwt-bearer grant type | implemented | feature `oauth-oidc`, `OidcTokenProviderBuilder::jwt_bearer` |  |
 | KIP-1142 | Allow to list non-existent group which has dynamic config | implemented | `ListConfigResources` v1+, `admin::ListedConfigResource`, `admin::ListConfigResourcesOptions` |  |

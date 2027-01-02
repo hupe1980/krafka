@@ -64,19 +64,14 @@ version = 2
 # Treat yanked crates as an error.
 yanked = "deny"
 
-# Advisories that are unreachable from the published library.
-#
-# Every entry below reaches the graph ONLY through `[dev-dependencies]`
-# (`criterion` for benchmarks, `testcontainers` for the integration suite), so
-# no krafka user links against them. Verify with:
+# Only an advisory that reaches the graph through `[dev-dependencies]` alone may
+# be listed here. Verify with
 #
 #     cargo tree -e normal --all-features | grep <crate>
 #
-# which must produce no output. Re-audit this list whenever dev-dependencies
-# change; anything reachable via `-e normal` must be fixed, not ignored.
-ignore = [
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar, unmaintained: dev-only via testcontainers, which has no release without it" },
-]
+# which must produce no output. Anything a krafka user links is fixed, not
+# ignored.
+ignore = []
 
 # ---------------------------------------------------------------------------
 # Source allowlist

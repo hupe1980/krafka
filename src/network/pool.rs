@@ -662,10 +662,25 @@ impl ConnectionPool {
         departed
     }
 
-    /// Forget which node each address is, as a rebootstrap does (KIP-1242):
-    /// dials to the seeds then carry no node hint. The cluster ID is kept.
-    pub(crate) fn forget_node_hints(&self) {
-        self.state.write().nodes.clear();
+    /// Start over from the seeds, as a rebootstrap does (KIP-899, KIP-1242).
+    ///
+    /// Every connection leaves the pool and closes once its requests are
+    /// answered, and a dial in progress is not installed. The next request
+    /// resolves and dials again, without a node hint: a live connection would
+    /// otherwise keep the client on the cluster it was told to leave. The
+    /// cluster ID is kept.
+    pub(crate) fn forget_connections(&self) {
+        let connections = {
+            let mut s = self.state.write();
+            s.generation += 1;
+            s.nodes.clear();
+            s.by_id.clear();
+            s.reconnect.clear();
+            std::mem::take(&mut s.by_key)
+        };
+        for conn in connections.into_values() {
+            conn.close_when_idle();
+        }
     }
 
     /// Dial in a task of its own, so a caller that stops waiting does not

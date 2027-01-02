@@ -12,8 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use super::heartbeat::HeartbeatCommand;
 use super::{
-    COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, GroupCoordinator, GroupState, MemberAssignment,
-    POLL_TIMEOUT_REASON, is_coordinator_retriable,
+    GroupCoordinator, GroupState, MemberAssignment, POLL_TIMEOUT_REASON, is_coordinator_retriable,
 };
 use crate::PartitionId;
 use crate::consumer::assignor::{self, MemberSubscription};
@@ -53,6 +52,10 @@ pub(crate) fn warn_classic_protocol_deprecated() {
         );
     });
 }
+
+/// How many times one background round asks a coordinator that is not ready.
+/// The next poll starts another round.
+const ROUND_ATTEMPTS: u32 = 5;
 
 impl GroupCoordinator {
     /// Client-side budget for one `JoinGroup` or `SyncGroup`: the
@@ -133,7 +136,7 @@ impl GroupCoordinator {
         let backoff = crate::util::BackoffPolicy::default();
         let mut last_error = None;
 
-        for attempt in 0..COORDINATOR_REDISCOVERY_MAX_ATTEMPTS {
+        for attempt in 0..ROUND_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(backoff.calculate_backoff(attempt)).await;
             }
@@ -160,7 +163,7 @@ impl GroupCoordinator {
                          (attempt {}/{})",
                         self.group_id,
                         attempt + 1,
-                        COORDINATOR_REDISCOVERY_MAX_ATTEMPTS
+                        ROUND_ATTEMPTS
                     );
                     last_error = Some(error);
                 }

@@ -219,9 +219,9 @@ cluster view and rediscovers it from the bootstrap servers when:
 - no metadata fetch has succeeded for the rebootstrap trigger (default 5 min);
 - a broker returns `REBOOTSTRAP_REQUIRED` (error code 129) in Metadata v13+.
 
-In-flight requests are not aborted; an in-flight metadata fetch is discarded.
-Seed names are resolved at dial time, so brokers that moved to new IPs are
-found. `update_seed_brokers()` replaces the seed list at runtime. With
+Open connections finish the requests they carry and close; the next request
+dials again. Seed names are resolved at dial time, so brokers that moved to new
+IPs are found. An in-flight metadata fetch is discarded. `update_seed_brokers()` replaces the seed list at runtime. With
 `bootstrap_resolve_timeout` set, `connect` waits up to that long for any seed
 name to resolve (KIP-909). A failed bootstrap names every address it tried.
 

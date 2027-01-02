@@ -9,10 +9,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use super::heartbeat::HeartbeatCommand;
-use super::{
-    COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, GroupCoordinator, GroupState, MemberAssignment,
-    is_coordinator_retriable,
-};
+use super::{GroupCoordinator, GroupState, MemberAssignment};
 use crate::consumer::config::GroupProtocol;
 use crate::consumer::refusal::is_refusal;
 use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
@@ -50,53 +47,7 @@ impl GroupCoordinator {
             Some(self.owned_assignment.read().clone())
         };
 
-        let backoff = crate::util::BackoffPolicy::default();
-        let mut last_error = None;
-        let mut response = None;
-        for attempt in 0..COORDINATOR_REDISCOVERY_MAX_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(backoff.calculate_backoff(attempt)).await;
-                if !self.has_coordinator() {
-                    match self.find_coordinator().await {
-                        Ok(()) => {}
-                        Err(error) if is_coordinator_retriable(&error) => {
-                            last_error = Some(error);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-            match self
-                .consumer_group_heartbeat(Some(topics.clone()), owned.clone())
-                .await
-            {
-                Ok(ok) => {
-                    response = Some(ok);
-                    break;
-                }
-                Err(error) if is_coordinator_retriable(&error) => {
-                    debug!(
-                        "KIP-848 join for group '{}' hit {error}; re-discovering the \
-                         coordinator (attempt {}/{})",
-                        self.group_id,
-                        attempt + 1,
-                        COORDINATOR_REDISCOVERY_MAX_ATTEMPTS
-                    );
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let Some(response) = response else {
-            return Err(last_error.unwrap_or_else(|| {
-                KrafkaError::broker(
-                    ErrorCode::NotCoordinator,
-                    "ConsumerGroupHeartbeat failed: coordinator unavailable",
-                )
-            }));
-        };
-
+        let response = self.consumer_group_heartbeat(Some(topics), owned).await?;
         self.start_consumer_heartbeat_task(response.heartbeat_interval_ms);
         Ok(())
     }

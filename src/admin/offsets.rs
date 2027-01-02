@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::consumer::TopicPartition;
-use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
+use crate::error::{KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
     ApiKey, DeleteRecordsPartition, DeleteRecordsRequest, DeleteRecordsResponse,
     DeleteRecordsTopic, ListOffsetsRequest, ListOffsetsRequestPartition, ListOffsetsRequestTopic,
@@ -130,7 +130,9 @@ impl AdminClient {
     /// Look up offsets per partition at each partition's leader.
     ///
     /// Returns a result per partition: one partition with no reachable leader
-    /// does not fail the others.
+    /// does not fail the others. `Ok(None)` means the log has no such offset:
+    /// no record is as new as the timestamp, the partition is empty, or
+    /// nothing is in tiered storage.
     ///
     /// ```rust,no_run
     /// # use krafka::admin::{AdminClient, ListOffsetsOptions, OffsetSpec, TopicPartition};
@@ -148,13 +150,19 @@ impl AdminClient {
     ///
     /// # Errors
     ///
-    /// The call fails for a closed client or an invalid topic name.
+    /// The call fails for a closed client, an invalid topic name or a negative
+    /// timestamp.
     pub async fn list_offsets(
         &self,
         specs: impl IntoIterator<Item = (TopicPartition, OffsetSpec)>,
         options: ListOffsetsOptions,
-    ) -> Result<HashMap<TopicPartition, Result<ListedOffset>>> {
+    ) -> Result<HashMap<TopicPartition, Result<Option<ListedOffset>>>> {
         let specs: HashMap<TopicPartition, OffsetSpec> = specs.into_iter().collect();
+        for spec in specs.values() {
+            if let OffsetSpec::Timestamp(timestamp) = spec {
+                crate::util::validate_timestamp(*timestamp)?;
+            }
+        }
         validate_topics(specs.keys().map(|tp| tp.topic.as_str()))?;
         let call = self.call("ListOffsets", Mode::Read, options.timeout)?;
         let isolation_level = i8::from(options.read_committed);
@@ -174,7 +182,7 @@ impl AdminClient {
                         partitions
                             .into_iter()
                             .partition(|tp| version >= specs_ref[tp].min_api_version());
-                    let mut results: Vec<(TopicPartition, Result<ListedOffset>)> = unsupported
+                    let mut results: Vec<(TopicPartition, Result<Option<ListedOffset>>)> = unsupported
                         .into_iter()
                         .map(|tp| {
                             let error = KrafkaError::protocol_kind(
@@ -223,20 +231,12 @@ impl AdminClient {
                         exchange(&conn, ApiKey::ListOffsets, version, &request).await?;
                     for topic in response.topics {
                         for p in topic.partitions {
-                            let result = answer(p.error_code, None).and_then(|()| {
-                                if p.offset < 0 {
-                                    Err(KrafkaError::broker(
-                                        ErrorCode::OffsetNotAvailable,
-                                        "the broker reported no offset for this spec",
-                                    ))
-                                } else {
-                                    Ok(ListedOffset {
-                                        offset: p.offset,
-                                        timestamp: (p.timestamp >= 0).then_some(p.timestamp),
-                                        leader_epoch: (p.leader_epoch >= 0)
-                                            .then_some(p.leader_epoch),
-                                    })
-                                }
+                            let result = answer(p.error_code, None).map(|()| {
+                                (p.offset >= 0).then(|| ListedOffset {
+                                    offset: p.offset,
+                                    timestamp: (p.timestamp >= 0).then_some(p.timestamp),
+                                    leader_epoch: (p.leader_epoch >= 0).then_some(p.leader_epoch),
+                                })
                             });
                             results.push((
                                 TopicPartition::new(topic.name.clone(), p.partition_index),

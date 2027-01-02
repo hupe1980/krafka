@@ -275,7 +275,15 @@ async fn deleted_records_move_the_log_start() {
         )
         .await
         .unwrap();
-    assert_eq!(earliest[&tp("t", 0)].as_ref().unwrap().offset, 3);
+    assert_eq!(
+        earliest[&tp("t", 0)]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .offset,
+        3
+    );
 
     let beyond = admin
         .delete_records([(tp("t", 0), 99)], DeleteRecordsOptions::default())
@@ -709,11 +717,15 @@ async fn an_open_transaction_is_listed_described_and_aborted() {
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].current_transaction_start_offset, Some(0));
 
-    let aborted = admin
-        .abort_transaction("tx-1", AbortTransactionOptions::default())
+    // The coordinator loses the transaction, and the partition keeps it open.
+    assert!(broker.forget_transaction("tx-1"));
+    admin
+        .abort_transaction(
+            AbortTransactionSpec::new(tp("t", 0), &states[0]),
+            AbortTransactionOptions::default(),
+        )
         .await
         .unwrap();
-    assert!(aborted.values().all(Result::is_ok), "{aborted:?}");
     assert_eq!(broker.aborted_transactions("t", 0).len(), 1);
     assert_eq!(broker.last_stable_offset("t", 0), Some(2));
 }
@@ -1515,11 +1527,17 @@ async fn every_version_of_write_txn_markers_aborts() {
                     Control::Error(ErrorCode::TransactionCoordinatorFenced)
                 });
             }
-            let aborted = admin
-                .abort_transaction("tx", AbortTransactionOptions::default())
+            let producers = admin
+                .describe_producers([tp("t", 0)], DescribeProducersOptions::default())
                 .await
                 .unwrap();
-            let result = &aborted[&tp("t", 0)];
+            let open = &producers[&tp("t", 0)].as_ref().unwrap()[0];
+            let result = &admin
+                .abort_transaction(
+                    AbortTransactionSpec::new(tp("t", 0), open),
+                    AbortTransactionOptions::default(),
+                )
+                .await;
             if forced {
                 assert_eq!(
                     code_of(result),

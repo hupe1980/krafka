@@ -64,7 +64,7 @@ evidence = ["api:CreateDelegationToken@3", "api:DescribeDelegationToken@3", "sym
 id = "KIP-392"
 title = "Allow consumers to fetch from closest replica"
 status = "implemented"
-evidence = ["api:Fetch@11", "api:OffsetForLeaderEpoch@3"]
+evidence = ["api:Fetch@11", "api:OffsetForLeaderEpoch@3", "test:java_semantics::the_leader_is_asked_once_and_the_replica_serves_the_rest"]
 
 [[kip]]
 id = "KIP-405"
@@ -83,7 +83,7 @@ evidence = ["symbol:krafka::consumer::PartitionAssignmentStrategy::CooperativeSt
 id = "KIP-447"
 title = "Producer scalability for exactly once semantics"
 status = "implemented"
-evidence = ["api:TxnOffsetCommit@3", "symbol:krafka::producer::TransactionalProducer::send_offsets", "symbol:krafka::consumer::ConsumerGroupMetadata"]
+evidence = ["api:TxnOffsetCommit@3", "test:java_semantics::a_transaction_commits_the_epoch_and_the_metadata", "symbol:krafka::consumer::ConsumerGroupMetadata"]
 
 [[kip]]
 id = "KIP-455"
@@ -167,7 +167,7 @@ evidence = ["symbol:krafka::auth::TlsIdentity"]
 id = "KIP-664"
 title = "Provide tooling to detect and abort hanging transactions"
 status = "implemented"
-evidence = ["api:DescribeProducers@0", "api:DescribeTransactions@0", "api:ListTransactions@0", "api:WriteTxnMarkers@1", "symbol:krafka::admin::ProducerState", "symbol:krafka::admin::TransactionDescription", "symbol:krafka::admin::TransactionListing", "symbol:krafka::admin::AbortTransactionOptions"]
+evidence = ["api:DescribeProducers@0", "api:DescribeTransactions@0", "api:ListTransactions@0", "api:WriteTxnMarkers@1", "symbol:krafka::admin::ProducerState", "symbol:krafka::admin::TransactionDescription", "symbol:krafka::admin::TransactionListing", "symbol:krafka::admin::AbortTransactionSpec"]
 
 [[kip]]
 id = "KIP-679"
@@ -350,7 +350,7 @@ evidence = ["api:Metadata@13", "symbol:krafka::KafkaBuilder::metadata_recovery_r
 id = "KIP-1106"
 title = "Add duration based offset reset option for consumer clients"
 status = "implemented"
-evidence = ["symbol:krafka::consumer::AutoOffsetReset::ByDuration"]
+evidence = ["symbol:krafka::consumer::AutoOffsetReset::ByDuration", "test:java_semantics::a_duration_reset_delivers_a_record_appended_meanwhile"]
 
 [[kip]]
 id = "KIP-1123"

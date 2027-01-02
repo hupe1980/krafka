@@ -316,10 +316,11 @@ impl Consumer {
             for p in &batch {
                 by_topic.entry(p.key.0.clone()).or_default().push(p.key.1);
             }
-            let mut resolved = self.list_offsets(&by_topic, reset.timestamp()).await;
-            if matches!(reset, OffsetReset::ByDuration(_)) {
-                self.resolve_unmatched_to_latest(&mut resolved).await;
-            }
+            let resolved = if matches!(reset, OffsetReset::ByDuration(_)) {
+                self.list_offsets_or_end(&by_topic, reset.timestamp()).await
+            } else {
+                self.list_offsets(&by_topic, reset.timestamp()).await
+            };
             let now = Instant::now();
             let mut state = self.state.lock();
             for p in batch {
@@ -352,26 +353,28 @@ impl Consumer {
         }
     }
 
-    /// A timestamp lookup answers offset `-1` for a partition with no record
-    /// at or after the timestamp; such a partition resets to the end of the
-    /// log (KIP-1106).
-    async fn resolve_unmatched_to_latest(
+    /// The first offset at or after `timestamp`, or the end of the log where
+    /// no record is that new (KIP-1106).
+    ///
+    /// The end is looked up first: a record appended between the two lookups
+    /// is then found by its time or lies after the end.
+    async fn list_offsets_or_end(
         &self,
-        resolved: &mut HashMap<PartitionKey, Result<Offset>>,
-    ) {
-        let mut by_topic: HashMap<String, Vec<PartitionId>> = HashMap::new();
-        for (key, result) in resolved.iter() {
-            if matches!(result, Ok(offset) if *offset < 0) {
-                by_topic.entry(key.0.clone()).or_default().push(key.1);
+        by_topic: &HashMap<String, Vec<PartitionId>>,
+        timestamp: i64,
+    ) -> HashMap<PartitionKey, Result<Offset>> {
+        let mut ends = self
+            .list_offsets(by_topic, OffsetReset::Latest.timestamp())
+            .await;
+        let mut resolved = self.list_offsets(by_topic, timestamp).await;
+        for (key, result) in &mut resolved {
+            if matches!(result, Ok(offset) if *offset < 0)
+                && let Some(end) = ends.remove(key)
+            {
+                *result = end;
             }
         }
-        if by_topic.is_empty() {
-            return;
-        }
-        resolved.extend(
-            self.list_offsets(&by_topic, OffsetReset::Latest.timestamp())
-                .await,
-        );
+        resolved
     }
 
     /// Install the group's committed offsets for `needing`; returns the

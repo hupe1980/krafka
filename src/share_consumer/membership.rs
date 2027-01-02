@@ -67,45 +67,26 @@ pub(crate) fn is_fenced(error: &KrafkaError) -> bool {
     )
 }
 
-/// Discover the coordinator and send the joining heartbeat, retrying
-/// coordinator errors (routine while a coordinator loads) and a fence.
+/// Join with one heartbeat and start the heartbeat loop. While the
+/// coordinator is not ready the loop goes on joining, and this succeeds.
 pub(crate) async fn join(inner: &Arc<Inner>) -> Result<()> {
-    let backoff = crate::util::BackoffPolicy::default();
-    let mut last_error = None;
-    for attempt in 0..crate::consumer::COORDINATOR_REDISCOVERY_MAX_ATTEMPTS {
-        if attempt > 0 {
-            tokio::time::sleep(backoff.calculate_backoff(attempt)).await;
+    let first_wait = match heartbeat(inner).await {
+        Ok(()) => None,
+        Err(error) if crate::consumer::awaits_coordinator(&error) || is_fenced(&error) => {
+            debug!(
+                group = %inner.config.group_id,
+                "share group join continues in the background: {error}"
+            );
+            Some(Backoff::after(None))
         }
-        match heartbeat(inner).await {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if crate::consumer::is_coordinator_retriable(&error) || is_fenced(&error) =>
-            {
-                debug!(
-                    group = %inner.config.group_id,
-                    attempt,
-                    "share group join hit {error}; retrying"
-                );
-                last_error = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        KrafkaError::broker(
-            ErrorCode::CoordinatorNotAvailable,
-            "could not join the share group",
-        )
-    }))
-}
-
-/// Start the heartbeat loop unless it runs.
-pub(crate) fn start(inner: &Arc<Inner>) {
+        Err(error) => return Err(error),
+    };
     let mut task = inner.heartbeat_task.lock();
     if task.as_ref().is_none_or(|t| t.is_finished()) {
         // A weak reference: the loop must not keep a dropped consumer alive.
-        *task = Some(tokio::spawn(run(Arc::downgrade(inner))));
+        *task = Some(tokio::spawn(run(Arc::downgrade(inner), first_wait)));
     }
+    Ok(())
 }
 
 /// Stop the heartbeat loop.
@@ -115,12 +96,16 @@ pub(crate) fn stop(inner: &Inner) {
     }
 }
 
-async fn run(inner: Weak<Inner>) {
-    let mut wait = match inner.upgrade() {
-        Some(inner) => inner.member.lock().heartbeat_interval,
-        None => return,
+/// The heartbeat loop. `failures` is the backoff of a join that did not
+/// succeed yet.
+async fn run(inner: Weak<Inner>, mut failures: Option<Backoff>) {
+    let mut wait = match (&failures, inner.upgrade()) {
+        (_, None) => return,
+        (Some(backoff), _) => backoff
+            .until
+            .saturating_duration_since(tokio::time::Instant::now()),
+        (None, Some(inner)) => inner.member.lock().heartbeat_interval,
     };
-    let mut failures: Option<Backoff> = None;
     loop {
         tokio::time::sleep(wait).await;
         let Some(inner) = inner.upgrade() else {

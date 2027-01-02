@@ -31,8 +31,6 @@ fn evidence() {
     // KIP-429
     { use krafka::consumer::ConsumerRebalanceListener as _; }
     // KIP-447
-    let _ = krafka::producer::TransactionalProducer::send_offsets;
-    // KIP-447
     { use krafka::consumer::ConsumerGroupMetadata as _; }
     // KIP-455
     { use krafka::admin::AlterPartitionReassignmentsOptions as _; }
@@ -65,7 +63,7 @@ fn evidence() {
     // KIP-664
     { use krafka::admin::TransactionListing as _; }
     // KIP-664
-    { use krafka::admin::AbortTransactionOptions as _; }
+    { use krafka::admin::AbortTransactionSpec as _; }
     // KIP-679
     let _ = krafka::producer::ProducerBuilder::idempotent;
     // KIP-714

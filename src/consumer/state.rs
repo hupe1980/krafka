@@ -637,6 +637,9 @@ impl SubscriptionState {
 
     /// Rewind a partition to `end_offset` after the broker reported that its
     /// log diverged (KIP-320). Buffered records came from the discarded log.
+    ///
+    /// A leader that lacks the position's epoch reports the end of an older
+    /// one, which can lie above the position: the position then stays.
     pub(super) fn truncate(
         &mut self,
         key: &PartitionKey,
@@ -651,7 +654,7 @@ impl SubscriptionState {
         let new_version = self.bump();
         let r = self.partitions.get_mut(key)?;
         r.version = new_version;
-        r.position = Some(end_offset);
+        r.position = Some(old.map_or(end_offset, |old| old.min(end_offset)));
         r.epoch = None;
         r.reset = None;
         r.validated = true;
@@ -1662,5 +1665,17 @@ mod tests {
         assert_eq!(r.position, Some(6));
         assert!(r.validated);
         assert!(r.epoch.is_none());
+    }
+
+    /// The end of an older epoch can lie above the position. Moving there
+    /// would skip the records in between.
+    #[test]
+    fn truncation_never_moves_a_position_forward() {
+        let mut state = buffered_state();
+        let position = state.partition(&key("t", 0)).unwrap().position.unwrap();
+        assert!(state.truncate(&key("t", 0), None, position + 7).is_some());
+        let r = state.partition(&key("t", 0)).unwrap();
+        assert_eq!(r.position, Some(position));
+        assert!(r.buffered.is_none() && r.epoch.is_none());
     }
 }

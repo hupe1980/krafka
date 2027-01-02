@@ -74,7 +74,7 @@ use crate::metrics::{ClientInstanceId, Metrics, MetricsSource};
 use crate::network::ConnectionPool;
 use crate::telemetry::{ClientType, Telemetry};
 
-pub use crate::consumer::TopicPartition;
+pub use crate::consumer::{OffsetAndMetadata, TopicPartition};
 pub use crate::protocol::{
     AclBinding, AclBindingFilter, AclOperation, AclOperations, AclOperationsIter, AclPatternType,
     AclPermissionType, AclResourceType, ConfigResourceType, DescribedStreamsGroup, ElectionType,
@@ -204,9 +204,10 @@ pub use topics::{
     DescribeTopicsOptions, ListTopicsOptions, NewTopic, PartitionDescription, TopicDescription,
 };
 pub use transactions::{
-    AbortTransactionOptions, DescribeMetadataQuorumOptions, DescribeProducersOptions,
-    DescribeTransactionsOptions, ListTransactionsOptions, ProducerState, QuorumInfo,
-    QuorumListener, QuorumNode, QuorumReplica, TransactionDescription, TransactionListing,
+    AbortTransactionOptions, AbortTransactionSpec, DescribeMetadataQuorumOptions,
+    DescribeProducersOptions, DescribeTransactionsOptions, FenceProducersOptions, FencedProducer,
+    ListTransactionsOptions, ProducerState, QuorumInfo, QuorumListener, QuorumNode, QuorumReplica,
+    TransactionDescription, TransactionListing,
 };
 
 /// Default bound on one admin call, matching Java's `default.api.timeout.ms`.

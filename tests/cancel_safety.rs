@@ -25,12 +25,13 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 
-use krafka::consumer::{AutoOffsetReset, Consumer, ConsumerRecord};
+use krafka::consumer::{
+    AutoOffsetReset, Consumer, ConsumerRecord, OffsetAndMetadata, TopicPartition,
+};
 use krafka::error::KrafkaError;
 use krafka::interceptor::{InterceptorResult, ProducerInterceptor, RecordContext};
 use krafka::producer::{
-    DeliveryHandle, Producer, Record, RecordMetadata, TopicPartitionOffset, TransactionState,
-    TransactionalProducer,
+    DeliveryHandle, Producer, Record, RecordMetadata, TransactionState, TransactionalProducer,
 };
 use krafka::share_consumer::{AcknowledgementMode, ShareConsumer};
 use krafka::testing::{ApiKey, Control, FakeBroker, ShareAckType};
@@ -587,8 +588,8 @@ async fn offsets_setup() -> Offsets {
     Offsets { txn, consumer }
 }
 
-fn offsets() -> Vec<TopicPartitionOffset> {
-    vec![TopicPartitionOffset::new("t", 0, 7)]
+fn offsets() -> Vec<(TopicPartition, OffsetAndMetadata)> {
+    vec![(TopicPartition::new("t", 0), OffsetAndMetadata::new(7))]
 }
 
 /// `send_offsets` is not cancel safe: dropped after it started, the
@@ -602,7 +603,7 @@ async fn transactional_send_offsets() {
         |s| {
             Box::pin(async move {
                 let group = s.consumer.group_metadata().await.unwrap();
-                s.txn.producer.send_offsets(&offsets(), &group).await
+                s.txn.producer.send_offsets(offsets(), &group).await
             })
         },
         async |state, out| {

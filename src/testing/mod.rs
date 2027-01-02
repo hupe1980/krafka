@@ -1202,6 +1202,25 @@ impl FakeBroker {
         })
     }
 
+    /// Send consumers of a partition to the follower `replica` (KIP-392), or
+    /// back to the leader with `None`.
+    ///
+    /// The leader then answers a fetch with that replica and no records, and
+    /// the replica serves it. Returns `false` if the partition does not exist.
+    pub fn set_preferred_read_replica(
+        &self,
+        topic: &str,
+        partition: i32,
+        replica: Option<i32>,
+    ) -> bool {
+        self.with_state(|cluster| {
+            cluster
+                .partition_mut(topic, partition)
+                .map(|p| p.preferred_read_replica = replica)
+                .is_some()
+        })
+    }
+
     /// Bump a partition's leader epoch without changing the leader.
     ///
     /// Returns `false` if the topic-partition does not exist.
@@ -1397,6 +1416,17 @@ impl FakeBroker {
             }
             open
         })
+    }
+
+    /// Make the coordinator forget `transactional_id` and leave its open
+    /// transaction on the partitions: a hanging transaction, which blocks
+    /// `read_committed` consumers until
+    /// [`AdminClient::abort_transaction`](crate::admin::AdminClient::abort_transaction)
+    /// writes a marker.
+    ///
+    /// Returns `false` if the coordinator does not know it.
+    pub fn forget_transaction(&self, transactional_id: &str) -> bool {
+        self.with_state(|cluster| cluster.transactions.remove(transactional_id).is_some())
     }
 
     /// The coordinator's state for `transactional_id`, if `InitProducerId`

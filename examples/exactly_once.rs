@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use krafka::consumer::{AutoOffsetReset, Consumer, ConsumerRecord, IsolationLevel};
-use krafka::producer::{TopicPartitionOffset, TransactionalProducer};
+use krafka::producer::TransactionalProducer;
 use krafka::{Kafka, Record};
 
 const INPUT_TOPIC: &str = "example-orders";
@@ -105,12 +105,7 @@ async fn process(
             // The transaction, not the send, decides visibility.
             let _ = producer.send(output).await?;
         }
-        // The offset to commit is the next one to read.
-        offsets.push(TopicPartitionOffset::new(
-            &*record.topic,
-            record.partition,
-            record.offset + 1,
-        ));
+        offsets.push((record.topic_partition(), record.next_offset()));
     }
 
     // Not a group member right now (mid-rebalance): the commit could not be
@@ -120,7 +115,7 @@ async fn process(
             "not a group member",
         ));
     };
-    producer.send_offsets(&offsets, &group_metadata).await
+    producer.send_offsets(offsets, &group_metadata).await
 }
 
 /// Seek every partition in the aborted batch back to its first record, so it

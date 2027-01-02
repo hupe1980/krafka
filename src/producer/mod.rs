@@ -26,8 +26,8 @@ pub(crate) use config::ProducerConfig;
 pub use partitioner::{Partitioner, RoundRobinPartitioner, murmur2};
 pub use record::{DeliveryConfirmation, Record, RecordMetadata, UNKNOWN_PARTITION};
 pub use transaction::{
-    PreparedTxnState, TopicPartitionOffset, TransactionOutcome, TransactionState,
-    TransactionVersion, TransactionalProducer,
+    PreparedTxnState, TransactionOutcome, TransactionState, TransactionVersion,
+    TransactionalProducer,
 };
 pub use typed::{TypedProducer, TypedRecord};
 

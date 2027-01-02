@@ -32,8 +32,7 @@ async def run(bootstrap: str) -> None:
         async with producer.transaction():
             for record in records:
                 await producer.send("upper-words", (record.value or b"").upper())
-            offsets = {(r.topic, r.partition): r.offset + 1 for r in records}
-            await producer.send_offsets(offsets, consumer)
+            await producer.send_offsets(records, consumer)
         print(f"transformed {len(records)} records in one transaction")
 
 

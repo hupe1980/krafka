@@ -709,6 +709,9 @@ producer.close().await?;
   commits or aborts without `EndTxn`, as the Java client does; the
   coordinator would refuse to end a transaction it never saw. A request
   written but not answered counts as sent.
+- **Offsets are those of `commit_offsets`.** `send_offsets` takes the same
+  pairs as `Consumer::commit_offsets` and commits their leader epoch and
+  metadata with the transaction.
 - **Unfenceable group metadata is refused before sending.** `send_offsets`
   with metadata whose `is_fenceable()` is false (the consumer has not joined,
   or is rebalancing) returns `TransactionAbortable` and sends nothing; abort
@@ -781,7 +784,7 @@ producer.send(record).await?;
 
 ```rust,compile
 use krafka::Record;
-use krafka::producer::TopicPartitionOffset;
+use krafka::consumer::{OffsetAndMetadata, TopicPartition};
 
 let producer = kafka.producer().build_transactional("enricher-1").await?;
 let records = consumer.poll(Duration::from_secs(1)).await?;
@@ -795,8 +798,8 @@ for record in &records {
     let mut output = Record::new("output-topic", record.value.clone().unwrap_or_default());
     output.key = record.key.clone();
     producer.send(output).await?;
-    // The offset of the NEXT record to consume.
-    offsets.push(TopicPartitionOffset::new(&*record.topic, record.partition, record.offset + 1));
+    // The offset after this record, with its leader epoch.
+    offsets.push((record.topic_partition(), record.next_offset()));
 }
 
 // KIP-447: pass the consumer's live group metadata so the group coordinator
@@ -806,7 +809,7 @@ let Some(group_metadata) = consumer.group_metadata().await else {
     producer.abort().await?;
     return Ok(());
 };
-producer.send_offsets(&offsets, &group_metadata).await?;
+producer.send_offsets(offsets, &group_metadata).await?;
 
 // Atomic commit of messages and offsets
 producer.commit().await?;

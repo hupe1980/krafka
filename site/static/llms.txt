@@ -16,7 +16,7 @@
 - [Producer](https://hupe1980.github.io/krafka/docs/producer/): batching, load-aware partitioning, compression, idempotence and transactions
 - [Consumer](https://hupe1980.github.io/krafka/docs/consumer/): independent broker fetches, consumer groups, offsets, rebalances and KIP-848
 - [Share consumer](https://hupe1980.github.io/krafka/docs/share-consumer/): KIP-932 share groups
-- [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups and the KRaft quorum
+- [Admin](https://hupe1980.github.io/krafka/docs/admin/): topics, configs, ACLs, groups, offsets, hanging transactions and the KRaft quorum
 - [Python](https://hupe1980.github.io/krafka/docs/python/): the asyncio package
 - [Authentication](https://hupe1980.github.io/krafka/docs/authentication/): TLS, crypto backends, post-quantum key exchange, certificate revocation lists, SASL, OAUTHBEARER/OIDC and Amazon MSK IAM
 - [Cloud platforms](https://hupe1980.github.io/krafka/docs/cloud/): Amazon MSK, Azure Event Hubs, Google Managed Kafka, Confluent Cloud

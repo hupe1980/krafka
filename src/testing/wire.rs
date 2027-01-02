@@ -1619,6 +1619,34 @@ pub(crate) fn stamp_batch(batch: &Bytes, base_offset: i64, leader_epoch: i32) ->
     out.freeze()
 }
 
+/// Give a batch the broker's append time, as a topic with
+/// `message.timestamp.type=LogAppendTime` does: the timestamp type bit, the
+/// max timestamp every record then reports, and a new checksum.
+pub(crate) fn stamp_append_time(batch: &Bytes, append_time_ms: i64) -> Bytes {
+    if batch.len() < BATCH_HEADER_LEN {
+        return batch.clone();
+    }
+    let mut out = BytesMut::from(&batch[..]);
+    out[BATCH_ATTRIBUTES_POS + 1] |= LOG_APPEND_TIME_BIT;
+    out[BATCH_MAX_TIMESTAMP_POS..BATCH_MAX_TIMESTAMP_POS + 8]
+        .copy_from_slice(&append_time_ms.to_be_bytes());
+    let crc = crate::util::crc32c(&out[BATCH_ATTRIBUTES_POS..]);
+    out[BATCH_CRC_POS..BATCH_CRC_POS + 4].copy_from_slice(&crc.to_be_bytes());
+    out.freeze()
+}
+
+/// The append time of a batch stamped by [`stamp_append_time`], or `-1`.
+pub(crate) fn batch_append_time(batch: &[u8]) -> i64 {
+    let stamped = batch
+        .get(BATCH_ATTRIBUTES_POS + 1)
+        .is_some_and(|attributes| attributes & LOG_APPEND_TIME_BIT != 0);
+    batch
+        .get(BATCH_MAX_TIMESTAMP_POS..BATCH_MAX_TIMESTAMP_POS + 8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .filter(|_| stamped)
+        .map_or(-1, i64::from_be_bytes)
+}
+
 /// Read the `base_offset` stamped into a batch.
 pub(crate) fn batch_base_offset(batch: &[u8]) -> Option<i64> {
     if batch.len() < BATCH_HEADER_LEN {
@@ -1630,6 +1658,13 @@ pub(crate) fn batch_base_offset(batch: &[u8]) -> Option<i64> {
     Some(i64::from_be_bytes(arr))
 }
 
+/// Byte offset of `crc` within a v2 record batch. It covers everything after
+/// itself.
+const BATCH_CRC_POS: usize = 17;
+/// Byte offset of `max_timestamp` within a v2 record batch.
+const BATCH_MAX_TIMESTAMP_POS: usize = 35;
+/// The timestamp type bit, in the low byte of `attributes`.
+const LOG_APPEND_TIME_BIT: u8 = 0x08;
 /// Byte offset of `attributes` within a v2 record batch.
 const BATCH_ATTRIBUTES_POS: usize = 21;
 /// Byte offset of `producer_id` within a v2 record batch.

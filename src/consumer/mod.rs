@@ -55,7 +55,7 @@ pub use config::{
     AutoOffsetReset, GroupProtocol, IsolationLevel, MAX_PARTITION_LAG_SERIES,
     PartitionAssignmentStrategy,
 };
-pub(crate) use group::{COORDINATOR_REDISCOVERY_MAX_ATTEMPTS, is_coordinator_retriable};
+pub(crate) use group::{awaits_coordinator, is_coordinator_retriable};
 pub use group_metadata::ConsumerGroupMetadata;
 pub use offset::OffsetAndMetadata;
 pub use pattern::{SubscriptionPattern, TopicPattern};
@@ -86,6 +86,7 @@ use crate::metrics::{
 use crate::network::ConnectionPool;
 use crate::protocol::{validate_topic_name, validate_topic_names};
 use crate::telemetry::{ClientType, Telemetry};
+use crate::util::validate_timestamp;
 use crate::{Offset, PartitionId};
 
 use group::GroupCoordinator;
@@ -601,13 +602,15 @@ impl Consumer {
     /// # Errors
     ///
     /// [`KrafkaError::IllegalState`] when the partition is not assigned;
-    /// [`KrafkaError::NoOffset`] when no record is that new; lookup failures.
+    /// [`KrafkaError::NoOffset`] when no record is that new;
+    /// [`KrafkaError::Config`] for a negative timestamp; lookup failures.
     pub async fn seek_to_timestamp(
         &self,
         topic: &str,
         partition: PartitionId,
         timestamp_ms: i64,
     ) -> Result<()> {
+        validate_timestamp(timestamp_ms)?;
         if !self
             .state
             .lock()
@@ -626,7 +629,8 @@ impl Consumer {
 
     /// The earliest offset whose timestamp is at or after `timestamp`, for
     /// each partition. Every partition is in the result: `Ok(-1)` when no
-    /// record is that new, `Err` when it could not be resolved.
+    /// record is that new, `Err` when it could not be resolved or the
+    /// timestamp is negative.
     pub async fn offsets_for_times(
         &self,
         partitions: &[(&str, PartitionId)],
@@ -635,7 +639,7 @@ impl Consumer {
         let mut result: StdHashMap<(String, PartitionId), Result<Offset>> = StdHashMap::new();
         let mut valid: Vec<PartitionKey> = Vec::with_capacity(partitions.len());
         for &(topic, partition) in partitions {
-            match validate_topic_name(topic) {
+            match validate_topic_name(topic).and_then(|()| validate_timestamp(timestamp)) {
                 Ok(()) => valid.push((topic.to_string(), partition)),
                 Err(e) => {
                     result.insert((topic.to_string(), partition), Err(e));
@@ -654,13 +658,15 @@ impl Consumer {
     ///
     /// # Errors
     ///
-    /// Returns an error if the topic is unknown after the refresh.
+    /// Returns an error if the topic is unknown after the refresh, or for a
+    /// negative timestamp.
     pub async fn offsets_for_times_for_topic(
         &self,
         topic: &str,
         timestamp: i64,
     ) -> Result<StdHashMap<PartitionId, Result<Offset>>> {
         validate_topic_name(topic)?;
+        validate_timestamp(timestamp)?;
         self.metadata.force_refresh(Some(&[topic])).await?;
         let info = self
             .metadata
@@ -1212,7 +1218,7 @@ impl Consumer {
     /// let mut offsets = HashMap::new();
     /// offsets.insert(
     ///     TopicPartition::new("my-topic", 0),
-    ///     OffsetAndMetadata::with_metadata(100, "checkpoint-abc123"),
+    ///     OffsetAndMetadata::new(100).with_metadata("checkpoint-abc123"),
     /// );
     /// consumer.commit_offsets(&offsets).await?;
     /// # Ok(())
@@ -1430,7 +1436,16 @@ impl Consumer {
             return Ok(());
         }
         self.wakeup_notify.notify_waiters();
-        let commit_result = if self.config.enable_auto_commit {
+        // Partitions the group already took away belong to another member:
+        // they are reported lost, and their offsets are not ours to commit.
+        let lost = self
+            .group_coordinator
+            .as_ref()
+            .filter(|group| group.poll_interval_exceeded() | group.take_lost());
+        if let Some(coordinator) = lost {
+            self.lose_partitions(coordinator).await;
+        }
+        let commit_result = if self.config.enable_auto_commit && lost.is_none() {
             self.commit().await
         } else {
             Ok(())

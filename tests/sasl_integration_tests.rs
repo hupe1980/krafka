@@ -43,7 +43,7 @@ use krafka::admin::{
 use krafka::auth::{AuthConfig, TlsConfig};
 use krafka::consumer::AutoOffsetReset;
 use krafka::error::{ErrorCode, KrafkaError};
-use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, WaitFor};
+use testcontainers::core::{ContainerPort, ContainerState, ExecCommand, ImageSelection, WaitFor};
 use testcontainers::{ContainerAsync, Image, ImageExt, runners::AsyncRunner};
 
 const CLIENT_PORT: ContainerPort = ContainerPort::Tcp(9093);
@@ -196,8 +196,8 @@ impl Image for SaslKafka {
         &self.image
     }
 
-    fn tag(&self) -> &str {
-        &self.tag
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::from_tag(&self.tag)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

@@ -47,6 +47,17 @@ pub(crate) fn seed_rng(seed: u64) {
     SEEDED.with(|seeded| seeded.set(true));
 }
 
+/// Refuse a negative timestamp: on the wire it would select the log's start,
+/// end or newest record instead.
+pub(crate) fn validate_timestamp(timestamp_ms: i64) -> crate::Result<()> {
+    if timestamp_ms < 0 {
+        return Err(crate::KrafkaError::config(format!(
+            "a timestamp to look up must not be negative, got {timestamp_ms}"
+        )));
+    }
+    Ok(())
+}
+
 /// Shared exponential-backoff parameters used by the producer's retry policy
 /// and the connection pool's reconnect loop.
 #[derive(Debug, Clone)]

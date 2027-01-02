@@ -112,6 +112,7 @@ async fn core_cases(client: &Kafka, topic: &str) {
         .next()
         .unwrap()
         .unwrap()
+        .unwrap()
         .offset;
     // Past the tail, and past at most the markers that follow it.
     assert!(

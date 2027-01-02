@@ -1874,8 +1874,8 @@ impl Inner {
         self.reset_to_seeds();
     }
 
-    /// Replace the snapshot with an empty one, forget the pool's node
-    /// hints and restart the failure timer.
+    /// Replace the snapshot with an empty one, retire the pool's connections
+    /// and restart the failure timer.
     fn reset_to_seeds(&self) {
         self.write(|current| {
             let mut next = MetadataCache::new();
@@ -1883,7 +1883,7 @@ impl Inner {
             next.reset_epoch = current.reset_epoch + 1;
             Some(next)
         });
-        self.pool.forget_node_hints();
+        self.pool.forget_connections();
         *self.last_rebootstrap.lock() = Some(Instant::now());
         // Set to now, not cleared: another rebootstrap needs another full
         // trigger period of failure.

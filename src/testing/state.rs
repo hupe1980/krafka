@@ -90,6 +90,8 @@ pub struct PartitionState {
     pub epoch_history: Vec<(i32, i64)>,
     /// A reassignment the controller accepted and has not completed.
     pub reassignment: Option<ReassignmentState>,
+    /// The follower the leader sends consumers to (KIP-392).
+    pub preferred_read_replica: Option<i32>,
 }
 
 impl PartitionState {
@@ -107,6 +109,7 @@ impl PartitionState {
             aborted_transactions: Vec::new(),
             epoch_history: vec![(0, 0)],
             reassignment: None,
+            preferred_read_replica: None,
         }
     }
 
@@ -358,6 +361,15 @@ impl PartitionState {
         base_offset
     }
 
+    /// The append time of the stored batch that starts at `base_offset`, or
+    /// `-1`.
+    pub(crate) fn append_time_at(&self, base_offset: i64) -> i64 {
+        self.log
+            .iter()
+            .find(|batch| wire::batch_base_offset(batch) == Some(base_offset))
+            .map_or(-1, |batch| wire::batch_append_time(batch))
+    }
+
     /// Concatenate every stored batch whose base offset is at or after
     /// `fetch_offset`.
     ///
@@ -573,6 +585,13 @@ impl TopicState {
     pub(crate) fn allows(&self, operation: AclOperation) -> bool {
         self.authorized_operations
             .is_none_or(|ops| ops.contains(operation))
+    }
+
+    /// Whether the broker stamps appended batches with its own clock.
+    pub(crate) fn stamps_append_time(&self) -> bool {
+        self.configs
+            .get("message.timestamp.type")
+            .is_some_and(|v| v == "LogAppendTime")
     }
 
     /// The topic's `max.message.bytes`, or Kafka's default.

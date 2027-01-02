@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use krafka::producer::{
     DeliveryHandle, Producer as RsProducer, Record as RsRecord, RecordMetadata as RsMetadata,
-    TopicPartitionOffset, TransactionalProducer as RsTransactional,
+    TransactionalProducer as RsTransactional,
 };
 use krafka::{CloseOptions, KrafkaError, Properties};
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
 use crate::config;
-use crate::consumer::Consumer;
+use crate::consumer::{Consumer, NextOffset, next_offsets};
 use crate::{Slot, errors, opt, probe, quote, seconds, spawn, started};
 
 /// A record to produce.
@@ -508,20 +508,16 @@ impl TransactionalProducer {
     fn send_offsets<'py>(
         &self,
         py: Python<'py>,
-        offsets: Vec<(String, i32, i64)>,
+        offsets: Vec<NextOffset>,
         consumer: &Consumer,
     ) -> PyResult<Bound<'py, PyAny>> {
         let producer = started(py, &self.slot, "transactional producer")?;
         let consumer = consumer.started(py)?;
-        let offsets: Vec<TopicPartitionOffset> = offsets
-            .into_iter()
-            .map(|(topic, partition, next)| TopicPartitionOffset::new(topic, partition, next))
-            .collect();
         spawn(py, async move {
             let group = consumer.group_metadata().await.ok_or_else(|| {
                 KrafkaError::config("send_offsets needs a consumer with a group.id")
             })?;
-            producer.send_offsets(&offsets, &group).await
+            producer.send_offsets(next_offsets(offsets), &group).await
         })
     }
 

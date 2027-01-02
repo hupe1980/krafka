@@ -59,7 +59,7 @@ async fn log_append_time_is_used_for_reads_and_timestamp_lookups() {
         )
         .await
         .unwrap();
-    let found = offsets[&tp].as_ref().unwrap();
+    let found = offsets[&tp].as_ref().unwrap().as_ref().unwrap();
     assert_eq!((found.offset, found.timestamp), (0, Some(9000)));
 }
 
@@ -3046,7 +3046,9 @@ async fn share_subscribe_retries_while_find_coordinator_is_unavailable() {
         .await
         .expect("subscribe should ride out COORDINATOR_NOT_AVAILABLE, not surface it");
     assert!(
-        broker.request_count(ApiKey::FindCoordinator) >= 2,
+        broker
+            .wait_for_requests(ApiKey::FindCoordinator, 2, SETTLE)
+            .await,
         "FindCoordinator must be retried, ran {} time(s)",
         broker.request_count(ApiKey::FindCoordinator)
     );
@@ -3070,7 +3072,9 @@ async fn share_subscribe_retries_a_coordinator_error_on_the_joining_heartbeat() 
         .await
         .expect("subscribe should ride out COORDINATOR_LOAD_IN_PROGRESS");
     assert!(
-        broker.request_count(ApiKey::ShareGroupHeartbeat) >= 2,
+        broker
+            .wait_for_requests(ApiKey::ShareGroupHeartbeat, 2, SETTLE)
+            .await,
         "the joining heartbeat must be retried"
     );
     assert!(
@@ -3487,7 +3491,8 @@ async fn share_consumer_poll_metrics_are_wired() {
 // TV1/TV2 split is negotiated rather than injected.
 
 use crate::consumer::{AutoOffsetReset, Consumer, IsolationLevel};
-use crate::producer::{TopicPartitionOffset, TransactionVersion, TransactionalProducer};
+use crate::consumer::{OffsetAndMetadata, TopicPartition};
+use crate::producer::{TransactionVersion, TransactionalProducer};
 
 async fn txn_producer_for(broker: &FakeBroker, transactional_id: &str) -> TransactionalProducer {
     crate::Kafka::builder(broker.bootstrap_servers())
@@ -3761,7 +3766,7 @@ async fn transactional_offsets_move_only_on_commit() {
     // rejected if this producer were a zombie. A real consumer supplies its
     // own metadata via `Consumer::group_metadata()`.
     let group = crate::consumer::ConsumerGroupMetadata::new("etl-group", 7, "member-1", None);
-    let offsets = vec![TopicPartitionOffset::new("orders", 0, 42)];
+    let offsets = vec![(TopicPartition::new("orders", 0), OffsetAndMetadata::new(42))];
 
     // Aborted: the group must not move.
     producer.begin().expect("begin 1");
@@ -3770,7 +3775,7 @@ async fn transactional_offsets_move_only_on_commit() {
         .await
         .expect("send");
     producer
-        .send_offsets(&offsets, &group)
+        .send_offsets(offsets.clone(), &group)
         .await
         .expect("stage offsets");
     producer.abort().await.expect("abort");
@@ -3787,7 +3792,7 @@ async fn transactional_offsets_move_only_on_commit() {
         .await
         .expect("send");
     producer
-        .send_offsets(&offsets, &group)
+        .send_offsets(offsets.clone(), &group)
         .await
         .expect("stage offsets");
     producer.commit().await.expect("commit");
@@ -4328,7 +4333,7 @@ async fn a_commit_waits_for_an_in_flight_offset_commit() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::consumer::ConsumerGroupMetadata;
-    use crate::producer::TopicPartitionOffset;
+    use crate::consumer::{OffsetAndMetadata, TopicPartition};
 
     let broker = FakeBroker::start_cluster(2).await.unwrap();
     broker.create_topic("orders", 1);
@@ -4366,7 +4371,10 @@ async fn a_commit_waits_for_an_in_flight_offset_commit() {
     let offsets = tokio::spawn(async move {
         let metadata = ConsumerGroupMetadata::new("g", 1, "member-1", None);
         let result = offsets_producer
-            .send_offsets(&[TopicPartitionOffset::new("orders", 0, 42)], &metadata)
+            .send_offsets(
+                [(TopicPartition::new("orders", 0), OffsetAndMetadata::new(42))],
+                &metadata,
+            )
             .await;
         offsets_done.store(true, Ordering::SeqCst);
         result

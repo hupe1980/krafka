@@ -1017,7 +1017,7 @@ fn each_invariant_fails_on_a_planted_history() {
 /// A committed input position and read-committed output must advance together.
 /// Force both faults in every run. Vary their input IDs independently.
 async fn transform(sim: &mut Sim, tv: i16) -> krafka::Result<()> {
-    use krafka::producer::TopicPartitionOffset;
+    use krafka::consumer::{OffsetAndMetadata, TopicPartition};
     sim.broker.set_transaction_version(tv);
     if tv == 3 {
         sim.broker.set_api_versions(ApiKey::InitProducerId, 0, 6);
@@ -1062,7 +1062,13 @@ async fn transform(sim: &mut Sim, tv: i16) -> krafka::Result<()> {
             .send(Record::new("output", format!("{prefix}-{id}")))
             .await?;
         producer
-            .send_offsets(&[TopicPartitionOffset::new("input", 0, next + 1)], &group)
+            .send_offsets(
+                [(
+                    TopicPartition::new("input", 0),
+                    OffsetAndMetadata::new(next + 1),
+                )],
+                &group,
+            )
             .await?;
         if abort {
             let previous = (producer.producer_id(), producer.producer_epoch());

@@ -24,7 +24,7 @@ use crate::protocol::{Decode, Encode, KafkaString, TaggedField, TryEncode};
 use super::state::{
     BrokerNode, BrokerTransaction, ClassicGroupState, ClusterState, CommittedOffset,
     ConsumerGroupHeartbeatSeen, GroupMember, LeaveGroupMemberSeen, ListOffsetsLookup, Sasl,
-    SequenceCheck, ShareSession, ShareSessionClose, TxnStatus,
+    SequenceCheck, ShareSession, ShareSessionClose, TopicState, TxnStatus,
 };
 use super::wire::*;
 
@@ -509,7 +509,12 @@ pub(crate) fn dispatch_error(
                     // broker that reports a problem without naming a
                     // replacement, which is the case that still needs a
                     // metadata refresh.
-                    write_produce_partition(out, partition.index, code, -1, -1, None)?;
+                    write_produce_partition(
+                        out,
+                        partition.index,
+                        &Appended::error(code, -1),
+                        None,
+                    )?;
                 }
                 write_empty_tagged_fields(out)?;
             }
@@ -1212,18 +1217,14 @@ fn produce(
                     write_produce_partition(
                         out,
                         partition.index,
-                        ErrorCode::TopicAuthorizationFailed,
-                        -1,
-                        -1,
+                        &Appended::error(ErrorCode::TopicAuthorizationFailed, -1),
                         None,
                     )?
                 }
                 None => write_produce_partition(
                     out,
                     partition.index,
-                    ErrorCode::UnknownTopicOrPartition,
-                    -1,
-                    -1,
+                    &Appended::error(ErrorCode::UnknownTopicOrPartition, -1),
                     None,
                 )?,
                 // The client sent to a broker that no longer leads this
@@ -1237,14 +1238,12 @@ fn produce(
                     write_produce_partition(
                         out,
                         partition.index,
-                        ErrorCode::NotLeaderForPartition,
-                        -1,
-                        -1,
+                        &Appended::error(ErrorCode::NotLeaderForPartition, -1),
                         Some((leader_id, leader_epoch)),
                     )?;
                 }
                 Some(_) => {
-                    let (code, base_offset, log_start_offset) = append_produce_partition(
+                    let appended = append_produce_partition(
                         state,
                         api_version,
                         req.transactional_id.as_deref(),
@@ -1252,14 +1251,7 @@ fn produce(
                         partition.index,
                         partition.records.as_ref(),
                     );
-                    write_produce_partition(
-                        out,
-                        partition.index,
-                        code,
-                        base_offset,
-                        log_start_offset,
-                        None,
-                    )?;
+                    write_produce_partition(out, partition.index, &appended, None)?;
                 }
             }
         }
@@ -1284,6 +1276,35 @@ fn denies_describe(state: &ClusterState, topics: Option<&[String]>) -> bool {
         .unwrap_or_default()
         .iter()
         .any(|topic| denied(state, topic, AclOperation::Describe))
+}
+
+/// What a partition answers to one produced batch.
+struct Appended {
+    code: ErrorCode,
+    base_offset: i64,
+    log_start_offset: i64,
+    /// `-1` unless the topic stamps batches with the broker's clock.
+    append_time_ms: i64,
+}
+
+impl Appended {
+    fn at(base_offset: i64, log_start_offset: i64, append_time_ms: i64) -> Self {
+        Self {
+            code: ErrorCode::None,
+            base_offset,
+            log_start_offset,
+            append_time_ms,
+        }
+    }
+
+    fn error(code: ErrorCode, log_start_offset: i64) -> Self {
+        Self {
+            code,
+            base_offset: -1,
+            log_start_offset,
+            append_time_ms: -1,
+        }
+    }
 }
 
 /// Append one partition's batch on its leader, returning
@@ -1312,12 +1333,12 @@ fn append_produce_partition(
     topic: &str,
     partition: i32,
     records: Option<&Bytes>,
-) -> (ErrorCode, i64, i64) {
+) -> Appended {
     let Some(records) = records else {
         let (next, start) = state
             .partition(topic, partition)
             .map_or((-1, -1), |p| (p.next_offset, p.log_start_offset));
-        return (ErrorCode::None, next, start);
+        return Appended::at(next, start, -1);
     };
     // Checked before any producer state, as `UnifiedLog.append` does.
     if state
@@ -1325,8 +1346,19 @@ fn append_produce_partition(
         .get(topic)
         .is_some_and(|t| records.len() > t.max_message_bytes())
     {
-        return (ErrorCode::MessageTooLarge, -1, -1);
+        return Appended::error(ErrorCode::MessageTooLarge, -1);
     }
+    let append_time = if state
+        .topics
+        .get(topic)
+        .is_some_and(TopicState::stamps_append_time)
+    {
+        state.now_ms()
+    } else {
+        -1
+    };
+    let stamped = (append_time >= 0).then(|| stamp_append_time(records, append_time));
+    let records = stamped.as_ref().unwrap_or(records);
     let producer = batch_producer(records).filter(|b| b.producer_id >= 0);
 
     // Without producer state checks, a transactional write still joins its
@@ -1336,7 +1368,7 @@ fn append_produce_partition(
             .filter(|id| state.transactions.contains_key(*id))
             .map(str::to_string);
         let Some(p) = state.partition_mut(topic, partition) else {
-            return (ErrorCode::UnknownTopicOrPartition, -1, -1);
+            return Appended::error(ErrorCode::UnknownTopicOrPartition, -1);
         };
         let base_offset = p.append(records);
         if txn_id.is_some() {
@@ -1355,7 +1387,7 @@ fn append_produce_partition(
                 txn.partitions.push(entry);
             }
         }
-        return (ErrorCode::None, base_offset, log_start_offset);
+        return Appended::at(base_offset, log_start_offset, append_time);
     };
 
     // A rejection still reports the log start, as a Kafka leader does: it is
@@ -1363,7 +1395,7 @@ fn append_produce_partition(
     let log_start_offset = state
         .partition(topic, partition)
         .map_or(-1, |p| p.log_start_offset);
-    let reject = |code: ErrorCode| (code, -1, log_start_offset);
+    let reject = |code: ErrorCode| Appended::error(code, log_start_offset);
 
     // 1. The coordinator's view of a transactional write.
     let mut joins_transaction: Option<String> = None;
@@ -1423,7 +1455,11 @@ fn append_produce_partition(
     ) {
         SequenceCheck::Reject(code) => return reject(code),
         SequenceCheck::Duplicate(base_offset) => {
-            return (ErrorCode::None, base_offset, p.log_start_offset);
+            return Appended::at(
+                base_offset,
+                p.log_start_offset,
+                p.append_time_at(base_offset),
+            );
         }
         SequenceCheck::Append => {}
     }
@@ -1452,7 +1488,7 @@ fn append_produce_partition(
             txn.partitions.push(entry);
         }
     }
-    (ErrorCode::None, base_offset, log_start_offset)
+    Appended::at(base_offset, log_start_offset, append_time)
 }
 
 /// Write the top-level `NodeEndpoints` tagged field for every leader this
@@ -1488,16 +1524,14 @@ fn write_produce_node_endpoints(
 fn write_produce_partition(
     out: &mut BytesMut,
     index: i32,
-    code: ErrorCode,
-    base_offset: i64,
-    log_start_offset: i64,
+    appended: &Appended,
     current_leader: Option<(i32, i32)>,
 ) -> Result<()> {
     out.put_i32(index);
-    write_error(out, code);
-    out.put_i64(base_offset);
-    out.put_i64(-1); // log_append_time_ms
-    out.put_i64(log_start_offset);
+    write_error(out, appended.code);
+    out.put_i64(appended.base_offset);
+    out.put_i64(appended.append_time_ms);
+    out.put_i64(appended.log_start_offset);
     write_compact_array_len(out, 0)?; // record_errors
     write_compact_nullable_string(out, None)?; // error_message
     match current_leader {
@@ -1584,6 +1618,7 @@ fn fetch_inner(
 
     let mut record_bytes = 0usize;
     let mut any_error = false;
+    let mut redirected = false;
     write_array_len(out, req.topics.len())?;
     for topic in &req.topics {
         write_string(out, &topic.topic)?;
@@ -1594,7 +1629,9 @@ fn fetch_inner(
             let error = match p {
                 None => Some(ErrorCode::UnknownTopicOrPartition),
                 Some(_) if refused => Some(ErrorCode::TopicAuthorizationFailed),
-                Some(p) if p.leader != node_id => Some(ErrorCode::NotLeaderForPartition),
+                Some(p) if p.leader != node_id && p.preferred_read_replica != Some(node_id) => {
+                    Some(ErrorCode::NotLeaderForPartition)
+                }
                 // A client whose leader epoch is behind the broker's has
                 // missed a leadership change; a client ahead of the broker is
                 // talking to a stale replica. Both are reported so the
@@ -1632,12 +1669,17 @@ fn fetch_inner(
                 )?;
                 continue;
             };
+            // The leader sends the client to the closer replica and no records
+            // with it (KIP-392).
+            let redirect = p.preferred_read_replica.filter(|&id| id != node_id);
             // `read_committed` (isolation_level 1) stops at the last stable
             // offset and reports the aborted transactions the client must
             // filter. `read_uncommitted` sees everything, including records
             // inside an open transaction.
             let read_committed = req.isolation_level == 1;
-            let records = if read_committed {
+            let records = if redirect.is_some() {
+                Bytes::new()
+            } else if read_committed {
                 p.read_range(partition.fetch_offset, p.last_stable_offset())
             } else {
                 p.read_from(partition.fetch_offset)
@@ -1661,13 +1703,16 @@ fn fetch_inner(
                 p.last_stable_offset(),
                 p.log_start_offset,
                 &aborted,
+                redirect.unwrap_or(-1),
                 Some(&records),
             )?;
+            redirected |= redirect.is_some();
         }
     }
 
     let min_bytes = usize::try_from(req.min_bytes.max(1)).unwrap_or(1);
-    if !poll.expired && !any_error && req.max_wait_ms > 0 && record_bytes < min_bytes {
+    if !poll.expired && !any_error && !redirected && req.max_wait_ms > 0 && record_bytes < min_bytes
+    {
         return Ok(Served::Wait(Duration::from_millis(req.max_wait_ms as u64)));
     }
     Ok(Served::Done)
@@ -1691,6 +1736,7 @@ fn write_fetch_partition(
         high_watermark,
         log_start_offset,
         &[],
+        -1,
         records,
     )
 }
@@ -1706,6 +1752,7 @@ fn write_fetch_partition_with_aborted(
     last_stable_offset: i64,
     log_start_offset: i64,
     aborted: &[(i64, i64)],
+    preferred_read_replica: i32,
     records: Option<&Bytes>,
 ) -> Result<()> {
     out.put_i32(partition);
@@ -1718,7 +1765,7 @@ fn write_fetch_partition_with_aborted(
         out.put_i64(*producer_id);
         out.put_i64(*first_offset);
     }
-    out.put_i32(-1); // preferred_read_replica
+    out.put_i32(preferred_read_replica);
     write_nullable_bytes(out, records)?;
     Ok(())
 }
@@ -2228,6 +2275,10 @@ fn write_heartbeat_error(
 
 /// Sentinel timestamp meaning "the earliest retained offset".
 const TIMESTAMP_EARLIEST: i64 = -2;
+/// `ListOffsets` timestamp for the record with the largest timestamp.
+const TIMESTAMP_MAX: i64 = -3;
+/// `ListOffsets` timestamp for the start of the log on the leader's disk.
+const TIMESTAMP_EARLIEST_LOCAL: i64 = -4;
 /// Sentinel timestamp meaning "the next offset to be written".
 const TIMESTAMP_LATEST: i64 = -1;
 
@@ -2281,17 +2332,19 @@ fn list_offsets(
                     // and the last stable offset for `read_committed`. A
                     // timestamp resolves to the first record at or after it,
                     // or to offset -1 when there is none, as Kafka answers.
-                    // The other sentinels (tiered storage, max timestamp)
-                    // resolve to the log start: the fake log has no remote
-                    // tier.
+                    // The fake log has no remote tier: its local log starts
+                    // at the log start, and nothing is in tiered storage or
+                    // waits for an upload.
                     let (timestamp, offset) = match partition.timestamp {
                         TIMESTAMP_LATEST if req.isolation_level == 1 => {
                             (-1, p.last_stable_offset())
                         }
                         TIMESTAMP_LATEST => (-1, p.next_offset),
                         TIMESTAMP_EARLIEST => (-1, p.log_start_offset),
+                        TIMESTAMP_EARLIEST_LOCAL => (-1, p.log_start_offset),
+                        TIMESTAMP_MAX => newest(p)?.unwrap_or((-1, -1)),
                         ts if ts >= 0 => first_at_or_after(p, ts)?.unwrap_or((-1, -1)),
-                        _ => (-1, p.log_start_offset),
+                        _ => (-1, -1),
                     };
                     ListOffsetsAnswer {
                         partition_index: index,
@@ -2308,33 +2361,46 @@ fn list_offsets(
     write_list_offsets_response(out, api_version, &topics)
 }
 
-/// The `(timestamp, offset)` of the first data record at or after
-/// `timestamp` in a partition's retained log.
-fn first_at_or_after(
-    partition: &super::state::PartitionState,
-    timestamp: i64,
-) -> Result<Option<(i64, i64)>> {
+/// The `(timestamp, offset)` of every retained data record, in log order.
+fn record_times(partition: &super::state::PartitionState) -> Result<Vec<(i64, i64)>> {
+    let mut times = Vec::new();
     for stored in &partition.log {
-        let mut buf = stored.clone();
-        let batch = crate::protocol::RecordBatch::decode(&mut buf)?;
-        if batch.attributes.is_control_batch || batch.max_timestamp < timestamp {
+        let batch = crate::protocol::RecordBatch::decode(&mut stored.clone())?;
+        if batch.attributes.is_control_batch {
             continue;
         }
         for record in &batch.records {
             let offset = batch
                 .base_offset
                 .saturating_add(i64::from(record.offset_delta));
-            let record_timestamp = batch.attributes.timestamp_type.record_timestamp(
+            let timestamp = batch.attributes.timestamp_type.record_timestamp(
                 batch.base_timestamp,
                 batch.max_timestamp,
                 record.timestamp_delta,
             );
-            if offset >= partition.log_start_offset && record_timestamp >= timestamp {
-                return Ok(Some((record_timestamp, offset)));
+            if offset >= partition.log_start_offset {
+                times.push((timestamp, offset));
             }
         }
     }
-    Ok(None)
+    Ok(times)
+}
+
+/// The first data record at or after `timestamp`.
+fn first_at_or_after(
+    partition: &super::state::PartitionState,
+    timestamp: i64,
+) -> Result<Option<(i64, i64)>> {
+    Ok(record_times(partition)?
+        .into_iter()
+        .find(|&(t, _)| t >= timestamp))
+}
+
+/// The first data record with the largest timestamp.
+fn newest(partition: &super::state::PartitionState) -> Result<Option<(i64, i64)>> {
+    Ok(record_times(partition)?
+        .into_iter()
+        .max_by_key(|&(t, offset)| (t, std::cmp::Reverse(offset))))
 }
 
 // ---------------------------------------------------------------------------

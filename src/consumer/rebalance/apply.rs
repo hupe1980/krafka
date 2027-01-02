@@ -13,7 +13,9 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use tracing::{Instrument, debug, warn};
 
 use crate::PartitionId;
-use crate::consumer::group::{GroupCoordinator, MemberAssignment, is_coordinator_retriable};
+use crate::consumer::group::{
+    GroupCoordinator, MemberAssignment, awaits_coordinator, is_coordinator_retriable,
+};
 use crate::consumer::state::{PartitionKey, SubscriptionKind, SubscriptionState};
 use crate::consumer::{Consumer, GroupProtocol, TopicPartition};
 use crate::error::{ErrorCode, KrafkaError, Result};
@@ -40,10 +42,14 @@ impl Consumer {
     /// Bring the group membership up to date before records are handed out
     /// or fetched.
     ///
-    /// Returns `true` while a join round is still running after `budget`: there
-    /// is nothing to fetch mid-rebalance, so the poll returns empty and the
-    /// round's outcome is applied by a later poll.
+    /// A join the coordinator cannot answer yet (moving, loading, out of
+    /// reach) is repeated until `budget` is spent.
+    ///
+    /// Returns `true` while the member has not joined after `budget`: there
+    /// is nothing to fetch mid-rebalance, so the poll returns empty and a
+    /// later poll goes on.
     pub(in crate::consumer) async fn maintain_group(&self, budget: Duration) -> Result<bool> {
+        let deadline = Instant::now() + budget;
         self.refresh_pattern_subscription(false).await?;
         let Some(coordinator) = self.group_coordinator.clone() else {
             self.resolve_standalone_subscription(false).await?;
@@ -79,8 +85,23 @@ impl Consumer {
         }
 
         // `GroupProtocol::Auto` chooses at the first join, once.
-        let Some(protocol) = coordinator.resolve_protocol().await? else {
-            return Ok(false);
+        let protocol = loop {
+            if coordinator.resolved_protocol().is_none()
+                && let Some(waiting) = self.wait_to_join(&coordinator, deadline).await?
+            {
+                return Ok(waiting);
+            }
+            match coordinator.resolve_protocol().await {
+                Ok(protocol) => break protocol,
+                Err(error) if awaits_coordinator(&error) => {
+                    debug!(
+                        group = coordinator.group_id(),
+                        "GroupProtocol::Auto waits for the coordinator: {error}"
+                    );
+                    coordinator.note_join(Some(&error));
+                }
+                Err(error) => return Err(error),
+            }
         };
         if protocol == GroupProtocol::Classic && coordinator.subscribed_regex().is_some() {
             return Err(KrafkaError::illegal_state(format!(
@@ -92,9 +113,9 @@ impl Consumer {
         }
 
         if coordinator.is_consumer_protocol() {
-            if coordinator.needs_rejoin() {
-                if self.wait_to_join(&coordinator, budget).await? {
-                    return Ok(true);
+            while coordinator.needs_rejoin() {
+                if let Some(waiting) = self.wait_to_join(&coordinator, deadline).await? {
+                    return Ok(waiting);
                 }
                 let joined = coordinator.join_consumer_group().await;
                 coordinator.note_join(joined.as_ref().err());
@@ -116,6 +137,10 @@ impl Consumer {
                         }
                         return Ok(false);
                     }
+                    Err(error) if awaits_coordinator(&error) => debug!(
+                        group = coordinator.group_id(),
+                        "Join waits for the coordinator: {error}"
+                    ),
                     Err(error) => return Err(error),
                 }
             }
@@ -134,52 +159,70 @@ impl Consumer {
             // An unanswered check is made again by the next poll.
             let _ = tokio::time::timeout(budget, coordinator.check_group_partitions()).await;
         }
-        if !coordinator.rejoin_in_flight() && coordinator.needs_rejoin() {
-            if self.wait_to_join(&coordinator, budget).await? {
-                return Ok(true);
+        loop {
+            if !coordinator.rejoin_in_flight() {
+                if !coordinator.needs_rejoin() {
+                    return Ok(false);
+                }
+                if let Some(waiting) = self.wait_to_join(&coordinator, deadline).await? {
+                    return Ok(waiting);
+                }
+                if !coordinator.is_cooperative() {
+                    // Eager: commit and revoke everything before rejoining, so
+                    // the next owner starts only after this member stopped.
+                    self.revoke_all_in_group(&coordinator).await;
+                }
+                coordinator.spawn_rejoin(true);
             }
-            if !coordinator.is_cooperative() {
-                // Eager: commit and revoke everything before rejoining, so
-                // the next owner starts only after this member stopped.
-                self.revoke_all_in_group(&coordinator).await;
-            }
-            coordinator.spawn_rejoin(true);
-        }
-        if coordinator.rejoin_in_flight() {
-            coordinator.await_rejoin(budget).await;
+            coordinator
+                .await_rejoin(deadline.saturating_duration_since(Instant::now()))
+                .await;
             match coordinator.take_pending_rebalance() {
                 Some(outcome) => {
                     self.apply_join(&coordinator, outcome).await?;
+                    if coordinator.join_paused_until().is_some() {
+                        continue;
+                    }
                     // A cooperative revoke schedules a second join. Do not start
                     // a potentially unbounded user decode between these rounds.
                     if coordinator.state() == crate::consumer::group::GroupState::PreparingRebalance
                     {
                         return Ok(true);
                     }
+                    return Ok(false);
                 }
                 None => return Ok(true),
             }
         }
-        Ok(false)
     }
 
-    /// Wait out the pause after a refused join, for at most `budget`. Returns
-    /// whether the pause lasts longer.
-    async fn wait_to_join(&self, coordinator: &GroupCoordinator, budget: Duration) -> Result<bool> {
+    /// Wait out the pause after a failed join, until `deadline` at most.
+    /// `None` means the join may start. Otherwise it may not in this poll,
+    /// and the value is what [`maintain_group`](Self::maintain_group)
+    /// returns: partitions this consumer holds are fetched meanwhile.
+    async fn wait_to_join(
+        &self,
+        coordinator: &GroupCoordinator,
+        deadline: Instant,
+    ) -> Result<Option<bool>> {
         let woken = self.wakeup_notify.notified();
         let Some(until) = coordinator.join_paused_until() else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.wakeup_flag.swap(false, Ordering::AcqRel) {
             return Err(KrafkaError::Wakeup);
         }
-        let deadline = Instant::now() + budget;
+        if self.state.lock().assigned_count() > 0 {
+            return Ok(Some(false));
+        }
         tokio::select! {
             () = woken => {
                 self.wakeup_flag.store(false, Ordering::Release);
                 Err(KrafkaError::Wakeup)
             }
-            () = tokio::time::sleep_until(until.min(deadline)) => Ok(until > deadline),
+            () = tokio::time::sleep_until(until.min(deadline)) => {
+                Ok((until > deadline).then_some(true))
+            }
         }
     }
 
@@ -341,7 +384,7 @@ impl Consumer {
     /// `on_partitions_lost`, once. They are gone before the callback runs, so
     /// nothing — not a commit from the callback, not `close()` — treats them
     /// as owned afterwards.
-    async fn lose_partitions(&self, coordinator: &GroupCoordinator) {
+    pub(in crate::consumer) async fn lose_partitions(&self, coordinator: &GroupCoordinator) {
         let lost = {
             let mut state = self.state.lock();
             let keys = state.assigned_keys();

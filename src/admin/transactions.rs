@@ -7,13 +7,14 @@ use tracing::{info, warn};
 
 use crate::BrokerId;
 use crate::consumer::TopicPartition;
-use crate::error::{ErrorCode, KrafkaError, ProtocolErrorKind, Result};
+use crate::error::{KrafkaError, ProtocolErrorKind, Result};
 use crate::protocol::{
     ApiKey, DescribeProducersRequest, DescribeProducersResponse, DescribeProducersTopicRequest,
     DescribeQuorumPartitionRequest, DescribeQuorumRequest, DescribeQuorumResponse,
     DescribeQuorumTopicRequest, DescribeTransactionsRequest, DescribeTransactionsResponse,
-    ListTransactionsRequest, ListTransactionsResponse, QuorumReplicaState, WritableTxnMarker,
-    WritableTxnMarkerTopic, WriteTxnMarkersRequest, WriteTxnMarkersResponse, versions,
+    InitProducerIdRequest, InitProducerIdResponse, ListTransactionsRequest,
+    ListTransactionsResponse, QuorumReplicaState, WritableTxnMarker, WritableTxnMarkerTopic,
+    WriteTxnMarkersRequest, WriteTxnMarkersResponse, versions,
 };
 
 use super::driver::{Mode, Target, answer, exchange, negotiate};
@@ -173,11 +174,52 @@ admin_options! {
 admin_options! {
     /// Options for [`AdminClient::abort_transaction`].
     AbortTransactionOptions {}
-    optional {
-        /// The coordinator epoch to write the markers with. Default: read
-        /// from the producer state on the transaction's partitions.
-        coordinator_epoch: i32,
+}
+
+admin_options! {
+    /// Options for [`AdminClient::fence_producers`].
+    FenceProducersOptions {}
+}
+
+/// The open transaction [`AdminClient::abort_transaction`] ends on one
+/// partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortTransactionSpec {
+    /// The partition the transaction is open on.
+    pub topic_partition: TopicPartition,
+    /// Producer ID.
+    pub producer_id: i64,
+    /// Producer epoch.
+    pub producer_epoch: i16,
+    /// Epoch of the transaction coordinator.
+    pub coordinator_epoch: i32,
+}
+
+impl AbortTransactionSpec {
+    /// The transaction `producer` has open on `topic_partition`, as
+    /// [`AdminClient::describe_producers`] reports it.
+    pub fn new(topic_partition: TopicPartition, producer: &ProducerState) -> Self {
+        Self {
+            topic_partition,
+            producer_id: producer.producer_id,
+            producer_epoch: i16::try_from(producer.producer_epoch).unwrap_or(-1),
+            // The partition never saw a marker of this producer, so it
+            // accepts any coordinator epoch.
+            coordinator_epoch: producer.coordinator_epoch.max(0),
+        }
     }
+}
+
+/// The identity a transactional ID has after
+/// [`AdminClient::fence_producers`]; a producer with an older epoch is
+/// refused.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FencedProducer {
+    /// Producer ID.
+    pub producer_id: i64,
+    /// Producer epoch.
+    pub producer_epoch: i16,
 }
 
 admin_options! {
@@ -415,114 +457,140 @@ impl AdminClient {
             .await)
     }
 
-    /// Abort a hanging transaction by writing ABORT markers to each of its
-    /// partitions' leaders.
+    /// Abort a hanging transaction on one partition by writing an ABORT
+    /// marker to its leader.
     ///
-    /// The partitions and producer come from the transaction's coordinator.
-    /// The coordinator epoch comes from
-    /// [`AbortTransactionOptions::coordinator_epoch`], or else from the
-    /// producer state on those partitions; a partition leader with no cached
-    /// epoch accepts any epoch, so one is never invented. Returns a result per
-    /// partition; a transaction with no partitions returns none.
+    /// For a transaction that blocks `read_committed` consumers and that its
+    /// coordinator no longer knows. Find it with
+    /// [`describe_producers`](Self::describe_producers): a producer whose
+    /// [`current_transaction_start_offset`](ProducerState::current_transaction_start_offset)
+    /// is set long after its last write. A transaction the coordinator still
+    /// lists ends with [`fence_producers`](Self::fence_producers) instead: a
+    /// marker written behind the coordinator's back splits it.
     ///
     /// # Errors
     ///
-    /// The transaction's describe error; a `Config` error when no epoch was
-    /// given and the producer state does not reveal one; a retriable
-    /// `CONCURRENT_TRANSACTIONS` when the partitions disagree on the epoch,
-    /// which means the transaction is mid-transition.
+    /// `INVALID_PRODUCER_EPOCH` when the producer moved on,
+    /// `TRANSACTION_COORDINATOR_FENCED` for an older coordinator epoch, a
+    /// closed client, or the deadline.
     pub async fn abort_transaction(
         &self,
-        transactional_id: impl Into<String>,
+        spec: AbortTransactionSpec,
         options: AbortTransactionOptions,
-    ) -> Result<HashMap<TopicPartition, Result<()>>> {
-        let transactional_id = transactional_id.into();
+    ) -> Result<()> {
+        validate_topics([spec.topic_partition.topic.as_str()])?;
         let call = self.call("AbortTransaction", Mode::Write, options.timeout)?;
-
-        let description = self
-            .describe_transactions(
-                [transactional_id.clone()],
-                DescribeTransactionsOptions::default().timeout(call.remaining()),
-            )
-            .await?
-            .remove(&transactional_id)
-            .unwrap_or_else(|| Err(KrafkaError::timeout("DescribeTransactions")))?;
-        if description.partitions.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let coordinator_epoch = match options.coordinator_epoch {
-            Some(epoch) => epoch,
-            None => {
-                let producers = self
-                    .describe_producers(
-                        description.partitions.clone(),
-                        DescribeProducersOptions::default().timeout(call.remaining()),
-                    )
-                    .await?;
-                coordinator_epoch_of(&transactional_id, description.producer_id, producers)?
-            }
-        };
-
         info!(
-            transactional_id,
-            producer_id = description.producer_id,
-            coordinator_epoch,
-            "aborting transaction by writing ABORT markers"
+            topic = spec.topic_partition.topic,
+            partition = spec.topic_partition.partition,
+            producer_id = spec.producer_id,
+            producer_epoch = spec.producer_epoch,
+            coordinator_epoch = spec.coordinator_epoch,
+            "aborting a transaction by writing an ABORT marker"
         );
-        let description = &description;
+        let spec = &spec;
+        call.single(
+            Target::Leader(spec.topic_partition.clone()),
+            |conn| async move {
+                let request = WriteTxnMarkersRequest {
+                    markers: vec![WritableTxnMarker {
+                        producer_id: spec.producer_id,
+                        producer_epoch: spec.producer_epoch,
+                        transaction_result: false,
+                        topics: vec![WritableTxnMarkerTopic {
+                            name: spec.topic_partition.topic.clone(),
+                            partition_indexes: vec![spec.topic_partition.partition],
+                        }],
+                        coordinator_epoch: spec.coordinator_epoch,
+                        // TV2 markers are written by the coordinator; an
+                        // administrative abort uses the legacy encoding.
+                        transaction_version: WritableTxnMarker::legacy_transaction_version(),
+                    }],
+                };
+                let version = negotiate(
+                    &conn,
+                    ApiKey::WriteTxnMarkers,
+                    versions::WRITE_TXN_MARKERS_MIN,
+                    versions::WRITE_TXN_MARKERS_MAX,
+                )?;
+                let response: WriteTxnMarkersResponse =
+                    exchange(&conn, ApiKey::WriteTxnMarkers, version, &request).await?;
+                let result = response
+                    .markers
+                    .into_iter()
+                    .filter(|m| m.producer_id == spec.producer_id)
+                    .flat_map(|m| m.topics)
+                    .filter(|t| t.name == spec.topic_partition.topic)
+                    .flat_map(|t| t.partitions)
+                    .find(|p| p.partition_index == spec.topic_partition.partition)
+                    .ok_or_else(|| {
+                        KrafkaError::protocol_kind(
+                            ProtocolErrorKind::Malformed,
+                            format!("no marker result for {:?}", spec.topic_partition),
+                        )
+                    })?;
+                answer(result.error_code, None)
+            },
+        )
+        .await
+    }
+
+    /// End the open transaction of each transactional ID and fence its
+    /// producer, through the transaction coordinator.
+    ///
+    /// The coordinator aborts the transaction on every partition and gives the
+    /// ID a new epoch. A producer still using the old one fails as fenced, as
+    /// when another instance starts with the same ID.
+    ///
+    /// # Errors
+    ///
+    /// The call fails for a closed client. An ID the client may not write, or
+    /// one whose coordinator does not answer, is an `Err` in its entry.
+    pub async fn fence_producers<I, S>(
+        &self,
+        transactional_ids: I,
+        options: FenceProducersOptions,
+    ) -> Result<HashMap<String, Result<FencedProducer>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut ids: Vec<String> = transactional_ids
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // Repeating the request fences the same ID again, so an unanswered
+        // one may be sent again.
+        let call = self.call("FenceProducers", Mode::Read, options.timeout)?;
+        let call_ref = &call;
         Ok(call
             .fan_out(
-                description.partitions.clone(),
-                |tp| Target::Leader(tp.clone()),
-                |conn, partitions| async move {
-                    let mut topics: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-                    for tp in &partitions {
-                        topics
-                            .entry(tp.topic.clone())
-                            .or_default()
-                            .push(tp.partition);
-                    }
-                    let request = WriteTxnMarkersRequest {
-                        markers: vec![WritableTxnMarker {
-                            producer_id: description.producer_id,
-                            producer_epoch: description.producer_epoch,
-                            transaction_result: false,
-                            topics: topics
-                                .into_iter()
-                                .map(|(name, partition_indexes)| WritableTxnMarkerTopic {
-                                    name,
-                                    partition_indexes,
-                                })
-                                .collect(),
-                            coordinator_epoch,
-                            // TV2 markers are written by the coordinator; an
-                            // administrative abort uses the legacy encoding.
-                            transaction_version: WritableTxnMarker::legacy_transaction_version(),
-                        }],
-                    };
+                ids,
+                |id| Target::TransactionCoordinator(id.clone()),
+                |conn, ids| async move {
                     let version = negotiate(
                         &conn,
-                        ApiKey::WriteTxnMarkers,
-                        versions::WRITE_TXN_MARKERS_MIN,
-                        versions::WRITE_TXN_MARKERS_MAX,
+                        ApiKey::InitProducerId,
+                        versions::INIT_PRODUCER_ID_MIN,
+                        versions::INIT_PRODUCER_ID_MAX,
                     )?;
-                    let response: WriteTxnMarkersResponse =
-                        exchange(&conn, ApiKey::WriteTxnMarkers, version, &request).await?;
-                    Ok(response
-                        .markers
-                        .into_iter()
-                        .flat_map(|m| m.topics)
-                        .flat_map(|t| {
-                            let name = t.name;
-                            t.partitions.into_iter().map(move |p| {
-                                (
-                                    TopicPartition::new(name.clone(), p.partition_index),
-                                    answer(p.error_code, None),
-                                )
-                            })
-                        })
-                        .collect())
+                    let mut results = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        // The coordinator also uses this timeout for its own
+                        // log write.
+                        let request =
+                            InitProducerIdRequest::transactional(&id, call_ref.remaining_ms());
+                        let response: InitProducerIdResponse =
+                            exchange(&conn, ApiKey::InitProducerId, version, &request).await?;
+                        let fenced = answer(response.error_code, None).map(|()| FencedProducer {
+                            producer_id: response.producer_id,
+                            producer_epoch: response.producer_epoch,
+                        });
+                        results.push((id, fenced));
+                    }
+                    Ok(results)
                 },
             )
             .await)
@@ -602,43 +670,6 @@ impl AdminClient {
     }
 }
 
-/// The one coordinator epoch the partitions' producer state reports for
-/// `producer_id`.
-fn coordinator_epoch_of(
-    transactional_id: &str,
-    producer_id: i64,
-    producers: HashMap<TopicPartition, Result<Vec<ProducerState>>>,
-) -> Result<i32> {
-    let mut found: Option<i32> = None;
-    for (tp, states) in producers {
-        for state in states? {
-            if state.producer_id != producer_id {
-                continue;
-            }
-            match found {
-                None => found = Some(state.coordinator_epoch),
-                Some(epoch) if epoch == state.coordinator_epoch => {}
-                Some(epoch) => {
-                    return Err(KrafkaError::broker(
-                        ErrorCode::ConcurrentTransactions,
-                        format!(
-                            "transaction '{transactional_id}' reports coordinator epochs {epoch} \
-                             and {} (on {}-{}); it is mid-transition",
-                            state.coordinator_epoch, tp.topic, tp.partition
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    found.ok_or_else(|| {
-        KrafkaError::config(format!(
-            "no producer state for producer {producer_id} on the partitions of transaction \
-             '{transactional_id}'; pass AbortTransactionOptions::coordinator_epoch"
-        ))
-    })
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -656,38 +687,15 @@ mod tests {
     }
 
     #[test]
-    fn the_coordinator_epoch_is_read_from_the_producer_state() {
-        let producers = HashMap::from([
-            (
-                TopicPartition::new("t", 0),
-                Ok(vec![state(7, 3), state(8, 9)]),
-            ),
-            (TopicPartition::new("t", 1), Ok(vec![state(7, 3)])),
-        ]);
-        assert_eq!(coordinator_epoch_of("tx", 7, producers).unwrap(), 3);
+    fn a_spec_takes_the_epochs_of_the_producer_state() {
+        let spec = AbortTransactionSpec::new(TopicPartition::new("t", 0), &state(7, 3));
+        assert_eq!((spec.producer_id, spec.producer_epoch), (7, 0));
+        assert_eq!(spec.coordinator_epoch, 3);
     }
 
     #[test]
-    fn disagreeing_epochs_are_a_retriable_conflict() {
-        let producers = HashMap::from([
-            (TopicPartition::new("t", 0), Ok(vec![state(7, 3)])),
-            (TopicPartition::new("t", 1), Ok(vec![state(7, 4)])),
-        ]);
-        let err = coordinator_epoch_of("tx", 7, producers).unwrap_err();
-        assert!(matches!(
-            err,
-            KrafkaError::Broker {
-                code: ErrorCode::ConcurrentTransactions,
-                ..
-            }
-        ));
-        assert!(err.is_retriable());
-    }
-
-    #[test]
-    fn no_producer_state_never_invents_an_epoch() {
-        let producers = HashMap::from([(TopicPartition::new("t", 0), Ok(vec![state(8, 1)]))]);
-        let err = coordinator_epoch_of("tx", 7, producers).unwrap_err();
-        assert!(matches!(err, KrafkaError::Config { .. }));
+    fn an_unknown_coordinator_epoch_becomes_zero() {
+        let spec = AbortTransactionSpec::new(TopicPartition::new("t", 0), &state(7, -1));
+        assert_eq!(spec.coordinator_epoch, 0);
     }
 }

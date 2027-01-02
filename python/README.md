@@ -73,7 +73,7 @@ caching every partition. Local patterns cache routes for matches only.
 async with krafka.TransactionalProducer(config, "orders-tx") as producer:
     async with producer.transaction():  # commits, or aborts if the block raises
         await producer.send("orders", b"payload")
-        await producer.send_offsets({("input", 0): next_offset}, consumer)
+        await producer.send_offsets(records, consumer)
 ```
 
 ## Admin

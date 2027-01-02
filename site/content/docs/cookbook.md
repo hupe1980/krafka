@@ -41,7 +41,7 @@ write one unit.
 
 ```rust,compile
 use krafka::consumer::{AutoOffsetReset, ConsumerRecord, IsolationLevel};
-use krafka::producer::TopicPartitionOffset;
+use krafka::consumer::{OffsetAndMetadata, TopicPartition};
 use std::time::Duration;
 
 fn transform(record: &ConsumerRecord) -> bytes::Bytes {
@@ -78,14 +78,14 @@ loop {
         let mut output = krafka::Record::new("orders-enriched", transform(record));
         output.key = record.key.clone();
         producer.send(output).await?;
-        // Commit the offset of the NEXT record to consume.
-        offsets.push(TopicPartitionOffset::new(&*record.topic, record.partition, record.offset + 1));
+        // The offset after this record, with its leader epoch.
+        offsets.push((record.topic_partition(), record.next_offset()));
     }
 
     // Offsets go to the *group coordinator* as part of this transaction.
     let metadata = consumer.group_metadata().await
         .ok_or_else(|| krafka::KrafkaError::illegal_state("consumer is not in a group"))?;
-    producer.send_offsets(&offsets, &metadata).await?;
+    producer.send_offsets(offsets, &metadata).await?;
 
     producer.commit().await?;
 }

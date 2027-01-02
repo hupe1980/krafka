@@ -178,7 +178,7 @@ async fn committing_does_not_move_the_position() {
     let mut offsets = ahash::AHashMap::new();
     offsets.insert(
         TopicPartition::new("events", 0),
-        OffsetAndMetadata::with_metadata(3, "ckpt"),
+        OffsetAndMetadata::new(3).with_metadata("ckpt"),
     );
     consumer.commit_offsets(&offsets).await.unwrap();
     assert_eq!(broker.committed_offset("g-f2", "events", 0), Some(3));

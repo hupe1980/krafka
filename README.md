@@ -102,8 +102,8 @@ if let Err(e) = producer.commit().await {
 producer.close().await?;
 ```
 
-For consume-transform-produce, `send_offsets(&offsets, &group_metadata)` adds
-the consumer's offsets to the transaction; see
+For consume-transform-produce, `send_offsets` commits the consumer's offsets
+with the transaction; see
 [`examples/exactly_once.rs`](examples/exactly_once.rs).
 
 ### Python

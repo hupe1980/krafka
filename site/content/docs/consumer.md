@@ -53,8 +53,9 @@ what `poll()` has returned, processed or not. For at-least-once, set
 Security (TLS, SASL, AWS MSK IAM) is set on the `Kafka` builder — see the
 [Authentication Guide](@/docs/authentication.md).
 
-`ConsumerRecord::timestamp` is the producer timestamp for `CreateTime`.
-For `LogAppendTime`, every record in a batch shares the broker's append time.
+`ConsumerRecord::timestamp` is the producer's time, or the broker's append time
+on a topic with `message.timestamp.type=LogAppendTime`; `timestamp_type` says
+which.
 
 ## Typed keys and values
 
@@ -133,8 +134,12 @@ let consumer = kafka
 For a new group, `ByDuration` does not skip records written before the
 consumer first saw a partition, as long as they are younger than `d`.
 
-The same policy recovers a partition after `OFFSET_OUT_OF_RANGE` (truncation,
-or the consumer fell behind retention), for group and standalone consumers.
+The same policy recovers a partition after `OFFSET_OUT_OF_RANGE` (the consumer
+fell behind retention), for group and standalone consumers.
+
+When the leader's log was truncated below the position (KIP-320), the consumer
+rewinds to where the logs diverge and logs a warning, whatever the policy. It
+may read records again and skips none.
 
 ### Corrupt record batches
 
@@ -406,7 +411,10 @@ ones, `on_partitions_assigned`.
   Java; call `consumer.assignment()` for the full set.
 
 The join runs on its own task, so dropping a `poll()` or `recv()` that waits
-for it does not lose its outcome.
+for it does not lose its outcome. While the coordinator is unreachable, loading
+or moving, `poll()` keeps trying to join until its timeout and then returns no
+records; it fails only when the coordinator refuses the member. A long wait
+is logged once at `warn`.
 
 When the group coordinator moves to another broker (a rolling restart, a
 failover), the member keeps its member ID and generation (classic) or epoch
@@ -422,7 +430,8 @@ partitions are reassigned at once. A static classic member sends no
 
 The next `poll()` reports the partitions to `on_partitions_lost` once, rejoins
 and continues — it does not return an error. Lost partitions are never
-reported to `on_partitions_revoked`. The expiry is logged at `warn`.
+reported to `on_partitions_revoked`. The expiry is logged at `warn`. A `close()`
+after the expiry reports them lost too, and commits nothing.
 
 ### Rebalance Listener
 
@@ -502,7 +511,7 @@ use krafka::consumer::{OffsetAndMetadata, TopicPartition};
 let offsets = [
     (
         TopicPartition::new("orders", 0),
-        OffsetAndMetadata::with_metadata(1500, "checkpoint-abc123"),
+        OffsetAndMetadata::new(1500).with_metadata("checkpoint-abc123"),
     ),
     (TopicPartition::new("orders", 1), OffsetAndMetadata::new(2000)),
 ];
@@ -511,8 +520,9 @@ consumer.commit_offsets(offsets).await?;
 
 The offsets are sent as given, whether or not the partitions are still
 assigned; the coordinator decides. No position moves.
-`OffsetAndMetadata::leader_epoch` is committed when set. The metadata string
-is visible in Kafka tooling.
+`record.next_offset()` is the offset to commit once `record` is processed, with
+its leader epoch, and `record.topic_partition()` the key that goes with it. The
+metadata string is visible in Kafka tooling.
 
 ### Position and Seeking
 
@@ -542,7 +552,8 @@ consumer.seek_to_end("orders", 0).await?;
 - Every seek discards records already fetched for the partition, and the next
   commit writes the sought position. The leader epoch is cleared, so the new
   position is validated against the leader's log (KIP-320) before fetching.
-- `seek_to_timestamp` and `offsets_for_times` look up offsets by timestamp.
+- `seek_to_timestamp` and `offsets_for_times` look up offsets by timestamp, in
+  milliseconds since the epoch. A negative one is a `KrafkaError::Config`.
 
 ### Starting from Known Offsets
 
@@ -1025,10 +1036,11 @@ let consumer = kafka
     .await?;
 ```
 
-When the broker names a `preferred_read_replica` in the same rack, later
-fetches for that partition go to it. The choice expires after
-`metadata_max_age` (default 5 minutes) and is dropped on any error from the
-replica, on rebalance and on unsubscribe; fetches then go to the leader.
+When the leader names a replica in the same rack, later fetches for that
+partition go to it. The choice expires after `metadata_max_age` (default
+5 minutes) and is dropped on any error from the replica, on rebalance and on
+unsubscribe; fetches then go to the leader. A replica that lags behind and
+answers `OFFSET_OUT_OF_RANGE` changes no position: the leader is asked next.
 Brokers need `broker.rack` and a `replica.selector.class`. Without
 `client_rack`, every fetch goes to the leader.
 
