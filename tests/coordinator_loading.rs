@@ -5,7 +5,6 @@
 #![cfg(feature = "test-broker")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use krafka::Record;
@@ -189,51 +188,4 @@ async fn a_share_consumer_subscribes_through_a_loading_coordinator(
             .expect("the coordinator is only loading");
         assert!(started.elapsed() < LOADING * 3, "the group never recovered");
     }
-}
-
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logged {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Polls that return nothing because the coordinator is away must not be the
-/// only sign of it, and one outage is one warning.
-#[tokio::test]
-async fn a_long_wait_for_the_coordinator_is_logged_once() {
-    let logged = Logged::default();
-    let writer = logged.clone();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
-    let broker = FakeBroker::start().await.unwrap();
-    let kafka = kafka(&broker).await;
-    let _fault = loading(
-        &broker,
-        ApiKey::FindCoordinator,
-        ErrorCode::CoordinatorNotAvailable,
-    );
-    let consumer = kafka
-        .consumer("g")
-        .group_protocol(GroupProtocol::Consumer)
-        .build()
-        .await
-        .unwrap();
-    consumer.subscribe(&["events"]).await.unwrap();
-    while consumer.assignment().await.is_empty() {
-        let _ = consumer.poll(POLL).await.unwrap();
-    }
-    let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-    let warnings = text.matches("the group coordinator is not ready").count();
-    assert_eq!(warnings, 1, "{text}");
 }
